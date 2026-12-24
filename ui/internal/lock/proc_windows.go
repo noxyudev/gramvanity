@@ -78,11 +78,14 @@ func replaceFile(tmp, dst string) error {
 		return err
 	}
 	delays := []time.Duration{
+		5 * time.Millisecond,
 		10 * time.Millisecond,
 		20 * time.Millisecond,
 		40 * time.Millisecond,
 		80 * time.Millisecond,
 		160 * time.Millisecond,
+		250 * time.Millisecond,
+		400 * time.Millisecond,
 	}
 	var lastErr error
 	for attempt := 0; attempt <= len(delays); attempt++ {

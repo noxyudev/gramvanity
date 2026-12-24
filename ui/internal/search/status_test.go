@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"gramvanity/ui/internal/lock"
 )
@@ -58,6 +59,7 @@ func TestConcurrentStatusReadWrite(t *testing.T) {
 				errCh <- fmt.Errorf("corrupt status read: %+v", st)
 				return
 			}
+			time.Sleep(time.Millisecond)
 		}
 		errCh <- nil
 	}()

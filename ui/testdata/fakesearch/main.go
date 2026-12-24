@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"gramvanity/ui/internal/lock"
@@ -242,6 +244,9 @@ func main() {
 	fmt.Println("fakesearch started")
 
 	ignoreStop := os.Getenv("FAKESEARCH_IGNORE_STOP") == "1"
+	if ignoreStop {
+		signal.Ignore(syscall.SIGTERM)
+	}
 	var done uint64
 	for {
 		writeStatus("searching", nil, done)
