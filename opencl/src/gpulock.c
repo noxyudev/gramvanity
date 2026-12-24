@@ -28,6 +28,7 @@
 #include <stdint.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
