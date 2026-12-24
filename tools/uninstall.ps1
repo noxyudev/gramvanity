@@ -133,7 +133,7 @@ if (-not ((Test-Path $exe) -and (Test-Path $ver))) {
          "'$target' не похож на установку gramvanity (opencl\gramvanity.exe или verify-go\w5addr.exe отсутствует). Ничего не удаляю; проверьте путь и повторите."
 }
 
-$programItems = @('opencl', 'verify-go', 'docs', 'tools', 'README.md', 'CHANGELOG.md', 'LICENSE', 'NOTICE')
+$programItems = @('opencl', 'verify-go', 'ui', 'docs', 'tools', 'README.md', 'CHANGELOG.md', 'LICENSE', 'NOTICE')
 $resultsDir = Join-Path $target 'results'
 
 # ---------------------------------------------------------------- plan and confirmation
@@ -144,14 +144,14 @@ $resultsDir = Join-Path $target 'results'
 # RU:    hit- и stop-файлы и всё, что не является программным файлом.
 say ''
 say ("Uninstall plan for $target") ("План удаления для $target")
-say ('  delete:  program files (opencl\, verify-go\, docs\, tools\, README.md, CHANGELOG.md, LICENSE, NOTICE)') `
-     ('  удалить: программные файлы (opencl\, verify-go\, docs\, tools\, README.md, CHANGELOG.md, LICENSE, NOTICE)')
+say ('  delete:  program files (opencl\, verify-go\, ui\, docs\, tools\, README.md, CHANGELOG.md, LICENSE, NOTICE)') `
+     ('  удалить: программные файлы (opencl\, verify-go\, ui\, docs\, tools\, README.md, CHANGELOG.md, LICENSE, NOTICE)')
 if ($Full) {
-    say ('  delete:  EVERYTHING, including results\ - seed phrases, checkpoints and hit files are lost forever') `
-         ('  удалить: ВСЁ, включая results\ - seed-фразы, checkpoints и hit-файлы будут потеряны навсегда')
+    say ('  delete:  EVERYTHING, including results\, data\, config\ - seed phrases, checkpoints and hit files are lost forever') `
+         ('  удалить: ВСЁ, включая results\, data\, config\ - seed-фразы, checkpoints и hit-файлы будут потеряны навсегда')
 } else {
-    say ('  keep:    user data (results\ and anything else)') `
-         ('  оставить: данные пользователя (results\ и всё остальное)')
+    say ('  keep:    user data (results\, data\, config\, logs\ and anything else)') `
+         ('  оставить: данные пользователя (results\, data\, config\, logs\ и всё остальное)')
 }
 
 if ($DryRun) {
@@ -196,6 +196,12 @@ foreach ($item in $programItems) {
         }
     }
 }
+# EN: Best-effort cleanup of Start Menu shortcut created by install-user.ps1.
+# RU: Best-effort удаление ярлыка меню Пуск, созданного install-user.ps1.
+try {
+    $lnkPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\gramvanity.lnk'
+    if (Test-Path $lnkPath) { Remove-Item -Force $lnkPath -ErrorAction SilentlyContinue }
+} catch {}
 if ($Full) {
     if (Test-Path $target) {
         try {

@@ -339,6 +339,31 @@ cp -a "$TMPDIR_INSTALL/unpack/." "$TARGET/" \
     || fail "Installing failed (copy into $TARGET)." "Установка не удалась (копирование в $TARGET)."
 say "Program files installed." "Программные файлы установлены."
 
+# EN: Best-effort desktop entry for gramvanity UI (if packaged in this release).
+# RU: Best-effort .desktop-ярлык для gramvanity UI (если он есть в релизе).
+if [ -x "$TARGET/ui/gramvanity-ui" ] && [ -n "${HOME:-}" ]; then
+    APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    if mkdir -p "$APPS_DIR" 2>/dev/null; then
+        DESKTOP_FILE="$APPS_DIR/gramvanity.desktop"
+        ICON_LINE=""
+        if [ -f "$TARGET/ui/gramvanity.svg" ]; then
+            ICON_LINE="Icon=$TARGET/ui/gramvanity.svg"
+        fi
+        cat >"$DESKTOP_FILE" <<EOF
+[Desktop Entry]
+Type=Application
+Name=gramvanity
+Comment=Local GPU vanity address search for TON/GRAM
+Exec="$TARGET/ui/gramvanity-ui"
+Path=$TARGET
+Terminal=true
+Categories=Utility;
+${ICON_LINE}
+EOF
+        say "Desktop entry created: $DESKTOP_FILE" "Ярлык приложения создан: $DESKTOP_FILE"
+    fi
+fi
+
 # ---------------------------------------------------------------- checks after install
 
 EXE="$TARGET/opencl/gramvanity"

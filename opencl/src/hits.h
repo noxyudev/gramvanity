@@ -11,6 +11,7 @@
 
 #include "platform.h" // mutex_t
 #include "pattern.h"  // Target
+#include "status.h"   // StatusState
 
 // EN: Guards the end-of-session report so it is written exactly once (main loop or console handler).
 // RU: Защищает итоговый отчёт, чтобы он записывался ровно один раз (главный цикл или обработчик консоли).
@@ -29,10 +30,16 @@ size_t target_desc(const Target *t, char *buf, size_t cap, size_t o);
 // RU: pub — публичный ключ Ed25519, вычисленный на GPU (handle_hit выводит его заново на CPU и сверяет).
 void finish(const int *idx, int nw, const uint8_t priv[32], const uint8_t pub_gpu[32], uint64_t cand_index);
 
-// EN: Saves the checkpoint and the stop report once (guarded by finish_lock), then, outside a signal
-// EN: handler, prints a summary and exits. in_handler != 0 skips printing and exiting (console handler).
-// RU: Один раз сохраняет checkpoint и stop-отчёт (под finish_lock), затем, вне обработчика сигналов,
-// RU: печатает сводку и выходит. in_handler != 0 пропускает печать и выход (обработчик консоли).
+// EN: Saves the checkpoint and the stop report once (guarded by finish_lock), removes run.lock,
+// EN: writes the terminal status.json record (without overlapping finish_lock and status_lock),
+// EN: then outside a signal handler prints a summary and exits. in_handler != 0 skips printing,
+// EN: exiting and live cursor snapshot refresh (console handler uses the retained snapshot).
+// RU: Один раз сохраняет checkpoint и stop-отчёт (под finish_lock), удаляет run.lock, пишет
+// RU: терминальную запись status.json (без пересечения finish_lock и status_lock), затем вне
+// RU: обработчика сигналов печатает сводку и выходит. in_handler != 0 пропускает печать, выход и
+// RU: обновление снимка курсоров (обработчик консоли использует retained-снимок).
+void save_all_and_report_status(const char *reason, StatusState final_state,
+                                const char *status_reason, int in_handler);
 void save_all_and_report(const char *reason, int in_handler);
 
 #endif

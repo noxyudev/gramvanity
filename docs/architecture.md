@@ -25,6 +25,12 @@ verify-go/w5addr(.exe)       Go: independent verifier (stdin JSON pipe) + tg-wal
 | addresses     W5 v5r1 / WalletTg ids, friendly(), derive_candidate|
 | detsearch     deterministic search state (index -> entropy)       |
 | gpu           OpenCL context, job pipeline, chunk tuning          |
+| gpulock       per-device OS lock + device identity key + JSON list|
+| json          growable JSON text builder (escaping, no parsing)   |
+| status        status.json v1 writer, recent_hits ring, fatal hook |
+| control       local stop-control file reader                      |
+| runlock       diagnostic <job>/run.lock snapshot writer           |
+| lockdbg.h     debug-only lock-order checks (make DEBUG_LOCKS=1)   |
 | stats         counters + hit_lock/stat_lock                       |
 | checkpoint    text checkpoint format, resume reconstruction      |
 | hits          re-derivation, verifier spawn, hit files, stop file |
@@ -43,12 +49,26 @@ verify-go/w5addr(.exe)       Go: independent verifier (stdin JSON pipe) + tg-wal
 +----------------------------------------------------+
 ```
 
-Dependency rule: `main -> {search, hits, checkpoint, selftest, gpu, detsearch, addresses, crypto,
-pattern, options, i18n, platform}`, and within the lower layers only downward
+Dependency rule: `main -> {search, hits, checkpoint, selftest, gpu, gpulock, detsearch, addresses,
+crypto, pattern, options, i18n, platform}`, and within the lower layers only downward
 (`search -> {gpu, crypto, detsearch, stats, checkpoint, hits}`, `checkpoint -> {pattern, stats,
 detsearch, options}`, `hits -> {checkpoint, stats, pattern, crypto, addresses, gpu}`). There are no
 cycles; the former monolith cycle `checkpoint <-> hits` is broken by the dedicated `stats` module.
-`i18n` is a leaf: it depends only on libc, so any module may include it.
+`i18n` is a leaf: it depends only on libc, so any module may include it. `json` is another leaf
+(libc only): `gpulock`, `status`, `runlock`, `main` and `selftest` use it for JSON output and
+tests. `gpulock` depends on
+`platform` (file and directory helpers), `sha256.h`, libc and the OpenCL API; it does not include
+`gpu`, so the lock can be taken before any OpenCL context exists.
+
+The Control Center PR 1 work adds `json.c`, `status.c`, `control.c`, `runlock.c`, `gpulock.c` and
+the debug-only `lockdbg.h` — all are implemented and integrated in the current build. All modules
+follow the acyclic dependency rule and the lock rules below. `control` depends on `platform`,
+`gpulock.h` (the ASCII path predicate of docs/ui.md section 7.1) and libc only; `main` calls
+`control_init()` before the GPU lock and `control_poll()` in the search loop and power pause.
+`runlock` depends on `platform`, `gpulock.h`, `status.h` (`status_run()`, used only for the run
+id), `json.h` and `options.h`; it holds no internal mutexes and is removed inside `finish_lock` in
+`save_all_and_report_status()`. `lockdbg.h` is a Layer 0 header included by `platform.h` and active
+only under `make DEBUG_LOCKS=1` (`-DGV_LOCK_DEBUG`).
 
 ## Module notes
 
@@ -78,9 +98,34 @@ cycles; the former monolith cycle `checkpoint <-> hits` is broken by the dedicat
   (each launch stays ~0.25 s to survive Windows TDR). The CPU SHA-512 compressor (`K512C`) lives here
   as the one-off helper for the SLIP-10 master-key states; GPU/CPU agreement is guarded by the
   startup self-test.
+- **gpulock** — the mandatory per-device OS exclusivity for every GPU mode. `gpu_enumerate()` (or the
+  equivalent split in `gpu.c`) lists devices without creating a context; `gpulock_acquire()` turns
+  the selected device into a stable key, opens
+  `<root_dir>/data/locks/gpu-<32 hex>.lock` and takes a non-blocking exclusive OS lock on byte 0
+  (`LockFileEx` on Windows, `flock` on Linux). The same module owns the key derivation
+  (`CL_DEVICE_UUID_KHR`, then `CL_DEVICE_PCI_BUS_INFO_KHR`, then
+  vendor/global-memory/index/name), the human-readable busy error, the fail-closed error for any
+  other lock failure, and the diagnostic metadata written in place while the lock is held.
+  On Windows the handle is created non-inheritable (`SECURITY_ATTRIBUTES` is `NULL`;
+  `SetHandleInformation` is defense in depth) because the verifier is spawned with
+  `bInheritHandles=TRUE`; on Linux `O_CLOEXEC` is set at open. The lock file is never deleted or
+  renamed, and the OS lock, not the metadata, is the only source of truth about GPU availability;
+  PID, `proc_start` and file age are diagnostic only.
+  Metadata is one UTF-8 line at byte 1 with a SHA-256 checksum; the writer holds the OS lock and
+  writes the line in one call without truncating the file, and a reader accepts only a complete
+  line with a valid checksum. A crash can leave the previous owner's record, so a valid record is
+  labelled "last recorded owner (may be stale)" and is never attributed to a live process without
+  a `run`/pid cross-check. A failed metadata write warns once and does not abort. Windows handles
+  use `FILE_SHARE_READ | FILE_SHARE_WRITE` without `FILE_SHARE_DELETE`; readers may read
+  concurrently, and the checksum rejects a torn record. The module does not know about jobs,
+  checkpoints or status files, which is what lets `main` take the lock before creating any of them.
 - **selftest** — `self_test()` (published vectors: SHA-256, BIP39 PBKDF2, W5/WalletTg addresses,
-  GPU-vs-CPU cross-checks) runs before every search; `--selftest-det` runs the ~70 deterministic
-  search assertions without a GPU (this is what CI runs).
+  GPU-vs-CPU cross-checks) runs before every search; `--selftest-det` runs the deterministic
+  search assertions without a GPU (246 checks in the current build; this is what CI runs). The
+  count is platform- and CWD-dependent by construction: the canonical Windows repository-root run
+  prints 246, a run from `opencl/` prints 245, and a degenerate environment (an unwalkable job
+  directory, a pre-existing fixture object) skips the fixture-gated assertions of blocks 12b–14 -
+  every skip is reported in the output.
 - **i18n** — the message language: `--lang en|ru` and `GRAMVANITY_LANG`, English by default with no
   locale auto-detection. `tr("english", "русский")` picks the variant; both variants must carry the
   same printf conversion specifiers. Machine-readable output (tags, keys, JSON, file names, the
@@ -95,20 +140,147 @@ Every global has exactly one owning module and is exported from its header:
 |---|---|---|
 | `opt`, `root_dir`, `job_dir` | options.h | — (read-only after startup) |
 | `targets[]`, `n_targets`, `cur_target`, `g_prefix/g_suffix` | pattern.h | — (final after startup) |
-| `det` (cursors, search key) | detsearch.h | checkpoint format |
+| `det` (cursors, search key, `last_save`) | detsearch.h | cursors (`next`, `s1_next`, `cursor`): written by the main search loop thread only — no write-side lock (F2, rule 10); `last_save`: `stat_lock` on both sides, the writer holds it nested in `checkpoint_lock`; the key: checkpoint format |
 | `gpu`, `chunk_iters`, `iter_cost`, `last_iter_time` | gpu.h | — (single-threaded setup, loop thread) |
 | counters, `hit_files[]`, `hit_lock`, `stat_lock` | stats.h | `stat_lock` |
+| the `recent_hits` ring (`StatusHit ring[8]`, `ring_n`; every entry carries `files_truncated` and `files_path_truncated`) | status.c | `stat_lock` (published by `handle_hit` inside its existing sections, deterministic mode only; copied out by `snap_fill`) |
+| the control state (the normalized local path + the initialized flag) | control.c | no locks: written by `control_init()` before the search, read by `control_poll()` from the main search loop only (Stage 8 wiring) |
+| the `run.lock` snapshot state (the cleanup path + the written flag) | runlock.c | no locks: `runlock_init()` writes the snapshot from `main.c` before the search (real searches only, after the GPU lock and the job folder); `save_all_and_report()` removes it inside the bodies serialized by `finish_lock` + `g_finished`, including the Windows console-close callback context |
 | `g_stop`, `g_finished` | platform.h | signal handler semantics |
 | `checkpoint_lock`, checkpoint buffers | checkpoint.h | `checkpoint_lock` |
 | `finish_lock`, `g_stop_path` | hits.h | `finish_lock` |
 | `survivors[]`, `n_surv` | search.h | main loop only |
 | `g_lang` | i18n.h | — (set once during startup, read-only after) |
+| GPU lock handle, device key, lock path | gpulock.h | OS file lock (cross-process), not a pthread mutex |
 
 Lock discipline (unchanged from the monolith, documented here): `handle_hit` holds `hit_lock` for
 its whole body and takes `stat_lock` inside for counter updates; `checkpoint_save` takes
-`checkpoint_lock` (and `stat_lock` inside the state snapshot); `save_all_and_report` takes
-`finish_lock` (and `stat_lock` inside `write_stop_file`). No lock is ever held across GPU calls. Do
-not narrow these critical sections without re-running the full `tests/test_det.sh` suite.
+`checkpoint_lock` (and `stat_lock` inside the state snapshot and for the `det.last_save` publication
+after a successful write); `save_all_and_report` takes
+`finish_lock`, then calls `checkpoint_save` (`checkpoint_lock -> stat_lock`) and `write_stop_file`
+(`stat_lock`). `stat_lock` is the innermost lock and `finish_lock` is the only lock that may nest
+`checkpoint_lock`. No in-process lock is ever held across GPU calls. Do not narrow these critical
+sections without re-running the full `tests/test_det.sh` suite.
+
+### GPU exclusion and the initialization boundary
+
+The GPU lock is not part of the in-process lock order: it is an OS-level file lock held by one
+process for the whole GPU lifetime. Device enumeration (`clGetDeviceIDs` and the device-identity
+queries) is the only pre-lock OpenCL work. The lock must be taken after enumeration and `--device`
+selection but before any of the following: job folder creation, `<job>/run.lock`, initial
+`status.json`, OpenCL context creation, kernel build, or any device-using GPU call. `gpulock.c` must
+therefore not depend on `gpu.c`, `hits.c`, `checkpoint.c` or `status.c`. On Windows every path C
+opens must be ASCII; `gpulock` rejects a non-ASCII root or lock path before opening the file, and the
+other modules apply the same rule at their own open/create points (the full matrix is in
+`docs/ui.md` section 7.1). The ANSI file APIs cannot represent UTF-8 paths reliably.
+
+Target order for PR 1 (all 11 steps are implemented in the current build: enumeration/context
+split, mandatory GPU lock, resume ASCII check before `mkdir`, `run.lock` snapshot, `status.json`
+init + conditional `die()` fatal hook before startup self-test, and `searching` transition before
+the loop):
+
+1. parse and validate argv;
+2. resolve `root_dir` from the executable path (on Windows via `GetModuleFileNameW` and UTF-8, not
+   `GetModuleFileNameA`) and, for a mode that will take the GPU lock, create/open
+   `<root_dir>/data/locks/`; `--list-devices` and CPU-only modes skip this step;
+3. enumerate devices without a context and select `--device`; `--list-devices` prints the list and
+   exits 0 here (for `--json` it computes each device key and lock filename first), creating no
+   application data and taking no lock;
+4. compute the device key and the lock path;
+5. `gpulock_acquire()` — on failure print the busy error or the failing path and OS error, then exit
+   1, before any job artifact exists; never fall back to another device or to an unlocked run;
+6. when `--resume` is used, load and validate the checkpoint read-only and rebuild targets in memory;
+   no checkpoint is written and the only filesystem side effect of resume is step 7;
+7. create the job folder;
+8. write the `run.lock` snapshot (best effort; a failure warns and does not stop the search);
+9. write the initial `status.json` (`starting`) when enabled (a failure disables status, not the
+   search), then register the fatal-status hook before step 10 so a startup self-test failure is
+   recorded as `gpu_error`;
+10. create the OpenCL context, build kernels and run the startup self-test;
+11. enter the search loop.
+
+The lock is released by closing the handle in normal teardown and by process termination after a
+crash or kill; the lock file itself stays on disk forever. No code path may unlink, rename, truncate
+or re-create the lock file to "free" it, and no code path may use PID, `proc_start` or file age to
+decide that the lock is stale. `--run-lock` does not control either the OS lock or the best-effort
+diagnostic snapshot. `--bench` and `--dump` take the lock but skip steps 6–9: no job folder,
+`run.lock` or status. `--random` is a real search and writes a job folder and `run.lock`, but
+rejects `--status`/`--control`. CPU-only modes skip every GPU step. `--list-devices` performs only
+step 3, including the key computation needed by `--json`, and exits before step 5.
+
+### Rules for new code
+
+The order is mandatory. `GV_LOCK_DEBUG` (added in PR 1) checks it in debug builds:
+
+```text
+hit_lock        -> stat_lock
+checkpoint_lock -> stat_lock
+finish_lock     -> checkpoint_lock -> stat_lock
+status_lock     (standalone; only after stat_lock is released)
+```
+
+`finish_lock` is the only lock that may nest `checkpoint_lock`; this is the existing
+`save_all_and_report()` path. No other lock may be added inside that chain.
+
+1. `stat_lock` is the innermost lock. Never take `hit_lock`, `checkpoint_lock`, `finish_lock` or
+   `status_lock` while holding it.
+2. While holding `stat_lock`, only read or write fields and `memcpy` pointer-free structures (the
+   recent-hits ring). Do not format JSON, call `printf`/`snprintf`, allocate (`malloc`/`realloc`),
+   touch the disk or network, or call `checkpoint_save()`.
+3. Snapshot the counters and target state under `stat_lock`, release it, then compute
+   rate/chance/ETA, format JSON, allocate buffers and write the file.
+4. `status_lock` in `status.c` only serializes the status file write. It is
+   taken after `stat_lock` has been released and never overlaps another lock. The writer checks a
+   `status_finalized` flag under `status_lock`: a periodic write never starts after a terminal
+   write, and a terminal write waits for an in-flight periodic write and then replaces it. A
+   terminal attempt sets the flag even if the write fails and disables status; no later writer may
+   overwrite the file. The status snapshot copies counters under `stat_lock`, releases it, formats
+   the JSON and writes under `status_lock`; no file I/O or formatting happens under `stat_lock`.
+5. Publish a hit into the recent-hits ring inside the existing `stat_lock` section of `handle_hit`,
+   with a `memcpy` of a pointer-free, phrase-free summary.
+6. No in-process lock is held across a GPU call, and no lock is added to the per-candidate hot path.
+   The OS GPU lock is different: it is held across the whole GPU lifetime, including GPU calls and
+   verifier spawns, and is never inherited by the child.
+7. New locks are allowed only with an update to this section and a lock-order test under
+   `GV_LOCK_DEBUG`; run it in `--selftest-det` and `tests/test_det.sh`. The debug wrappers are built
+   only with `make DEBUG_LOCKS=1` and cost nothing in the release build.
+8. Known cold-path exceptions in the current code: `write_stop_file` formats its report while
+   holding `stat_lock`, and `capture_view` can `realloc` under it. They are tolerated because they
+   run once per session or checkpoint, not per candidate. Do not copy this pattern into new code;
+   changing them requires the full GPU suite.
+9. The GPU file lock is outside these rules: it is acquired once before the job exists, held for the
+   whole process, never taken while `hit_lock`, `stat_lock`, `checkpoint_lock`, `finish_lock` or
+   `status_lock` is held, and released only by closing the handle. `GV_LOCK_DEBUG` does not track it.
+   The process holds the GPU lock while it spawns the verifier; the child must not inherit the lock
+   handle (non-inheritable on Windows, `O_CLOEXEC` on Linux).
+10. Known pre-existing race (F2, open obligation, **not fixed**): the Windows console-close handler
+    thread runs `save_all_and_report()` -> `checkpoint_save()` -> `capture_view()` and reads
+    `det.next`/`det.s1_next` from its own thread while the main loop thread writes them; per the C
+    memory model, that access from the handler thread is not synchronized, and the cursors have no
+    write-side lock. The delineation: `status_finalize()` builds the terminal record from the
+    retained snapshot and does not re-read the live cursors from the handler thread;
+    `checkpoint_save()` -> `capture_view()` still reads the cursors from another thread. Stage 3 did
+    not eliminate F2 in general. `save_all_and_report_status()` skips `status_refresh_snapshot()`
+    when `in_handler != 0` so the handler path never reads live cursors for status; never assume F2 fixed.
+
+## Control Center state ownership (PR 2)
+
+The UI is not a singleton. State is split by scope, and no single file is the source of truth for
+all instances:
+
+| Scope | Data | Owner | Location |
+|---|---|---|---|
+| Installation | GPU locks, job folders, logs, settings/presets | C (locks), Go (rest) | `data/locks/`, `data/jobs/`, `logs/`, `config/` |
+| Sidecar instance | `launch_id`, UI pid/`proc_start`, port, owned jobs | Go | one instance record per sidecar (`config/ui-run-<launch_id>.json`, approved) |
+| Job | spec, control, status, `run.lock`, checkpoint, hits | Go (spec/control), C (rest) | `<job>/` |
+| Run | C `run`, pid/`proc_start`, device, control | C | `run.lock`, `status.json` |
+
+Process existence is decided only by the OS process table or a process handle, never by
+`run.lock`, `status.json` or file age. A PID is verified with a process-creation token (Windows
+creation FILETIME; Linux `boot_id:starttime`) before adoption or signalling. The OS GPU lock, not
+lock metadata, decides whether a device is free. Control of a job requires a per-job UI claim
+(`<job>/ui-job.lock`, an OS file lock, approved) plus verified process identity. The invariants
+and the recovery matrix are in `docs/ui.md` sections 2.1–2.3.
 
 ## Contracts
 
@@ -120,6 +292,18 @@ in:  {"words": "<phrase>", "mode"?: "w5"|"tg", "net"?: "mainnet"|"testnet"}
 out: {"uq","eq","pub","as","tonValid","bip39Valid"}          (w5)
      {"uq","eq","pub","as","signpub","bip39Valid","tonValid"} (tg)
 ```
+
+**Job paths:** the default job folder is `<root_dir>/results/job-<UTC timestamp>` — inside the
+application root, not the working directory (verified in `options.c:job_dir_make`). An explicit
+`--out` is used as supplied; a relative explicit path keeps its CWD-relative meaning. The checkpoint
+stores `job_dir` and per-target `out` verbatim when non-empty; `--resume` uses the stored values and
+`--out` overrides them, while a merged checkpoint omits both and uses its own folder. The UI always
+passes absolute paths. The audit confirmed that the default is already `<app_root>/results/`; no
+change is needed. UI-created jobs use `<app_root>/data/jobs/` from PR 2.
+
+**Secrets in CLI modes:** `--derive KEY INDEX` takes the 64-hex secret search key in argv. It stays
+a CLI-only utility; the UI uses `--reveal` on a checkpoint so the key never appears in a process
+list or UI log.
 
 **checkpoint format "gramvanity-checkpoint" v1** (plain UTF-8 text, one `key = value` per line,
 `[target]` sections, value enumerations as trailing comments): global scalars (`format`, `version`,
@@ -162,11 +346,18 @@ candidate; the key lives only in the checkpoint (owner-only file).
 ## Verification
 
 - `make -C opencl` — clean build, no new warnings (gcc -Wall -Wextra).
-- `opencl/gramvanity --selftest-det` — all unit assertions pass (also in CI, no GPU needed).
-- `sh opencl/tests/test_det.sh` — the 20-scenario GPU integration suite (166 checks; it pins
-  `GRAMVANITY_LANG=en` because its assertions match English output).
+- `opencl/gramvanity --selftest-det` — all deterministic assertions pass (246 checks in the current
+  build; also in CI, no GPU needed).
+- `sh opencl/tests/test_det.sh` — the GPU integration suite (26 named sections including T14 plus
+  the trailing T13 checks; the assertion count grows with the suite and is not pinned here). It pins
+  `GRAMVANITY_LANG=en` because its assertions match English output.
 - `python3 tools/check_i18n.py` — every `.md` pair exists and links to its translation (CI).
 - Golden runs: deterministic-range scenarios produce identical `--checkpoint-info` output before and after
   the refactor (key-dependent fields such as the ton-24 "candidates done" count vary run-to-run by
   design, because every run draws a fresh random search key).
 - `go vet ./verify-go && go test ./verify-go` — verifier parity tests pin the JS-tool golden values.
+
+The Windows two-process GPU-lock tests and PR 1 scenarios run in `test_det.sh` T14 (202 passed,
+0 failed); Linux runtime lock tests, UI process-identity tests (PR 2), and the owner's final A/B
+performance gate remain open. The baseline numbers in `docs/ui.md` section 9 are owner-measured
+values.

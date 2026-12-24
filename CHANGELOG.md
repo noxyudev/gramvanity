@@ -6,6 +6,35 @@ All notable changes to gramvanity are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [1.3.0] - 2026-12-24
+
+Feature release: adds the optional local **gramvanity UI** (`ui/gramvanity-ui`),
+native Windows system tray, native QR code generator, 2-click `tg-wallet` activation, and the
+per-device GPU lock / status contract in the C/OpenCL engine.
+
+### Added
+- **C/OpenCL engine contract for the UI (`opencl/`):**
+  - Mandatory per-device OS GPU lock (`data/locks/gpu-<key>.lock`) preventing two processes from
+    contending on the same GPU; diagnostic `<job>/run.lock` with OS `proc_start` identity token.
+  - Opt-in `--status PATH`, `--status-interval MS`, `--control PATH` (atomic `stop` file), CPU-only
+    `--pattern-info`, and `--json` output for `--list-devices`, `--checkpoint-info`, `--reveal`,
+    and `--derive`.
+  - Fatal `die()` hook emitting terminal `status.json`, `GV_LOCK_DEBUG` lock-order verification,
+    and expanded deterministic (`--selftest-det`: 246 checks) and GPU (`test_det.sh` T14a–T14g) tests.
+- **Local UI sidecar (`ui/gramvanity-ui`, static `CGO_ENABLED=0`):**
+  - Loopback-only `127.0.0.1` HTTP/SSE server (`/api/v1/*`) with single-use 60 s bootstrap token,
+    `HttpOnly; SameSite=Strict` session cookie, double-submit `X-CSRF`, `Host`/`Origin` checks,
+    strict CSP, and `Cache-Control: no-store`.
+  - Detached no-pipe C process supervision, crash-safe job adoption (`config/ui-run-<launch_id>.json`
+    and `<job>/ui-job.lock`), and verified stop escalation (`pid` + `proc_start`).
+  - OLED Dark + Coral UI (`ui/web/`): multi-target Search constructor with live debounced odds and
+    benchmark-profile time estimates, Monitor dashboard with recent hits and modal-only Reveal,
+    History (checkpoint inspection, Resume, Merge, Delete), Diagnostics (`--doctor`, GPU bench,
+    CPU self-test, 500-line logs), native zero-dependency QR PNG generator (addresses/transfer URIs
+    only), and `tg-wallet` activation piping phrases strictly via `w5addr activate --phrase -` stdin.
+  - Pure-Go Windows system tray (`Shell_NotifyIconW`, balloon notifications, Open/Stop/Copy/Quit),
+    Linux `notify-send` helper, and updated release archives + Windows/Linux installers & uninstallers.
+
 ## [1.2.2] - 2026-11-19
 
 Patch release: the documented Windows commands work unchanged in MSYS2, CMD and PowerShell, and the
@@ -252,6 +281,7 @@ wallet derives on import. The global changes relative to the original project:
 - CI on GitHub Actions (Linux + Windows) and tag-driven releases with ready archives.
 - Bilingual documentation (English/Russian) and runtime localization `--lang en|ru`.
 
+[1.3.0]: https://github.com/noxyudev/gramvanity/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/noxyudev/gramvanity/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/noxyudev/gramvanity/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/noxyudev/gramvanity/compare/v1.1.3...v1.2.0

@@ -154,7 +154,14 @@ uint64_t det_alloc(uint32_t want, uint32_t *got) {
 void det_commit_s1(uint64_t upto) {
     if (!det.enabled || opt.dump || opt.bench > 0) return;
     if (upto > det.s1_next) det.s1_next = upto;
-    if (now_sec() - det.last_save >= (double)opt.checkpoint_interval) {
+    // EN: det.last_save is written by checkpoint_save under stat_lock nested in checkpoint_lock:
+    // EN: copy it under stat_lock and release before the interval check and checkpoint_save()
+    // RU: det.last_save пишется checkpoint_save под stat_lock, вложенным в checkpoint_lock:
+    // RU: копируем под stat_lock и освобождаем её до проверки интервала и checkpoint_save()
+    mutex_lock(&stat_lock);
+    double saved_at = det.last_save;
+    mutex_unlock(&stat_lock);
+    if (now_sec() - saved_at >= (double)opt.checkpoint_interval) {
         if (checkpoint_save()) checkpoint_save_warn(); // EN: a failed autosave must be visible | RU: неудавшееся автосохранение должно быть видно
     }
 }
@@ -163,7 +170,14 @@ void det_commit(uint64_t upto) {
     if (!det.enabled || opt.dump || opt.bench > 0) return;
     if (upto > det.next) det.next = upto;
     if (opt.mode != TON24 && upto > det.s1_next) det.s1_next = upto;
-    if (now_sec() - det.last_save >= (double)opt.checkpoint_interval) {
+    // EN: det.last_save is written by checkpoint_save under stat_lock nested in checkpoint_lock:
+    // EN: copy it under stat_lock and release before the interval check and checkpoint_save()
+    // RU: det.last_save пишется checkpoint_save под stat_lock, вложенным в checkpoint_lock:
+    // RU: копируем под stat_lock и освобождаем её до проверки интервала и checkpoint_save()
+    mutex_lock(&stat_lock);
+    double saved_at = det.last_save;
+    mutex_unlock(&stat_lock);
+    if (now_sec() - saved_at >= (double)opt.checkpoint_interval) {
         if (checkpoint_save()) checkpoint_save_warn(); // EN: a failed autosave must be visible | RU: неудавшееся автосохранение должно быть видно
     }
 }

@@ -15,7 +15,7 @@
 
 // EN: OpenCL call guard: on an error code, print the call and abort (used by gpu.c and the self-tests).
 // RU: Защита вызовов OpenCL: при коде ошибки печатает вызов и прерывает работу (gpu.c и self-тесты).
-#define CK(x) do { cl_int e_ = (x); if (e_ != CL_SUCCESS) die("OpenCL error %d at line %d: %s", e_, __LINE__, #x); } while (0)
+#define CK(x) do { cl_int e_ = (x); if (e_ != CL_SUCCESS) die_reason("gpu_error", "OpenCL error %d at line %d: %s", e_, __LINE__, #x); } while (0)
 
 typedef struct {
     cl_device_id dev;
@@ -41,9 +41,15 @@ typedef struct {
     uint32_t kiters;
 } Job;
 
-// EN: Picks opt.device, builds the embedded kernels and uploads the constant salt/table buffers.
-// RU: Выбирает opt.device, собирает встроенные ядра и загружает постоянные буферы солей и таблицы.
-void gpu_init(void);
+// EN: Builds the OpenCL context for the already-selected device, compiles the embedded
+// EN: kernels and uploads the constant salt/table buffers. Enumeration and the device
+// EN: selection live in gpulock (gpu_enumerate): the context is created only after the GPU
+// EN: lock is held, per docs/ui.md section 1.3.
+// RU: Строит контекст OpenCL для уже выбранного устройства, собирает встроенные ядра и
+// RU: загружает постоянные буферы солей и таблицы. Перечисление и выбор устройства живут
+// RU: в gpulock (gpu_enumerate): контекст создаётся только после захвата GPU-блокировки,
+// RU: по docs/ui.md раздел 1.3.
+void gpu_context_create(cl_device_id dev);
 void job_release(Job *j);
 // EN: Enqueues PBKDF2 over n key blocks; with slip10 != 0 also SLIP-10 (out = 4 words per thread),
 // EN: otherwise out = the first out_words words of the PBKDF2 output. Reads out into host asynchronously.

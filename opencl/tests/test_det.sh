@@ -726,6 +726,209 @@ rm -rf ../results/job-selftest
 "$BIN" --selftest-det > "$TMP/t13d.log" 2>&1
 [ ! -e ../results/job-selftest ] && ok "selftest-det leaves no job-selftest folder" || bad "selftest-det leaves no job-selftest folder"
 
+echo "== T14: PR 1 introspection, status, control, run.lock, GPU lock, JSON modes =="
+PY=python3
+command -v "$PY" >/dev/null 2>&1 || PY=python
+
+# T14a: --pattern-info (CPU-only, no lock, no job folder, possible=false, forbidden flags)
+PINFO=$("$BIN" --pattern-info --suffix AAAA 2>"$TMP/t14a.err")
+if "$PY" -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True and d["v"]==1 and d["targets"][0]["possible"] is True and d["targets"][0]["expected"]==16777216 and d["combined_expected"]==16777216' "$PINFO"; then
+    ok "pattern-info returns valid JSON with exact expected=16777216 for AAAA"
+else
+    bad "pattern-info AAAA JSON ($PINFO)"
+fi
+PINFO_IMP=$("$BIN" --pattern-info --prefix ZZZ --json 2>"$TMP/t14a2.err")
+if "$PY" -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True and d["targets"][0]["possible"] is False and d["targets"][0]["expected"] is None and d["combined_expected"] is None' "$PINFO_IMP"; then
+    ok "pattern-info returns possible=false and null expected for unreachable prefix (with --json no-op)"
+else
+    bad "pattern-info unreachable prefix ($PINFO_IMP)"
+fi
+for badflag in "--tries 100" "--run-lock" "--bench 0" "--status $TMP/x.json" "--control $TMP/c.txt" "--out $TMP/o" "--checkpoint-interval 30"; do
+    if "$BIN" --pattern-info --suffix AAAA $badflag >"$TMP/t14_bad.log" 2>&1; then
+        bad "pattern-info rejects forbidden flag: $badflag"
+    else
+        ok "pattern-info rejects forbidden flag: $badflag"
+    fi
+done
+
+# T14b: --list-devices --json (no lock, no busy field, valid device_key & lock_file)
+DEVJSON=$("$BIN" --list-devices --json 2>"$TMP/t14b.err")
+if "$PY" -c 'import json,re,sys; d=json.loads(sys.argv[1]); assert d["v"]==1 and len(d["devices"])>=1; dev=d["devices"][0]; assert dev["index"]==0 and "busy" not in dev and re.match(r"^(uuid:|pci:|fallback:)", dev["device_key"]) and re.match(r"^gpu-[0-9a-f]{32}\.lock$", dev["lock_file"])' "$DEVJSON"; then
+    ok "list-devices --json returns valid v1 schema without busy field"
+else
+    bad "list-devices --json ($DEVJSON)"
+fi
+
+# T14c: --status + --tries completion + run.lock cleanup + JSON utility modes
+OUT14C="$TMP/t14c-out"; ST14C="$TMP/t14c-status.json"; rm -rf "$OUT14C" "$ST14C"
+"$BIN" --mode bip39-12 --suffix '[0-9A-Za-z_-]' --count 1 --tries 100000 $NOVERIFY \
+       --out "$OUT14C" --status "$ST14C" --status-interval 200 >"$TMP/t14c.log" 2>&1
+if "$PY" -c '
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    raw = f.read()
+assert "\"phrase\"" not in raw and "\"words\"" not in raw
+d = json.loads(raw)
+assert d["v"] == 1 and d["state"] == "completed" and d["reason"] == "all_targets_done"
+assert d["hits"] >= 1 and len(d["recent_hits"]) >= 1
+h = d["recent_hits"][0]
+assert h["saved"] is True and h["file"] and len(h["files"]) >= 1 and h["uq"].startswith("UQ")
+' "$ST14C"; then
+    ok "status.json records completed/all_targets_done and recent_hits without secrets"
+else
+    bad "status.json completed/all_targets_done ($(cat "$ST14C" 2>/dev/null))"
+fi
+[ ! -e "$OUT14C/run.lock" ] && ok "run.lock removed after clean completed exit" || bad "run.lock removed after clean completed exit"
+
+CK14C="$OUT14C/job.checkpoint"
+CKINFO=$("$BIN" --checkpoint-info "$CK14C" --json 2>"$TMP/t14ci.err")
+if "$PY" -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["v"]==1 and d["mode"]=="bip39-12" and isinstance(d["next"], str) and len(d["targets"])==1 and isinstance(d["targets"][0]["hits"], str)' "$CKINFO"; then
+    ok "checkpoint-info --json returns valid v1 schema with 64-bit string counters"
+else
+    bad "checkpoint-info --json ($CKINFO)"
+fi
+REV14=$("$BIN" --reveal "$CK14C" 0 --json 2>"$TMP/t14rv.err")
+if "$PY" -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["v"]==1 and d["mode"]=="bip39-12" and d["index"]=="0" and d["spub"] is None and len(d["pub"])==64 and d["uq"].startswith("UQ") and len(d["phrase"].split())==12' "$REV14"; then
+    ok "reveal --json returns valid v1 schema for bip39-12"
+else
+    bad "reveal --json ($REV14)"
+fi
+
+# T14d: --control stop, run.lock live presence + matching run id, resume with fresh control path
+OUT14D="$TMP/t14d-out"; ST14D="$TMP/t14d-status.json"; CTRL1="$TMP/t14d-ctrl1.txt"; CTRL2="$TMP/t14d-ctrl2.txt"
+rm -rf "$OUT14D" "$ST14D" "$CTRL1" "$CTRL2"
+"$BIN" --mode bip39-12 --suffix ZZZZZZ --power 50 $NOVERIFY \
+       --out "$OUT14D" --status "$ST14D" --status-interval 200 --control "$CTRL1" >"$TMP/t14d.log" 2>&1 &
+PID14D=$!
+WAIT_OK=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+    if [ -f "$OUT14D/run.lock" ] && [ -f "$ST14D" ] && grep -q '"state":"searching"' "$ST14D" 2>/dev/null; then
+        WAIT_OK=1; break
+    fi
+    sleep 0.5
+done
+if [ "$WAIT_OK" = 1 ]; then
+    ok "background search reaches searching state with live run.lock"
+    if "$PY" -c '
+import json, sys
+rl = json.load(open(sys.argv[1], encoding="utf-8"))
+st = json.load(open(sys.argv[2], encoding="utf-8"))
+assert rl["v"] == 1 and rl["run"] == st["run"] and rl["pid"] == st["pid"] and rl["control"] is not None
+' "$OUT14D/run.lock" "$ST14D"; then
+        ok "live run.lock shares exact run id and pid with status.json and records control path"
+    else
+        bad "live run.lock vs status.json mismatch"
+    fi
+    # unknown/partial token must be ignored
+    printf 'notstop\n' > "$CTRL1.tmp" && mv "$CTRL1.tmp" "$CTRL1"
+    sleep 1
+    kill -0 "$PID14D" 2>/dev/null && ok "unknown control token ignored (search keeps running)" || bad "unknown control token stopped search"
+    # real stop command
+    printf 'stop\n' > "$CTRL1.tmp" && mv "$CTRL1.tmp" "$CTRL1"
+    wait "$PID14D"
+    RC14D=$?
+    check "control stop exits with code 0" "$RC14D" "0"
+    if "$PY" -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert d["state"]=="stopped" and d["reason"]=="control"' "$ST14D"; then
+        ok "status.json records terminal state=stopped reason=control"
+    else
+        bad "status.json after control stop ($(cat "$ST14D" 2>/dev/null))"
+    fi
+    [ ! -e "$OUT14D/run.lock" ] && ok "run.lock removed after control stop" || bad "run.lock still present after control stop"
+    [ -f "$CTRL1" ] && ok "control file is not deleted by C" || bad "control file was deleted by C"
+    NEXT_BEFORE=$(next_index "$OUT14D/job.checkpoint")
+    # resume with fresh control path CTRL2: old CTRL1 with 'stop' must not trigger
+    ST14D2="$TMP/t14d-status2.json"; rm -f "$ST14D2"
+    "$BIN" --resume "$OUT14D/job.checkpoint" --tries 32768 $NOVERIFY \
+           --status "$ST14D2" --status-interval 200 --control "$CTRL2" >"$TMP/t14d2.log" 2>&1
+    NEXT_AFTER=$(next_index "$OUT14D/job.checkpoint")
+    if [ -n "$NEXT_BEFORE" ] && [ -n "$NEXT_AFTER" ] && [ "$NEXT_AFTER" -gt "$NEXT_BEFORE" ] && \
+       "$PY" -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert d["state"]=="completed" and d["reason"]=="tries_exhausted"' "$ST14D2"; then
+        ok "resume after control stop continues from saved index ($NEXT_BEFORE -> $NEXT_AFTER) and completes"
+    else
+        bad "resume after control stop (before=$NEXT_BEFORE after=$NEXT_AFTER)"
+    fi
+else
+    bad "background search failed to reach searching state"
+    kill -9 "$PID14D" 2>/dev/null || true
+    wait "$PID14D" 2>/dev/null || true
+fi
+
+# T14e: mode matrix rejections for --status, --control, --status-interval, --json
+for badcmd in \
+    "--bench 5 --status $TMP/s.json" \
+    "--bench 5 --control $TMP/c.txt" \
+    "--random --suffix AAAA --status $TMP/s.json" \
+    "--list-devices --status $TMP/s.json" \
+    "--suffix AAAA --status-interval 500" \
+    "--suffix AAAA --json" \
+    "--selftest-det --json"; do
+    if "$BIN" $badcmd >"$TMP/t14e.log" 2>&1; then
+        bad "mode matrix rejects: $badcmd"
+    else
+        ok "mode matrix rejects: $badcmd"
+    fi
+done
+
+# T14f: OS GPU lock — two real gramvanity processes on the same GPU + kill -9 release
+"$BIN" --mode bip39-12 --bench 20 --device 0 >"$TMP/t14f-hold.log" 2>&1 &
+HOLD_PID=$!
+sleep 3
+OUT_BUSY="$TMP/t14f-busy-out"; ST_BUSY="$TMP/t14f-busy-st.json"; rm -rf "$OUT_BUSY" "$ST_BUSY"
+if "$BIN" --mode bip39-12 --suffix ZZZZZZ --tries 16384 --device 0 $NOVERIFY \
+          --out "$OUT_BUSY" --status "$ST_BUSY" >"$TMP/t14f-contend.log" 2>&1; then
+    bad "second process on busy GPU 0 must exit non-zero"
+else
+    grep -qi 'busy' "$TMP/t14f-contend.log" \
+        && ok "second process on busy GPU 0 exits non-zero with busy error" \
+        || bad "second process on busy GPU 0 failed without busy error ($(cat "$TMP/t14f-contend.log"))"
+fi
+[ ! -e "$OUT_BUSY" ] && ok "busy GPU leaves no job folder" || bad "busy GPU created job folder"
+[ ! -e "$ST_BUSY" ] && ok "busy GPU leaves no status.json" || bad "busy GPU created status.json"
+if "$BIN" --list-devices --json >"$TMP/t14f-ld.log" 2>&1; then
+    ok "--list-devices --json succeeds while GPU 0 is locked"
+else
+    bad "--list-devices --json failed while GPU 0 is locked"
+fi
+kill -9 "$HOLD_PID" 2>/dev/null || true
+wait "$HOLD_PID" 2>/dev/null || true
+OUT_AFTER="$TMP/t14f-after-out"; rm -rf "$OUT_AFTER"
+if "$BIN" --mode bip39-12 --suffix ZZZZZZ --tries 16384 --device 0 $NOVERIFY \
+          --out "$OUT_AFTER" >"$TMP/t14f-after.log" 2>&1; then
+    ok "immediate rerun succeeds after kill -9 of lock holder (OS released GPU lock)"
+else
+    bad "rerun failed after kill -9 of lock holder"
+fi
+
+# T14g: non-ASCII job_dir in checkpoint rejected on --resume without modifying checkpoint
+CK_NA="$TMP/t14g-nonascii.checkpoint"
+cp "$CK14C" "$CK_NA"
+"$PY" -c '
+import sys
+p = sys.argv[1]
+txt = open(p, "r", encoding="utf-8").read()
+out = []
+replaced = 0
+for line in txt.splitlines():
+    if "=" in line and line.split("=", 1)[0].strip() == "job_dir":
+        out.append("job_dir     = \"results/nonascii-\u043f\u0430\u043f\u043a\u0430\"")
+        replaced += 1
+    else:
+        out.append(line)
+assert replaced == 1, f"expected 1 job_dir line, got {replaced}"
+open(p, "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
+' "$CK_NA"
+"$BIN" --checkpoint-fix "$CK_NA" >"$TMP/t14g-fix.log" 2>&1
+BEFORE_NA=$(cat "$CK_NA")
+if "$BIN" --resume "$CK_NA" --tries 16384 $NOVERIFY >"$TMP/t14g-res.log" 2>&1; then
+    bad "resume rejects non-ASCII job_dir inside checkpoint"
+else
+    grep -qi 'non-ASCII' "$TMP/t14g-res.log" \
+        && ok "resume rejects non-ASCII job_dir inside checkpoint" \
+        || bad "resume failed for unexpected reason ($(cat "$TMP/t14g-res.log"))"
+fi
+AFTER_NA=$(cat "$CK_NA")
+check "non-ASCII resume rejection leaves checkpoint untouched" "$AFTER_NA" "$BEFORE_NA"
+
 echo
 echo "passed $PASS, failed $FAIL"
 [ "$FAIL" -eq 0 ]

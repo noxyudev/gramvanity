@@ -10,15 +10,39 @@
 #include <stddef.h> // size_t
 #include <stdint.h> // uint8_t, uint64_t
 
+#include "lockdbg.h"
+
 #ifdef _WIN32
 #include <windows.h> // mutex_t = CRITICAL_SECTION
+#ifdef GV_LOCK_DEBUG
+typedef struct { CRITICAL_SECTION cs; int lock_id; } mutex_t;
+#else
 typedef CRITICAL_SECTION mutex_t;
+#endif
 #else
 #include <pthread.h>
+#ifdef GV_LOCK_DEBUG
+typedef struct { pthread_mutex_t pm; int lock_id; } mutex_t;
+#else
 typedef pthread_mutex_t mutex_t;
+#endif
 #endif
 
 void die(const char *fmt, ...) __attribute__((noreturn));
+// EN: Fatal error with an explicit status.json reason ("gpu_error", "io_error", "usage_error"
+// EN: or "internal_error"). Identical stderr output and exit code 1 to die(); passes the
+// EN: reason and formatted message to the registered fatal hook (if any) before exit(1).
+// RU: Фатальная ошибка с явной причиной для status.json ("gpu_error", "io_error", "usage_error"
+// RU: или "internal_error"). Вывод в stderr и код 1 идентичны die(); передаёт причину и
+// RU: отформатированное сообщение зарегистрированному фатальному хуку (если есть) до exit(1).
+void die_reason(const char *reason, const char *fmt, ...) __attribute__((noreturn));
+// EN: Registers the fatal-status hook called by die()/die_reason() after printing to stderr
+// EN: and before exit(1). Registered only after a successful status_init(), keeping platform.c
+// EN: free of status.h (docs/ui.md section 3). Pass NULL to clear.
+// RU: Регистрирует фатальный хук статуса, вызываемый из die()/die_reason() после печати в
+// RU: stderr и до exit(1). Регистрируется только после успешного status_init(), оставляя
+// RU: platform.c независимым от status.h (docs/ui.md раздел 3). NULL снимает хук.
+void set_fatal_hook(void (*fn)(const char *reason, const char *message));
 double now_sec(void);
 void sleep_ms(int ms);
 void clock_str(char *buf, size_t n);
@@ -38,6 +62,15 @@ void random_bytes(uint8_t *p, size_t n);
 // RU: Идентификатор процесса ОС - для имён временных файлов, которые не столкнутся у двух
 // RU: параллельных запусков.
 int process_id(void);
+// EN: Opaque process-creation token of the current process, as a string: Windows - the
+// EN: GetProcessTimes creation FILETIME (100 ns units since 1601); Linux -
+// EN: "<boot_id>:<starttime>" from /proc/<pid>/stat (field 22, parsed after the last ')').
+// EN: Diagnostics only (lock metadata, run.lock): it never proves liveness by itself.
+// RU: Непрозрачный токен создания текущего процесса в виде строки: Windows - FILETIME
+// RU: создания из GetProcessTimes (100 нс от 1601 года); Linux -
+// RU: "<boot_id>:<starttime>" из /proc/<pid>/stat (поле 22, разбор после последней ')').
+// RU: Только диагностика (метаданные lock-файла, run.lock): сама по себе живость не доказывает.
+void proc_start_token(char *out, size_t n);
 int cpu_count(void);
 // EN: Directory that contains the executable (the tool lives in <root>/opencl/).
 // RU: Каталог, содержащий исполняемый файл (инструмент лежит в <root>/opencl/).
@@ -52,10 +85,25 @@ void mkdir_p(const char *dir);
 // RU: Создаёт новый файл с правами только для владельца и пишет в него текст (сырой I/O без буферов
 // RU: stdio, поэтому безопасно из обработчика консоли Windows).
 int write_new_secret(const char *path, const uint8_t *data, size_t len);
-// EN: Atomic durable write: <path>.tmp then rename over <path>. Used for checkpoints, so a crash or
-// EN: Ctrl+C in the middle of a save can never leave a half-written state file.
-// RU: Атомарная надёжная запись: <path>.tmp, затем переименование поверх <path>. Используется для
-// RU: checkpoint, чтобы сбой или Ctrl+C посреди сохранения не оставили недописанный файл состояния.
+// EN: Atomic write via a per-process temporary file: writes <path>.tmp.<pid>, then replaces <path>.
+// EN: durable=1 additionally flushes to disk (fflush level: _commit/fsync) before the replace, for
+// EN: checkpoints, hit and stop reports; durable=0 skips the flush for the frequent best-effort
+// EN: writes (status.json, and run.lock later). On Windows the replace retries five times with
+// EN: 10/20/40/80/160 ms delays when the target is held by an antivirus, an indexer or an open
+// EN: viewer (ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION); POSIX rename needs no retry. When all
+// EN: attempts fail, the temporary file is removed and the previous <path> stays intact.
+// RU: Атомарная запись через временный файл конкретного процесса: пишет <path>.tmp.<pid>, затем
+// RU: заменяет <path>. durable=1 дополнительно сбрасывает на диск (_commit/fsync) перед заменой -
+// RU: для checkpoint, hit- и stop-отчётов; durable=0 без сброса, для частых best-effort записей
+// RU: (status.json, позже run.lock). На Windows замена при занятом цели-файле (антивирус,
+// RU: индексатор, открытый просмотрщик; ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION) повторяется
+// RU: пять раз с паузами 10/20/40/80/160 мс; POSIX rename в повторах не нуждается. После всех
+// RU: попыток временный файл удаляется, прежний <path> остаётся нетронутым.
+int write_file_replace(const char *path, const uint8_t *data, size_t len, int durable);
+// EN: Atomic durable write (durable=1 above). Used for checkpoints, so a crash or Ctrl+C in the
+// EN: middle of a save can never leave a half-written state file.
+// RU: Атомарная надёжная запись (durable=1 выше). Используется для checkpoint, чтобы сбой или
+// RU: Ctrl+C посреди сохранения не оставили недописанный файл состояния.
 int write_file_atomic(const char *path, const uint8_t *data, size_t len);
 // EN: dir/name, made unique with a -2, -3 ... suffix if the file already exists.
 // RU: dir/name, уникализируется суффиксом -2, -3 ... если файл уже существует.
@@ -64,6 +112,11 @@ int parse_u64(const char *s, uint64_t *out);
 int add_ovf_u64(uint64_t a, uint64_t b, uint64_t *r);
 
 void mutex_init(mutex_t *m);
+#ifdef GV_LOCK_DEBUG
+void mutex_tag(mutex_t *m, int lock_id);
+#else
+#define mutex_tag(m, id) ((void)0)
+#endif
 void mutex_lock(mutex_t *m);
 void mutex_unlock(mutex_t *m);
 // EN: Runs fn(ctx, tid, nt) on nt threads and waits for all of them.

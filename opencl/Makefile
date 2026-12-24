@@ -11,8 +11,14 @@
 # RU: embedded.h (ядра + словарь) генерируется из sha512_consts.h, kernel.cl, ed25519_gpu.cl и
 # RU: english.txt; перегенерировать можно командой `make embed`. Нужен Python 3; если доступен
 # RU: только `python`, запускайте `make embed PYTHON=python`.
-SRC = src/main.c src/platform.c src/options.c src/pattern.c src/crypto.c src/detsearch.c src/addresses.c src/gpu.c src/stats.c src/checkpoint.c src/hits.c src/search.c src/selftest.c src/i18n.c ed25519_fast.c sha256.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c
+SRC = src/main.c src/platform.c src/options.c src/pattern.c src/crypto.c src/detsearch.c src/addresses.c src/gpu.c src/gpulock.c src/stats.c src/checkpoint.c src/hits.c src/search.c src/selftest.c src/i18n.c src/json.c src/status.c ed25519_fast.c sha256.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c
+SRC += src/control.c
+SRC += src/runlock.c
 CFLAGS ?= -O3 -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation
+LOCK_CFLAGS =
+ifeq ($(DEBUG_LOCKS),1)
+  LOCK_CFLAGS = -DGV_LOCK_DEBUG
+endif
 
 # EN: Python interpreter for `make embed` (tools/embed.py); override on the command line.
 # RU: Интерпретатор Python для `make embed` (tools/embed.py); переопределяется из командной строки.
@@ -48,7 +54,7 @@ endif
 # EN: -I.: src/*.c resolve "embedded.h", "sha256.h" and the third_party headers relative to opencl/.
 # RU: -I.: файлы src/*.c находят "embedded.h", "sha256.h" и заголовки third_party относительно opencl/.
 gramvanity$(EXE): $(SRC) embedded.h sha256.h
-	$(CC) $(CFLAGS) -I. -o $@ $(SRC) $(LIBS)
+	$(CC) $(CFLAGS) $(LOCK_CFLAGS) -I. -o $@ $(SRC) $(LIBS)
 
 # EN: Regenerate embedded.h after editing kernel.cl, ed25519_gpu.cl, sha512_consts.h or english.txt.
 # RU: Перегенерировать embedded.h после правки kernel.cl, ed25519_gpu.cl, sha512_consts.h или english.txt.

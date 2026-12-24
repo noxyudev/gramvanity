@@ -1,0 +1,858 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-state="idle">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>gramvanity</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+  <!-- Floating Pill Toast Host (0px layout shift, z-index above all modals) -->
+  <div id="toastHost" class="toast-host" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Centralized SVG icon sprite: 24x24, stroke-width 2, round caps/joins, centered at (12,12) -->
+  <svg xmlns="http://www.w3.org/2000/svg" class="hidden" aria-hidden="true">
+    <defs>
+      <symbol id="ic-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M20 20l-4.9-4.9"/></symbol>
+      <symbol id="ic-activity" viewBox="0 0 24 24"><polyline points="21 12 17.5 12 14.5 19.5 9.5 4.5 6.5 12 3 12"/></symbol>
+      <symbol id="ic-history" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></symbol>
+      <symbol id="ic-terminal" viewBox="0 0 24 24"><polyline points="4 16 10 11 4 6"/><line x1="12" y1="18" x2="20" y2="18"/></symbol>
+      <symbol id="ic-gpu" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="8.5" cy="12" r="2.5"/><circle cx="15.5" cy="12" r="2.5"/></symbol>
+      <symbol id="ic-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></symbol>
+      <symbol id="ic-power" viewBox="0 0 24 24"><path d="M18.36 6.64a9 9 0 1 1-12.72 0"/><line x1="12" y1="3" x2="12" y2="12"/></symbol>
+      <symbol id="ic-gauge" viewBox="0 0 24 24"><path d="M12 15l3.5-3.5"/><path d="M4.2 18.8a9 9 0 1 1 15.6 0"/></symbol>
+      <symbol id="ic-bell" viewBox="0 0 24 24"><path d="M18 8.5a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></symbol>
+      <symbol id="ic-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="ic-eye-off" viewBox="0 0 24 24"><path d="M10.6 5.7A9.7 9.7 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a15.3 15.3 0 0 1-3.1 4"/><path d="M6.3 7.3A15.4 15.4 0 0 0 2.5 12s3.5 6.5 9.5 6.5c1.5 0 2.8-.3 4-.9"/><line x1="3" y1="3" x2="21" y2="21"/></symbol>
+      <symbol id="ic-folder" viewBox="0 0 24 24"><path d="M21 18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h4.5l2 2.5H19a2 2 0 0 1 2 2z"/></symbol>
+      <symbol id="ic-refresh" viewBox="0 0 24 24"><polyline points="20.5 4.5 20.5 9.5 15.5 9.5"/><path d="M19.5 14.5A8 8 0 1 1 17.6 6.8L20.5 9.5"/></symbol>
+      <symbol id="ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M6 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1"/></symbol>
+      <symbol id="ic-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8.5" x2="12.01" y2="8.5"/></symbol>
+      <symbol id="ic-plus" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></symbol>
+      <symbol id="ic-play" viewBox="0 0 24 24"><polygon points="7 5 19 12 7 19 7 5"/></symbol>
+      <symbol id="ic-pause" viewBox="0 0 24 24"><rect x="6.5" y="5" width="3.5" height="14" rx="1"/><rect x="14" y="5" width="3.5" height="14" rx="1"/></symbol>
+      <symbol id="ic-chevron-down" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></symbol>
+      <symbol id="ic-check" viewBox="0 0 24 24"><polyline points="4.5 12.5 9.5 17.5 19.5 7.5"/></symbol>
+      <symbol id="ic-close" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></symbol>
+      <symbol id="ic-trash" viewBox="0 0 24 24"><polyline points="4 7 20 7"/><path d="M9 7V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V7"/><path d="M6 7l1 12.5A2 2 0 0 0 9 21h6a2 2 0 0 0 2-1.5L18 7"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></symbol>
+      <symbol id="ic-merge" viewBox="0 0 24 24"><circle cx="7" cy="6" r="2.5"/><circle cx="17" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M7 8.5v2a4 4 0 0 0 5 3.87V15.5"/><path d="M17 8.5v2a4 4 0 0 1-5 3.87"/></symbol>
+      <symbol id="ic-qr" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M21 14v3"/><path d="M14 21h3"/><path d="M21 21h.01"/></symbol>
+      <symbol id="ic-zap" viewBox="0 0 24 24"><polygon points="13 3 4 14 12 14 11 21 20 10 12 10 13 3"/></symbol>
+      <symbol id="ic-alert" viewBox="0 0 24 24"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></symbol>
+    </defs>
+  </svg>
+
+  <div class="app-shell">
+    <!-- ==================== FIXED LEFT SIDEBAR ==================== -->
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <span class="brand-wrap">
+          <svg class="brand-mark" viewBox="0 0 36 32" fill="none" aria-hidden="true">
+            <path d="M16.5 1H4.5C1.8 1 0.2 3.9 1.6 6.2L16.5 31V1Z" fill="currentColor"/>
+            <path d="M19.5 1H31.5C34.2 1 35.8 3.9 34.4 6.2L19.5 31V1Z" fill="var(--accent)"/>
+          </svg>
+          <span class="brand-title">gramvanity</span>
+        </span>
+        <button id="btnSettings" type="button" class="icon-btn tab" data-tab="settings" aria-pressed="false" data-i18n-aria="nav_settings" aria-label="Settings">
+          <svg class="ic" aria-hidden="true"><use href="#ic-settings"/></svg>
+        </button>
+      </div>
+
+      <nav class="side-nav" role="tablist" aria-label="Navigation">
+        <button type="button" class="nav-item tab active" role="tab" aria-selected="true" data-tab="constructor">
+          <span class="nav-left">
+            <svg class="ic" aria-hidden="true"><use href="#ic-search"/></svg>
+            <span data-i18n="nav_constructor">Search</span>
+          </span>
+        </button>
+        <button type="button" class="nav-item tab" role="tab" aria-selected="false" data-tab="dashboard">
+          <span class="nav-left">
+            <svg class="ic" aria-hidden="true"><use href="#ic-activity"/></svg>
+            <span data-i18n="nav_dashboard">Monitor</span>
+          </span>
+          <span id="navHitsBadge" class="chip accent tabular hidden">0</span>
+        </button>
+        <button type="button" class="nav-item tab" role="tab" aria-selected="false" data-tab="history">
+          <span class="nav-left">
+            <svg class="ic" aria-hidden="true"><use href="#ic-history"/></svg>
+            <span data-i18n="nav_history">History</span>
+          </span>
+        </button>
+        <button type="button" class="nav-item tab" role="tab" aria-selected="false" data-tab="logs">
+          <span class="nav-left">
+            <svg class="ic" aria-hidden="true"><use href="#ic-terminal"/></svg>
+            <span data-i18n="nav_logs">Logs</span>
+          </span>
+        </button>
+        <button type="button" class="nav-item tab" role="tab" aria-selected="false" data-tab="diagnostics">
+          <span class="nav-left">
+            <svg class="ic" aria-hidden="true"><use href="#ic-gpu"/></svg>
+            <span data-i18n="nav_diagnostics">Devices</span>
+          </span>
+        </button>
+      </nav>
+
+      <div class="sidebar-divider"></div>
+
+      <!-- Fixed Session Power Dock (zero layout shift) -->
+      <div class="power-dock">
+        <div class="hero-panel">
+          <button id="btnPowerToggle" type="button" class="hero-btn" data-i18n-aria="aria_power" aria-label="Start or stop search">
+            <svg class="ic ic-hero" aria-hidden="true"><use href="#ic-power"/></svg>
+          </button>
+          <div class="hero-meta">
+            <div id="heroTimer" class="hero-timer num">00:00:00</div>
+            <div id="heroPrimaryLine" class="hero-primary tabular" data-i18n="hero_idle_hint">Click to start</div>
+            <div id="heroSubText" class="hero-sub tabular">GPU 0 · tg-wallet · UQ</div>
+          </div>
+        </div>
+
+        <div class="quick-group">
+          <div class="qg-row stack">
+            <div class="qg-row-head">
+              <span class="qg-label">
+                <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-gauge"/></svg>
+                <span class="qg-label-txt">
+                  <span data-i18n="rail_power">GPU power</span>
+                </span>
+              </span>
+              <span id="powerValLabel" class="qg-val tabular">65%</span>
+            </div>
+            <input id="fPower" type="range" min="1" max="100" step="1" value="65" data-i18n-aria="rail_power" aria-label="GPU power">
+          </div>
+
+          <div class="qg-row">
+            <span class="qg-label">
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-bell"/></svg>
+              <span class="qg-label-txt">
+                <span data-i18n="rail_notif">Notifications</span>
+              </span>
+            </span>
+            <label class="switch">
+              <input id="railNotif" type="checkbox">
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="sidebar-foot">
+        <span class="status-line">
+          <span class="status-dot"></span>
+          <span id="railStatusLine" data-i18n="status_idle">Idle</span>
+        </span>
+        <span id="railHostInfo" class="tabular">127.0.0.1</span>
+      </div>
+    </aside>
+
+    <!-- ==================== RIGHT WORKSPACE ==================== -->
+    <main class="workspace">
+      <!-- ==================== TAB 1: SEARCH (V1 Focused Composer) ==================== -->
+      <section id="tab-constructor" class="tab-panel" role="tabpanel">
+        <div class="section-bar">
+          <h1 class="section-title" data-i18n="section_new_search">New Search</h1>
+          <div class="section-actions">
+            <button id="btnAddTarget" type="button" class="btn sm soft-accent">
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-plus"/></svg>
+              <span data-i18n="btn_add_target">Target</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Collapsible Estimate Capsule -->
+        <div id="estimateBox" class="estimate-capsule muted tabular" data-i18n="estimate_waiting">
+          Enter a prefix or suffix to estimate difficulty and time
+        </div>
+        <div id="estimateDetails" class="grouped-list plain hidden"></div>
+
+        <!-- Targets -->
+        <div id="targetsList" class="targets-list"></div>
+
+        <!-- Search Parameters (V1: Wallet & Form + GPU + Collapsible Limits & CPU) -->
+        <div class="group-caption" data-i18n="section_global">Search Parameters</div>
+        <div class="panel">
+          <div class="setting-list">
+            <div class="setting-row">
+              <span class="setting-name-row">
+                <span class="setting-name" data-i18n="field_wallet_form">Wallet &amp; form</span>
+                <button type="button" class="info-btn" data-info="mode" data-i18n-aria="aria_info" aria-label="Info"><svg class="ic ic-xs" aria-hidden="true"><use href="#ic-info"/></svg></button>
+              </span>
+              <div class="inline-controls-wrap">
+                <div class="seg-control" data-seg-for="fMode">
+                  <button type="button" class="seg-opt active" data-val="tg-wallet">tg-wallet</button>
+                  <button type="button" class="seg-opt" data-val="bip39-12">bip39-12</button>
+                  <button type="button" class="seg-opt" data-val="bip39-24">bip39-24</button>
+                  <button type="button" class="seg-opt" data-val="ton-24">ton-24</button>
+                </div>
+                <select id="fMode" class="hidden" aria-hidden="true">
+                  <option value="tg-wallet">tg-wallet</option>
+                  <option value="bip39-12">bip39-12</option>
+                  <option value="bip39-24">bip39-24</option>
+                  <option value="ton-24">ton-24</option>
+                </select>
+                <div class="seg-control" data-seg-for="fForm">
+                  <button type="button" class="seg-opt active" data-val="uq">UQ</button>
+                  <button type="button" class="seg-opt" data-val="eq">EQ</button>
+                </div>
+                <select id="fForm" class="hidden" aria-hidden="true">
+                  <option value="uq">UQ</option>
+                  <option value="eq">EQ</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <span class="setting-name-row">
+                <span class="setting-name" data-i18n="field_device">GPU</span>
+              </span>
+              <div class="device-picker" data-device-picker="fDevice">
+                <button type="button" class="device-trigger" aria-haspopup="listbox" aria-expanded="false">
+                  <span class="device-idx-badge tabular">0</span>
+                  <span class="device-trigger-name" data-i18n="device_default">Default GPU</span>
+                  <span class="chip hidden"></span>
+                  <svg class="ic ic-sm device-chevron" aria-hidden="true"><use href="#ic-chevron-down"/></svg>
+                </button>
+                <div class="device-menu hidden" role="listbox"></div>
+                <input id="fDevice" type="hidden" value="0">
+              </div>
+            </div>
+
+            <details id="searchAdvancedDetails" class="clean-acc">
+              <summary class="clean-acc-sum">
+                <span class="clean-acc-title">
+                  <span data-i18n="section_advanced_limits">Limits &amp; CPU threads</span>
+                  <span id="advancedSummary" class="muted tabular"></span>
+                </span>
+                <svg class="ic ic-sm acc-chev" aria-hidden="true"><use href="#ic-chevron-down"/></svg>
+              </summary>
+              <div class="clean-acc-body setting-list">
+                <div class="setting-row">
+                  <span class="setting-name-row">
+                    <span class="setting-name" data-i18n="field_threads">CPU threads</span>
+                  </span>
+                  <div class="stepper-wrap">
+                    <span id="chipFThreadsZero" class="chip quiet" data-i18n="val_auto">Auto</span>
+                    <div class="stepper" data-stepper-for="fThreads" data-min="0" data-max="1024" data-step="1" data-zero-chip="chipFThreadsZero">
+                      <button type="button" class="stepper-btn" data-dec data-i18n-aria="aria_dec" aria-label="Decrease">−</button>
+                      <input id="fThreads" class="stepper-input tabular" type="number" min="0" max="1024" value="0" data-i18n-aria="field_threads" aria-label="CPU threads">
+                      <button type="button" class="stepper-btn" data-inc data-i18n-aria="aria_inc" aria-label="Increase">+</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <span class="setting-name-row">
+                    <span class="setting-name" data-i18n="field_tries_short">Attempts limit</span>
+                  </span>
+                  <div class="stepper-wrap">
+                    <span id="chipFTriesZero" class="chip quiet" data-i18n="val_unlimited">Unlimited</span>
+                    <div class="stepper" data-stepper-for="fTries" data-min="0" data-max="999999999999" data-step="100000" data-zero-chip="chipFTriesZero">
+                      <button type="button" class="stepper-btn" data-dec data-i18n-aria="aria_dec" aria-label="Decrease">−</button>
+                      <input id="fTries" class="stepper-input wide-step tabular" type="number" min="0" value="0" data-i18n-aria="field_tries_short" aria-label="Attempts limit">
+                      <button type="button" class="stepper-btn" data-inc data-i18n-aria="aria_inc" aria-label="Increase">+</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <span class="setting-name-row">
+                    <span class="setting-name" data-i18n="field_stop_short">Stop at phrase</span>
+                  </span>
+                  <div class="stepper-wrap">
+                    <span id="chipFStopZero" class="chip quiet" data-i18n="val_unlimited">Unlimited</span>
+                    <div class="stepper" data-stepper-for="fStopAfter" data-min="0" data-max="999999999999" data-step="100000" data-zero-chip="chipFStopZero">
+                      <button type="button" class="stepper-btn" data-dec data-i18n-aria="aria_dec" aria-label="Decrease">−</button>
+                      <input id="fStopAfter" class="stepper-input wide-step tabular" type="number" min="0" value="0" data-i18n-aria="field_stop_short" aria-label="Stop at phrase">
+                      <button type="button" class="stepper-btn" data-inc data-i18n-aria="aria_inc" aria-label="Increase">+</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div id="deviceWarn" class="banner warn hidden"></div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 2: MONITOR (V2 Compact Strip + 2-Col Split) ==================== -->
+      <section id="tab-dashboard" class="tab-panel hidden" role="tabpanel">
+        <div class="section-bar">
+          <div class="section-title-group">
+            <h1 class="section-title" data-i18n="section_metrics">Monitor</h1>
+          </div>
+          <div class="section-actions">
+            <span id="roBadge" class="chip warn hidden" data-i18n="readonly_badge">Read-only (owned by another UI)</span>
+            <span id="stateBadge" class="chip">Idle</span>
+          </div>
+        </div>
+
+        <!-- Compact Telemetry Strip (V2) -->
+        <div class="tele-strip">
+          <div class="tele-strip-top">
+            <div class="inst-speed-group">
+              <span id="mRate" class="inst-speed num idle-muted">0</span>
+              <span class="inst-unit" data-i18n="unit_per_sec">phrases/s</span>
+            </div>
+            <div class="tele-inline-stats tabular">
+              <span class="tele-stat-pair"><span class="muted" data-i18n="metric_chance">Probability</span> <strong id="mChance">—</strong></span>
+              <span class="tele-stat-pair"><span class="muted" data-i18n="metric_phrases">Checked</span> <strong id="mPhrases">0</strong></span>
+              <span class="tele-stat-pair"><span class="muted" data-i18n="metric_avg_time">Avg. time</span> <strong id="mAvgTime" class="muted">—</strong></span>
+              <span class="tele-stat-pair"><span class="muted" data-i18n="metric_eta">Time left</span> <strong id="mEta" class="muted">—</strong></span>
+              <span class="tele-stat-pair"><span class="muted" data-i18n="metric_ckpt_age">Checkpoint</span> <strong id="mCkptAge" class="muted">—</strong></span>
+            </div>
+            <div class="inst-found-group tabular">
+              <span class="muted" data-i18n="metric_hits">Found</span>
+              <strong id="mHits" class="inst-hits-val">0</strong>
+              <span id="mVerifiedChip" class="chip ok hidden"></span>
+              <span id="mSkippedChip" class="chip warn hidden"></span>
+            </div>
+          </div>
+          <progress id="chanceProgress" class="thin-progress" max="100" value="0"></progress>
+          <div id="mPositionRow" class="inst-pos-row muted tabular hidden"></div>
+        </div>
+
+        <!-- 2-Column Split: Targets Left, Found Right -->
+        <div class="monitor-split">
+          <div class="split-col">
+            <div class="group-caption" data-i18n="section_targets_progress">Targets</div>
+            <div id="dashTargets"></div>
+          </div>
+          <div class="split-col">
+            <div class="group-caption" data-i18n="section_recent_hits">Found</div>
+            <div id="dashHits" class="hits-stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 3: HISTORY (V2 Master-Detail + Select Mode) ==================== -->
+      <section id="tab-history" class="tab-panel hidden" role="tabpanel">
+        <div class="section-bar">
+          <h1 class="section-title" data-i18n="section_history">History</h1>
+          <div class="section-actions">
+            <button type="button" class="info-btn" data-info="history_merge" data-i18n-aria="aria_info" aria-label="Info"><svg class="ic ic-xs" aria-hidden="true"><use href="#ic-info"/></svg></button>
+            <button id="btnMergeJobs" type="button" class="btn sm soft-accent">
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-merge"/></svg>
+              <span id="btnMergeJobsLabel" data-i18n="btn_merge">Merge</span>
+            </button>
+            <button id="btnCancelMerge" type="button" class="btn sm hidden" data-i18n="btn_cancel">Cancel</button>
+            <button id="btnRefreshJobs" type="button" class="btn sm">
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-refresh"/></svg>
+              <span data-i18n="btn_refresh">Refresh</span>
+            </button>
+          </div>
+        </div>
+        <div class="history-split">
+          <div id="jobsList" class="split-col"></div>
+          <div id="jobDetailPane" class="split-col"></div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 4: LOGS ==================== -->
+      <section id="tab-logs" class="tab-panel hidden" role="tabpanel">
+        <div class="section-bar">
+          <h1 class="section-title" data-i18n="section_logs">Logs</h1>
+          <div class="section-actions">
+            <button id="btnCopyLogs" type="button" class="btn sm">
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-copy"/></svg>
+              <span data-i18n="btn_copy">Copy</span>
+            </button>
+            <button id="btnRefreshLogs" type="button" class="btn sm">
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-refresh"/></svg>
+              <span data-i18n="btn_refresh">Refresh</span>
+            </button>
+          </div>
+        </div>
+        <div id="logsEmpty" class="hidden"></div>
+        <pre id="logBox" class="log-box"></pre>
+      </section>
+
+      <!-- ==================== TAB 5: DEVICES & DIAGNOSTICS (V2 2-Column Split) ==================== -->
+      <section id="tab-diagnostics" class="tab-panel hidden" role="tabpanel">
+        <div class="section-bar">
+          <h1 class="section-title" data-i18n="section_devices">Devices</h1>
+          <button id="btnRefreshDevices" type="button" class="btn sm">
+            <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-refresh"/></svg>
+            <span data-i18n="btn_refresh">Refresh</span>
+          </button>
+        </div>
+
+        <div class="diag-split">
+          <!-- Left column: GPUs + Benchmark -->
+          <div class="split-col">
+            <div class="group-caption" data-i18n="section_opencl_gpus">OpenCL GPUs</div>
+            <div id="devicesList"></div>
+
+            <div class="group-caption">
+              <span data-i18n="section_benchmark">Benchmark</span>
+            </div>
+            <div class="panel">
+              <div class="setting-list">
+                <div class="setting-row">
+                  <span class="setting-name" data-i18n="field_device">GPU</span>
+                  <span id="benchGpuLabel" class="secondary tabular">GPU 0</span>
+                </div>
+                <div class="setting-row">
+                  <span class="setting-name" data-i18n="field_mode">Wallet mode</span>
+                  <div class="seg-control" data-seg-for="bMode">
+                    <button type="button" class="seg-opt active" data-val="tg-wallet">tg-wallet</button>
+                    <button type="button" class="seg-opt" data-val="bip39-12">bip39-12</button>
+                    <button type="button" class="seg-opt" data-val="bip39-24">bip39-24</button>
+                    <button type="button" class="seg-opt" data-val="ton-24">ton-24</button>
+                  </div>
+                  <select id="bMode" class="hidden" aria-hidden="true">
+                    <option value="tg-wallet">tg-wallet</option>
+                    <option value="bip39-12">bip39-12</option>
+                    <option value="bip39-24">bip39-24</option>
+                    <option value="ton-24">ton-24</option>
+                  </select>
+                </div>
+                <div class="setting-row">
+                  <span class="setting-name" data-i18n="diag_bench_duration">Duration</span>
+                  <div class="seg-control" data-seg-for="bSec">
+                    <button type="button" class="seg-opt" data-val="15" data-i18n="dur_15s">15 s</button>
+                    <button type="button" class="seg-opt active" data-val="30" data-i18n="dur_30s">30 s</button>
+                    <button type="button" class="seg-opt" data-val="60" data-i18n="dur_60s">60 s</button>
+                    <button type="button" class="seg-opt" data-val="120" data-i18n="dur_120s">120 s</button>
+                  </div>
+                  <select id="bSec" class="hidden" aria-hidden="true">
+                    <option value="15">15</option>
+                    <option value="30" selected>30</option>
+                    <option value="60">60</option>
+                    <option value="120">120</option>
+                  </select>
+                </div>
+                <div class="setting-row">
+                  <span class="setting-name" data-i18n="field_power">GPU power</span>
+                  <div class="stepper" data-stepper-for="bPower" data-min="1" data-max="100" data-step="5">
+                    <button type="button" class="stepper-btn" data-dec data-i18n-aria="aria_dec" aria-label="Decrease">−</button>
+                    <input id="bPower" class="stepper-input tabular" type="number" min="1" max="100" value="65" data-i18n-aria="field_power" aria-label="GPU power">
+                    <span class="stepper-unit">%</span>
+                    <button type="button" class="stepper-btn" data-inc data-i18n-aria="aria_inc" aria-label="Increase">+</button>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <span id="benchStatusText" class="muted" data-i18n="diag_bench_hint">Measures real GPU speed for time estimates.</span>
+                  <button id="btnRunBench" type="button" class="btn sm primary">
+                    <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-play"/></svg>
+                    <span data-i18n="btn_run_bench">Measure</span>
+                  </button>
+                </div>
+              </div>
+              <details id="benchLogDetails" class="log-details hidden">
+                <summary data-i18n="diag_show_log">Output log</summary>
+                <pre id="benchOutput" class="log-box compact-log"></pre>
+              </details>
+            </div>
+          </div>
+
+          <!-- Right column: Speed Profiles + System Check -->
+          <div class="split-col">
+            <div class="group-caption">
+              <span data-i18n="section_bench_profiles">Speed Profiles</span>
+            </div>
+            <div id="profilesList"></div>
+
+            <div class="group-caption group-caption-split">
+              <span data-i18n="section_system_diag">System Check</span>
+              <button id="btnCopyDiag" type="button" class="btn sm hidden">
+                <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-copy"/></svg>
+                <span data-i18n="btn_copy_diag">Copy report</span>
+              </button>
+            </div>
+            <div class="panel">
+              <div class="setting-list">
+                <div class="setting-row">
+                  <span class="setting-name-row">
+                    <span class="setting-name" data-i18n="diag_doctor_label">System Check</span>
+                  </span>
+                  <button id="btnRunDoctor" type="button" class="btn sm soft-accent" data-i18n="btn_run_doctor">Check</button>
+                </div>
+                <div class="setting-row">
+                  <span class="setting-name-row">
+                    <span class="setting-name" data-i18n="diag_selftest_label">CPU Self-Test</span>
+                  </span>
+                  <button id="btnRunSelftest" type="button" class="btn sm" data-i18n="btn_run_selftest">Run</button>
+                </div>
+              </div>
+              <div id="doctorChecksBox" class="hidden"></div>
+              <div id="selftestResultBanner" class="banner ok hidden"></div>
+              <details id="diagLogDetails" class="log-details hidden">
+                <summary data-i18n="diag_show_log">Output log</summary>
+                <pre id="diagOutput" class="log-box compact-log"></pre>
+              </details>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 6: SETTINGS (V2 2-Col Grid + Instant-Apply) ==================== -->
+      <section id="tab-settings" class="tab-panel hidden" role="tabpanel">
+        <div class="section-bar">
+          <h1 class="section-title" data-i18n="section_settings">Settings</h1>
+          <span id="settingsSaveStatus" class="chip ok hidden">
+            <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-check"/></svg>
+            <span data-i18n="settings_saved_short">Saved</span>
+          </span>
+        </div>
+
+        <div class="settings-split">
+          <!-- Left: Interface -->
+          <div class="split-col">
+            <div class="group-caption" data-i18n="section_app_ui">Interface</div>
+            <div class="panel">
+              <div class="setting-list">
+                <div class="setting-row">
+                  <span class="setting-name-row">
+                    <span class="setting-name" data-i18n="setting_lang">Language</span>
+                  </span>
+                  <div class="seg-control" data-seg-for="sLang">
+                    <button type="button" class="seg-opt active" data-val="en">English</button>
+                    <button type="button" class="seg-opt" data-val="ru">Русский</button>
+                  </div>
+                  <select id="sLang" class="hidden" aria-hidden="true">
+                    <option value="en">English</option>
+                    <option value="ru">Русский</option>
+                  </select>
+                  <select id="sTheme" class="hidden" aria-hidden="true">
+                    <option value="dark">Dark</option>
+                  </select>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-col-txt">
+                    <span class="setting-name-row">
+                      <span class="setting-name" data-i18n="setting_notifications">Notifications</span>
+                    </span>
+                    <span id="notifPermHint" class="setting-sub"></span>
+                  </div>
+                  <label class="switch">
+                    <input id="sNotifications" type="checkbox">
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+
+                <div class="setting-row">
+                  <span class="setting-name-row">
+                    <span class="setting-name" data-i18n="setting_sound">Sound on hit</span>
+                  </span>
+                  <label class="switch">
+                    <input id="sSound" type="checkbox">
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-col-txt">
+                    <span class="setting-name-row">
+                      <span class="setting-name" data-i18n="setting_tray">Tray icon (Windows)</span>
+                    </span>
+                    <span class="setting-sub" data-i18n="setting_tray_restart">Applies after restarting gramvanity</span>
+                  </div>
+                  <label class="switch">
+                    <input id="sTray" type="checkbox">
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Defaults for New Searches -->
+          <div class="split-col">
+            <div class="group-caption">
+              <span data-i18n="section_defaults">Defaults</span>
+            </div>
+            <div class="panel">
+              <div class="setting-list">
+                <div class="setting-row">
+                  <span class="setting-name-row">
+                    <span class="setting-name" data-i18n="field_mode">Wallet mode</span>
+                  </span>
+                  <div class="seg-control" data-seg-for="sMode">
+                    <button type="button" class="seg-opt active" data-val="tg-wallet">tg-wallet</button>
+                    <button type="button" class="seg-opt" data-val="bip39-12">bip39-12</button>
+                    <button type="button" class="seg-opt" data-val="bip39-24">bip39-24</button>
+                    <button type="button" class="seg-opt" data-val="ton-24">ton-24</button>
+                  </div>
+                  <select id="sMode" class="hidden" aria-hidden="true">
+                    <option value="tg-wallet">tg-wallet</option>
+                    <option value="bip39-12">bip39-12</option>
+                    <option value="bip39-24">bip39-24</option>
+                    <option value="ton-24">ton-24</option>
+                  </select>
+                </div>
+
+                <div class="setting-row">
+                  <span class="setting-name-row">
+                    <span class="setting-name" data-i18n="field_form">Address form</span>
+                  </span>
+                  <div class="seg-control" data-seg-for="sForm">
+                    <button type="button" class="seg-opt active" data-val="uq">UQ</button>
+                    <button type="button" class="seg-opt" data-val="eq">EQ</button>
+                  </div>
+                  <select id="sForm" class="hidden" aria-hidden="true">
+                    <option value="uq">UQ</option>
+                    <option value="eq">EQ</option>
+                  </select>
+                </div>
+
+                <div class="setting-row">
+                  <span class="setting-name-row">
+                    <span class="setting-name" data-i18n="field_power">GPU power</span>
+                  </span>
+                  <div class="stepper" data-stepper-for="sPower" data-min="1" data-max="100" data-step="5">
+                    <button type="button" class="stepper-btn" data-dec data-i18n-aria="aria_dec" aria-label="Decrease">−</button>
+                    <input id="sPower" class="stepper-input tabular" type="number" min="1" max="100" value="65" data-i18n-aria="field_power" aria-label="GPU power">
+                    <span class="stepper-unit">%</span>
+                    <button type="button" class="stepper-btn" data-inc data-i18n-aria="aria_inc" aria-label="Increase">+</button>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <span class="setting-name-row">
+                    <span class="setting-name" data-i18n="field_threads">CPU threads</span>
+                  </span>
+                  <div class="stepper-wrap">
+                    <span id="chipSThreadsZero" class="chip quiet" data-i18n="val_auto">Auto</span>
+                    <div class="stepper" data-stepper-for="sThreads" data-min="0" data-max="1024" data-step="1" data-zero-chip="chipSThreadsZero">
+                      <button type="button" class="stepper-btn" data-dec data-i18n-aria="aria_dec" aria-label="Decrease">−</button>
+                      <input id="sThreads" class="stepper-input tabular" type="number" min="0" max="1024" value="0" data-i18n-aria="field_threads" aria-label="CPU threads">
+                      <button type="button" class="stepper-btn" data-inc data-i18n-aria="aria_inc" aria-label="Increase">+</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <span class="setting-name-row">
+                    <span class="setting-name" data-i18n="field_device">GPU</span>
+                  </span>
+                  <div class="device-picker" data-device-picker="sDevice">
+                    <button type="button" class="device-trigger" aria-haspopup="listbox" aria-expanded="false">
+                      <span class="device-idx-badge tabular">0</span>
+                      <span class="device-trigger-name" data-i18n="device_default">Default GPU</span>
+                      <span class="chip hidden"></span>
+                      <svg class="ic ic-sm device-chevron" aria-hidden="true"><use href="#ic-chevron-down"/></svg>
+                    </button>
+                    <div class="device-menu hidden" role="listbox"></div>
+                    <input id="sDevice" type="hidden" value="0">
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ==================== INFO MODAL ==================== -->
+  <div id="infoModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="infoModalTitle">
+    <div class="info-modal-card">
+      <div class="info-modal-head">
+        <div class="info-modal-title-wrap">
+          <span class="info-modal-badge"><svg class="ic ic-sm" aria-hidden="true"><use href="#ic-info"/></svg></span>
+          <h2 id="infoModalTitle" class="info-modal-title"></h2>
+        </div>
+        <button id="btnCloseInfo" type="button" class="icon-btn" data-i18n-aria="aria_close" aria-label="Close">
+          <svg class="ic" aria-hidden="true"><use href="#ic-close"/></svg>
+        </button>
+      </div>
+      <div id="infoModalBody" class="info-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- ==================== REVEAL MODAL (3-col numbered word grid) ==================== -->
+  <div id="revealModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="revealModalTitle">
+    <div class="modal-card">
+      <div class="info-modal-head">
+        <h2 id="revealModalTitle" class="info-modal-title" data-i18n="reveal_modal_title">Seed Phrase</h2>
+        <button id="btnCloseReveal" type="button" class="icon-btn" data-i18n-aria="aria_close" aria-label="Close">
+          <svg class="ic" aria-hidden="true"><use href="#ic-close"/></svg>
+        </button>
+      </div>
+      <div class="warn-box">
+        <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-alert"/></svg>
+        <span data-i18n="reveal_warning">Keep this phrase secret. It is kept only in this modal and wiped immediately when closed.</span>
+      </div>
+      <div id="revealMeta" class="reveal-meta-row"></div>
+      <div id="revealPhraseGrid" class="seed-grid mono"></div>
+      <div class="muted modal-hint" data-i18n="reveal_clipboard_warn">
+        Warning: copying places the phrase into the OS clipboard, where other apps may read it.
+      </div>
+      <div class="modal-actions">
+        <button id="btnCopyPhrase" type="button" class="btn danger" data-i18n="btn_copy_phrase">Copy phrase</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== CHECKPOINT MODAL (V1 Flat Inset) ==================== -->
+  <div id="ckptModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ckptModalTitle">
+    <div class="modal-card">
+      <div class="info-modal-head">
+        <h2 id="ckptModalTitle" class="info-modal-title" data-i18n="ckpt_modal_title">Checkpoint Details</h2>
+        <button id="btnCloseCkpt" type="button" class="icon-btn" data-i18n-aria="aria_close" aria-label="Close">
+          <svg class="ic" aria-hidden="true"><use href="#ic-close"/></svg>
+        </button>
+      </div>
+      <div id="ckptMetaRow" class="ckpt-meta-line tabular"></div>
+      <div id="ckptTargetsBox" class="ckpt-targets"></div>
+      <div id="ckptResumePanel" class="modal-inset">
+        <div class="setting-list">
+          <div class="setting-row">
+            <span class="setting-name-row">
+              <span class="setting-name" data-i18n="ckpt_resume_tries">Extend attempts</span>
+            </span>
+            <div class="stepper-wrap">
+              <span id="chipResTriesZero" class="chip quiet" data-i18n="val_unchanged">Unchanged</span>
+              <div class="stepper" data-stepper-for="rTries" data-min="0" data-max="999999999999" data-step="100000" data-zero-chip="chipResTriesZero">
+                <button type="button" class="stepper-btn" data-dec data-i18n-aria="aria_dec" aria-label="Decrease">−</button>
+                <input id="rTries" class="stepper-input wide-step tabular" type="number" min="0" value="0" data-i18n-aria="ckpt_resume_tries" aria-label="Extend attempts">
+                <button type="button" class="stepper-btn" data-inc data-i18n-aria="aria_inc" aria-label="Increase">+</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting-row">
+            <span class="setting-name-row">
+              <span class="setting-name" data-i18n="ckpt_resume_count">New target limit</span>
+            </span>
+            <div class="stepper-wrap">
+              <span id="chipResCountZero" class="chip quiet" data-i18n="val_unchanged">Unchanged</span>
+              <div class="stepper" data-stepper-for="rCount" data-min="0" data-max="10000" data-step="1" data-zero-chip="chipResCountZero">
+                <button type="button" class="stepper-btn" data-dec data-i18n-aria="aria_dec" aria-label="Decrease">−</button>
+                <input id="rCount" class="stepper-input tabular" type="number" min="0" max="10000" value="0" data-i18n-aria="ckpt_resume_count" aria-label="New target limit">
+                <button type="button" class="stepper-btn" data-inc data-i18n-aria="aria_inc" aria-label="Increase">+</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button id="btnCkptToSearch" type="button" class="btn hidden">
+          <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-refresh"/></svg>
+          <span data-i18n="btn_to_search">To Search</span>
+        </button>
+        <button id="btnConfirmResume" type="button" class="btn primary">
+          <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-play"/></svg>
+          <span data-i18n="ckpt_btn_resume">Resume</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== DELETE JOB CONFIRMATION MODAL ==================== -->
+  <div id="confirmDeleteModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle">
+    <div class="modal-card">
+      <div class="info-modal-head">
+        <h2 id="deleteModalTitle" class="info-modal-title" data-i18n="delete_modal_title">Delete Job Folder</h2>
+        <button id="btnCloseDelete" type="button" class="icon-btn" data-i18n-aria="aria_close" aria-label="Close">
+          <svg class="ic" aria-hidden="true"><use href="#ic-close"/></svg>
+        </button>
+      </div>
+      <div class="warn-box danger-box">
+        <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-alert"/></svg>
+        <span data-i18n="delete_modal_warn">The search folder, progress, and all found keys inside will be permanently deleted.</span>
+      </div>
+      <div id="deleteJobPath" class="mono muted modal-hint"></div>
+      <div class="modal-actions">
+        <button id="btnConfirmDelete" type="button" class="btn danger" data-i18n="btn_delete">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== QR CODE MODAL (V1 Telegram Wallet Sheet) ==================== -->
+  <div id="qrModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
+    <div class="modal-card qr-modal-card">
+      <div class="info-modal-head">
+        <h2 id="qrModalTitle" class="info-modal-title" data-i18n="qr_modal_title">Address QR Code</h2>
+        <button id="btnCloseQR" type="button" class="icon-btn" data-i18n-aria="aria_close" aria-label="Close">
+          <svg class="ic" aria-hidden="true"><use href="#ic-close"/></svg>
+        </button>
+      </div>
+      <div class="qr-controls-bar">
+        <div id="qrModeSeg" class="seg-control">
+          <button type="button" class="seg-opt active" data-qrmode="plain" data-i18n="qr_seg_addr">Address</button>
+          <button type="button" class="seg-opt" data-qrmode="transfer" data-i18n="qr_seg_transfer">Transfer</button>
+        </div>
+        <div id="qrFormSeg" class="seg-control hidden">
+          <button type="button" class="seg-opt active" data-qrform="uq">UQ</button>
+          <button type="button" class="seg-opt" data-qrform="eq">EQ</button>
+        </div>
+      </div>
+      <div id="qrStage" class="qr-stage"></div>
+      <div class="addr-inset">
+        <div class="addr-line single-col">
+          <span id="qrTextValue" class="addr-val qr-text"></span>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button id="btnCopyQRText" type="button" class="btn primary full-w">
+          <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-copy"/></svg>
+          <span data-i18n="btn_copy">Copy</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== TG-WALLET ACTIVATION MODAL (V1 Clean 2-Step + Inline QR) ==================== -->
+  <div id="activateModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="activateModalTitle">
+    <div class="modal-card">
+      <div class="info-modal-head">
+        <div class="info-modal-title-wrap">
+          <h2 id="activateModalTitle" class="info-modal-title" data-i18n="activate_modal_title">Activate Telegram Wallet</h2>
+          <button type="button" class="info-btn" data-info="activate_tg" data-i18n-aria="aria_info" aria-label="Info"><svg class="ic ic-xs" aria-hidden="true"><use href="#ic-info"/></svg></button>
+        </div>
+        <button id="btnCloseActivate" type="button" class="icon-btn" data-i18n-aria="aria_close" aria-label="Close">
+          <svg class="ic" aria-hidden="true"><use href="#ic-close"/></svg>
+        </button>
+      </div>
+
+      <div class="step-section">
+        <span class="step-caption" data-i18n="activate_step1">1. Fund this address (min 0.02 GRAM, 0.1 GRAM recommended)</span>
+        <div class="addr-action-row">
+          <button id="btnCopyActivateAddr" type="button" class="addr-copy-btn">
+            <span class="addr-tag">UQ</span>
+            <span id="activateAddrUQ" class="addr-val"></span>
+            <span class="addr-copy-hint" data-i18n="btn_copy">Copy</span>
+          </button>
+          <button id="btnActivateQR" type="button" class="btn icon-only-md" data-i18n-aria="btn_qr" aria-label="QR">
+            <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-qr"/></svg>
+          </button>
+        </div>
+        <div id="activateQRWrap" class="activate-qr-wrap hidden">
+          <div id="activateQRStage" class="qr-stage compact"></div>
+          <span class="muted qr-caption" data-i18n="activate_qr_hint">Scan in Telegram Wallet · 0.1 GRAM</span>
+        </div>
+      </div>
+
+      <div class="step-section">
+        <span class="step-caption" data-i18n="activate_step2">2. Check balance and send activation</span>
+        <div class="notice-strip" id="activateInfoNote">
+          <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-info"/></svg>
+          <span data-i18n="activate_fund_warn">Your seed phrase stays on this computer and is never sent to the browser.</span>
+        </div>
+        <div id="activateStatusBanner" class="banner hidden"></div>
+        <details id="activateDetails" class="log-details hidden">
+          <summary data-i18n="activate_details_toggle">Check details</summary>
+          <pre id="activateOutput" class="log-box compact-log"></pre>
+        </details>
+        <button id="btnActivateFundedCheck" type="button" class="check-row-btn" role="checkbox" aria-checked="false">
+          <span class="custom-check square"><svg class="ic ic-xs" aria-hidden="true"><use href="#ic-check"/></svg></span>
+          <span data-i18n="activate_confirm_funded">I confirm this address is funded (≥ 0.02 GRAM)</span>
+        </button>
+        <input id="chkActivateFunded" type="checkbox" class="hidden" aria-hidden="true">
+      </div>
+
+      <div class="modal-actions">
+        <button id="btnActivateCheck" type="button" class="btn" data-i18n="activate_btn_check">Check balance</button>
+        <button id="btnActivateSend" type="button" class="btn primary" disabled data-i18n="activate_btn_send">Activate</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

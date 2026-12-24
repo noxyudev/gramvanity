@@ -55,6 +55,7 @@ jobs:
         if: runner.os == 'Windows'
         with:
           msystem: UCRT64
+          path-type: inherit
           update: true
           install: >-
             make
@@ -71,10 +72,32 @@ jobs:
         if: runner.os == 'Linux'
         run: opencl/gramvanity --selftest-det
 
-      # ---------------------------------------------------------------- Go verifier
+      # ---------------------------------------------------------------- Go verifier & UI sidecar
 
-      - name: Vet and test the verifier
+      - name: Vet and test the verifier and UI sidecar (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          go vet ./verify-go ./ui/...
+          go test -count=1 ./verify-go
+          go test -race -count=1 ./ui/...
+
+      - name: Vet and test the verifier and UI sidecar (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          go vet ./verify-go ./ui/...
+          go test -count=1 ./verify-go
+          CGO_ENABLED=1 go test -race -count=1 ./ui/...
+
+      - name: Build the UI sidecar (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ui/gramvanity-ui ./ui/cmd/gramvanity-ui
+          ./ui/gramvanity-ui --version
+
+      - name: Build the UI sidecar (Windows)
+        if: runner.os == 'Windows'
         shell: bash
         run: |
-          go vet ./verify-go
-          go test -count=1 ./verify-go
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ui/gramvanity-ui.exe ./ui/cmd/gramvanity-ui
+          ./ui/gramvanity-ui.exe --version

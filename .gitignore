@@ -1,11 +1,24 @@
 # results contain seed phrases: never commit them
 results/
+
+# app-managed data: PR 1 creates data/locks; PR 2+ adds data/jobs, logs, config
+/data/
+/logs/
+/config/
+
+temp/
+
 # build outputs
 opencl/gramvanity
 opencl/gramvanity.exe
 verify-go/w5addr
 verify-go/w5addr.exe
+ui/gramvanity-ui
+ui/gramvanity-ui.exe
+*.exe~
+
 # local agent config and project images: social preview only, never commit
+.agents/
 .zcodeignore
 .zcode/
 logo.png

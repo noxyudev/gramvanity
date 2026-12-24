@@ -141,6 +141,7 @@ fi
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPENCL_DIR="$ROOT_DIR/opencl"
 VERIFY_DIR="$ROOT_DIR/verify-go"
+UI_DIR="$ROOT_DIR/ui"
 
 BUILD_LOG="$(mktemp)" || fail "Could not create a temporary build log." "Не удалось создать временный файл для лога."
 
@@ -243,6 +244,7 @@ if [[ "$CLEAN_BUILD" == "1" ]]; then
     say "=== Clean build requested ===" "=== Запрошена чистая сборка ==="
     make -C "$OPENCL_DIR" clean
     rm -f "$VERIFY_DIR/w5addr.exe" "$VERIFY_DIR/w5addr"
+    rm -f "$UI_DIR/gramvanity-ui.exe" "$UI_DIR/gramvanity-ui"
 fi
 
 # EN: 6. Build the Go verifier.
@@ -259,6 +261,20 @@ say "=== Building Go verifier ===" "=== Сборка Go-верификатора
 
 say "Go verifier: OK" "Go-верификатор: OK"
 printf '\n'
+
+# EN: 6b. Build the gramvanity UI sidecar (static, CGO_ENABLED=0).
+# RU: 6b. Собираем сайдкар gramvanity UI (статический, CGO_ENABLED=0).
+if [[ -d "$UI_DIR/cmd/gramvanity-ui" ]]; then
+    say "=== Building gramvanity UI ===" "=== Сборка gramvanity UI ==="
+    (
+        cd "$ROOT_DIR"
+        CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$UI_DIR/gramvanity-ui.exe" ./ui/cmd/gramvanity-ui
+    )
+    [[ -s "$UI_DIR/gramvanity-ui.exe" ]] ||
+        fail "ui/gramvanity-ui.exe is missing or empty after the build." "Не найден непустой ui/gramvanity-ui.exe после сборки."
+    say "gramvanity UI: OK" "gramvanity UI: OK"
+    printf '\n'
+fi
 
 # EN: 7. Build OpenCL.
 # RU: 7. Собираем OpenCL.
@@ -305,13 +321,14 @@ if [[ "$RUN_CHECKS" == "1" ]]; then
     say "-- go vet --" "-- go vet --"
     (
         cd "$ROOT_DIR"
-        go vet ./verify-go
+        go vet ./verify-go ./ui/...
     )
 
     say "-- go test --" "-- go test --"
     (
         cd "$ROOT_DIR"
         go test -count=1 ./verify-go
+        CGO_ENABLED=1 go test -race -count=1 ./ui/...
     )
 
     say "-- i18n check --" "-- проверка i18n --"
@@ -330,6 +347,7 @@ printf '\n'
 say "=== BUILD SUCCESSFUL ===" "=== СБОРКА УСПЕШНА ==="
 say "OpenCL:   $OPENCL_DIR/gramvanity.exe" "OpenCL:   $OPENCL_DIR/gramvanity.exe"
 say "Verifier: $VERIFY_DIR/w5addr.exe" "Verifier: $VERIFY_DIR/w5addr.exe"
+say "UI:       $UI_DIR/gramvanity-ui.exe" "UI:       $UI_DIR/gramvanity-ui.exe"
 printf '\n'
 say "Next steps:" "Дальнейшие шаги:"
 say "  ./opencl/gramvanity.exe --selftest-det" "  ./opencl/gramvanity.exe --selftest-det"

@@ -73,6 +73,7 @@ From then on, `gramvanity.exe` runs from MSYS2, CMD or PowerShell; the examples 
 | Target | Does |
 |---|---|
 | `make` | builds `gramvanity` (`gramvanity.exe` on Windows) from `src/` + `embedded.h` |
+| `make DEBUG_LOCKS=1` | debug build with runtime in-process lock-order checks (`-DGV_LOCK_DEBUG`) |
 | `make embed` | regenerates `embedded.h` (see below) |
 | `make clean` | removes the built binary |
 
@@ -126,7 +127,7 @@ Every option in one place (the program explains each in `--help` output and the 
 --count N                         (per target/default)
 --out DIR                         (job folder before the first target; hit dir inside a target)
 --threads N                       --power N             --device N
---list-devices                    --bench SEC           --no-verify
+--list-devices                    --bench SEC           --verify / --no-verify
 --dump N FILE
 --start-offset N                  --tries N             --checkpoint FILE
 --resume FILE                     --checkpoint-interval SEC
@@ -134,6 +135,8 @@ Every option in one place (the program explains each in `--help` output and the 
 --checkpoint-fix FILE             --checkpoint-merge --in FILE|DIR [--in ...] [--out DIR]
 --random                          --derive KEYHEX INDEX
 --reveal CHECKPOINT INDEX         --selftest-det
+--status PATH                     --status-interval MS  --control PATH
+--pattern-info                    --json                --run-lock
 --help
 ```
 
@@ -149,6 +152,11 @@ Every option in one place (the program explains each in `--help` output and the 
   checkpoints; each `--in` is a checkpoint file or a job folder, `--out` is the new job folder
   (default `results/job-<UTC timestamp>`). Done targets are dropped; the result is a new job with a
   fresh key — see "Consolidating jobs" in the main README.
+- `--status PATH` — write machine-readable `status.json` v1 atomically (opt-in; normal deterministic search only).
+- `--status-interval MS` — status write period in milliseconds (`100..3600000`, default `2000`; requires `--status`).
+- `--control PATH` — poll a local stop-control file containing `stop` (opt-in; normal deterministic search only).
+- `--pattern-info` — print CPU-only target probability/expectation estimates as JSON and exit without touching the GPU or taking the GPU lock.
+- `--json` — machine-readable JSON v1 output for `--list-devices`, `--checkpoint-info`, `--reveal` and `--derive` (no-op with `--pattern-info`).
 - `GRAMVANITY_DEBUG=1` — environment variable; prints batch size and kernel-length tuning for every
   loop.
 
@@ -227,8 +235,9 @@ test phrases against reference vectors originally produced with @ton/ton (both n
 checksums.
 
 **Files.** The host program lives in `src/` as focused modules (`platform`, `options`, `pattern`,
-`crypto`, `addresses`, `detsearch`, `gpu`, `stats`, `checkpoint`, `hits`, `search`, `selftest`,
-`main`); the module map, the ownership of shared state and the lock discipline are documented in
+`crypto`, `addresses`, `detsearch`, `gpu`, `gpulock`, `json`, `status`, `control`, `runlock`,
+`lockdbg.h`, `stats`, `checkpoint`, `hits`, `search`, `selftest`, `i18n`, `main`); the module map,
+the ownership of shared state and the lock discipline are documented in
 [../docs/architecture.md](../docs/architecture.md). The GPU kernels stay next to it: `kernel.cl`
 (PBKDF2/SLIP-10) and `ed25519_gpu.cl` (Ed25519). `embedded.h` holds the kernel sources and the
 BIP-0039 wordlist. `third_party/monocypher/` is Monocypher (CC0 or 2-clause BSD, see `LICENCE.md`

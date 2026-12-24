@@ -75,9 +75,14 @@
 #include "detsearch.h"
 #include "addresses.h"
 #include "gpu.h"
+#include "gpulock.h"
 #include "stats.h"
 #include "checkpoint.h"
 #include "hits.h"
+#include "json.h"
+#include "status.h"
+#include "control.h"
+#include "runlock.h"
 #include "search.h"
 #include "selftest.h"
 
@@ -96,10 +101,17 @@
 // RU: opt.power процентов времени. Вызывающий оставляет очередь GPU пустой (он ждёт свои пакеты),
 // RU: поэтому пауза действительно простаивает обоими. Длинные паузы нарезаны на срезы по 100 мс,
 // RU: чтобы Ctrl+C оставался отзывчивым.
+static int g_ctrl_stop;
+
 static void power_pause(double busy) {
     if (opt.power >= 100 || busy <= 0) return;
     double idle = busy * (100.0 - (double)opt.power) / (double)opt.power;
     while (idle > 0 && !g_stop) {
+        if (opt.set_control && control_poll()) {
+            g_ctrl_stop = 1;
+            break;
+        }
+        if (opt.set_status) status_tick();
         double s = idle > 0.1 ? 0.1 : idle;
         sleep_ms((int)(s * 1000.0 + 0.5));
         idle -= s;
@@ -224,15 +236,49 @@ static void parse_args(int argc, char **argv) {
             if (cur_target >= 0) {
                 snprintf(targets[cur_target].out_dir, sizeof targets[cur_target].out_dir, "%s", d);
                 targets[cur_target].out_given = 1;
+                opt.set_any_target_out = 1;
             } else {
                 snprintf(opt.out_dir, sizeof opt.out_dir, "%s", d);
                 opt.out_given = 1;
             }
-        } else if (!strcmp(a, "--bench")) opt.bench = atof(NEXT());
-        else if (!strcmp(a, "--dump")) { opt.dump = atoi(NEXT()); snprintf(opt.dump_file, sizeof opt.dump_file, "%s", NEXT()); }
+        } else if (!strcmp(a, "--bench")) { opt.bench = atof(NEXT()); opt.set_bench = 1; }
+        else if (!strcmp(a, "--dump")) { opt.dump = atoi(NEXT()); snprintf(opt.dump_file, sizeof opt.dump_file, "%s", NEXT()); opt.set_dump = 1; }
+        else if (!strcmp(a, "--verify")) opt.verify = 1;
         else if (!strcmp(a, "--no-verify")) opt.verify = 0;
         else if (!strcmp(a, "--device")) opt.device = atoi(NEXT());
         else if (!strcmp(a, "--list-devices")) opt.list_devices = 1;
+        // EN: --run-lock is an accepted no-op (docs/ui.md section 4): kept for CLI
+        // EN: compatibility, it neither enables nor disables the OS GPU lock or the
+        // EN: best-effort <job>/run.lock snapshot, which every real search writes anyway.
+        // EN: set_run_lock is still recorded so --pattern-info rejects it explicitly.
+        // RU: --run-lock принимается как no-op (docs/ui.md раздел 4): оставлен для
+        // RU: совместимости CLI, он не включает и не выключает ни блокировку GPU на уровне
+        // RU: ОС, ни best-effort snapshot <job>/run.lock, который каждый реальный поиск
+        // RU: пишет и так. set_run_lock фиксируется, чтобы --pattern-info отклонял его явно.
+        else if (!strcmp(a, "--run-lock")) opt.set_run_lock = 1;
+        else if (!strcmp(a, "--status")) {
+            const char *p = NEXT();
+            if (!p[0] || strlen(p) >= sizeof opt.status_path)
+                die_reason("usage_error", tr("--status: empty or too-long path",
+                                             "--status: пустой или слишком длинный путь"));
+            snprintf(opt.status_path, sizeof opt.status_path, "%s", p);
+            opt.set_status = 1;
+        } else if (!strcmp(a, "--status-interval")) {
+            uint64_t iv;
+            if (parse_u64(NEXT(), &iv) || iv < 100 || iv > 3600000)
+                die_reason("usage_error", tr("--status-interval: expected an integer in 100..3600000 (ms)",
+                                             "--status-interval: ожидается целое число в диапазоне 100..3600000 (мс)"));
+            opt.status_interval = (int)iv;
+            opt.status_interval_given = 1;
+        } else if (!strcmp(a, "--control")) {
+            const char *p = NEXT();
+            if (!p[0] || strlen(p) >= sizeof opt.control_path)
+                die_reason("usage_error", tr("--control: empty or too-long path",
+                                             "--control: пустой или слишком длинный путь"));
+            snprintf(opt.control_path, sizeof opt.control_path, "%s", p);
+            opt.set_control = 1;
+        } else if (!strcmp(a, "--pattern-info")) opt.pattern_info = 1;
+        else if (!strcmp(a, "--json")) opt.json = 1;
         else if (!strcmp(a, "--start-offset")) {
             if (parse_u64(NEXT(), &opt.start_offset))
                 die(tr("--start-offset must be a number in [0, 2^64-1]",
@@ -242,23 +288,27 @@ static void parse_args(int argc, char **argv) {
             if (parse_u64(NEXT(), &opt.tries) || !opt.tries)
                 die(tr("--tries must be a positive number", "--tries должен быть положительным числом"));
             opt.tries_given = 1;
-        } else if (!strcmp(a, "--checkpoint")) snprintf(opt.checkpoint, sizeof opt.checkpoint, "%s", NEXT());
-        else if (!strcmp(a, "--resume")) snprintf(opt.resume, sizeof opt.resume, "%s", NEXT());
+        } else if (!strcmp(a, "--checkpoint")) { snprintf(opt.checkpoint, sizeof opt.checkpoint, "%s", NEXT()); opt.set_checkpoint = 1; }
+        else if (!strcmp(a, "--resume")) { snprintf(opt.resume, sizeof opt.resume, "%s", NEXT()); opt.set_resume = 1; }
         else if (!strcmp(a, "--checkpoint-interval")) {
             opt.checkpoint_interval = atoi(NEXT());
             if (opt.checkpoint_interval < 1) opt.checkpoint_interval = 1;
+            opt.set_checkpoint_interval = 1;
         } else if (!strcmp(a, "--stop-after")) {
             if (parse_u64(NEXT(), &opt.stop_after) || !opt.stop_after)
                 die(tr("--stop-after must be a positive number", "--stop-after должен быть положительным числом"));
+            opt.set_stop_after = 1;
         } else if (!strcmp(a, "--random")) opt.random_mode = 1;
         else if (!strcmp(a, "--derive")) {
             snprintf(opt.derive_key, sizeof opt.derive_key, "%s", NEXT());
             if (parse_u64(NEXT(), &opt.derive_index))
                 die(tr("--derive index must be a number", "индекс --derive должен быть числом"));
+            opt.set_derive = 1;
         } else if (!strcmp(a, "--reveal")) {
             snprintf(opt.reveal_file, sizeof opt.reveal_file, "%s", NEXT());
             if (parse_u64(NEXT(), &opt.reveal_index))
                 die(tr("--reveal index must be a number", "индекс --reveal должен быть числом"));
+            opt.set_reveal = 1;
         } else if (!strcmp(a, "--checkpoint-info")) { opt.checkpoint_info = 1; snprintf(opt.checkpoint, sizeof opt.checkpoint, "%s", NEXT()); }
         else if (!strcmp(a, "--checkpoint-fix")) { opt.checkpoint_fix = 1; snprintf(opt.checkpoint, sizeof opt.checkpoint, "%s", NEXT()); }
         else if (!strcmp(a, "--checkpoint-merge")) opt.checkpoint_merge = 1;
@@ -275,33 +325,156 @@ static void parse_args(int argc, char **argv) {
     }
 }
 
+// EN: Fail-closed ASCII path validation (docs/ui.md section 7.1).
+// RU: Fail-closed проверка ASCII-путей (docs/ui.md раздел 7.1).
+static void check_path_ascii(const char *path, const char *flag) {
+    if (path && path[0] && !gpulock_path_ascii(path))
+        die_reason("usage_error", tr("non-ASCII path for %s: %s", "не-ASCII путь для %s: %s"), flag, path);
+}
+
 // EN: Cross-option validation after parsing (before any state is built).
 // RU: Проверка сочетаний параметров после разбора (до создания какого-либо состояния).
 static void validate_args(void) {
     if (opt.threads < 1) opt.threads = 1;
     if (opt.power < 1 || opt.power > 100)
-        die(tr("--power: expected 1..100 (percent, 100 = no limit)",
-               "--power: ожидается 1..100 (проценты, 100 = без ограничения)"));
+        die_reason("usage_error", tr("--power: expected 1..100 (percent, 100 = no limit)",
+                                     "--power: ожидается 1..100 (проценты, 100 = без ограничения)"));
+    if (opt.status_interval_given && !opt.set_status)
+        die_reason("usage_error", tr("--status-interval requires --status",
+                                     "--status-interval требует --status"));
+    if (opt.pattern_info) {
+        // EN: docs/ui.md section 4.1: every run-only or other-utility flag is rejected when
+        // EN: explicitly supplied, even if its value equals a default (--json is a no-op).
+        // RU: docs/ui.md раздел 4.1: все флаги запуска и других служебных режимов отклоняются,
+        // RU: если явно указаны, даже со значением по умолчанию (--json — no-op).
+        if (opt.set_resume || opt.set_status || opt.status_interval_given || opt.set_control ||
+            opt.set_run_lock || opt.set_bench || opt.set_dump || opt.list_devices ||
+            opt.random_mode || opt.tries_given || opt.set_stop_after || opt.start_given ||
+            opt.out_given || opt.set_any_target_out || opt.set_checkpoint ||
+            opt.set_checkpoint_interval || opt.checkpoint_info || opt.checkpoint_fix ||
+            opt.checkpoint_merge || opt.n_merge_ins || opt.set_reveal || opt.set_derive ||
+            opt.selftest_det)
+            die_reason("usage_error",
+                       tr("--pattern-info cannot be combined with run or other utility flags",
+                          "--pattern-info нельзя сочетать с флагами запуска или других служебных режимов"));
+    }
+    int cpu_util = opt.selftest_det || opt.checkpoint_info || opt.checkpoint_fix ||
+                   opt.checkpoint_merge || opt.n_merge_ins || opt.set_reveal ||
+                   opt.set_derive || opt.pattern_info;
+    if ((opt.set_status || opt.set_control) &&
+        (opt.set_bench || opt.set_dump || opt.random_mode || opt.list_devices || cpu_util))
+        die_reason("usage_error",
+                   tr("--status and --control are only supported for a normal deterministic search",
+                      "--status и --control поддерживаются только для обычного детерминированного поиска"));
+    if (opt.json && (!opt.list_devices && !opt.checkpoint_info && !opt.set_reveal &&
+                     !opt.set_derive && !opt.pattern_info))
+        die_reason("usage_error",
+                   tr("--json is only supported with --list-devices, --checkpoint-info, --reveal, --derive or --pattern-info",
+                      "--json поддерживается только с --list-devices, --checkpoint-info, --reveal, --derive или --pattern-info"));
+    if (opt.json && (opt.selftest_det || opt.checkpoint_fix || opt.checkpoint_merge ||
+                     opt.set_bench || opt.set_dump || opt.random_mode || opt.set_resume))
+        die_reason("usage_error",
+                   tr("--json cannot be combined with non-JSON modes",
+                      "--json нельзя сочетать с режимами без JSON-вывода"));
     if (opt.random_mode && (opt.start_given || opt.tries_given || opt.checkpoint[0] || opt.resume[0]))
-        die(tr("--random cannot be combined with --start-offset, --tries, --checkpoint or --resume",
-               "--random нельзя сочетать с --start-offset, --tries, --checkpoint или --resume"));
+        die_reason("usage_error", tr("--random cannot be combined with --start-offset, --tries, --checkpoint or --resume",
+                                     "--random нельзя сочетать с --start-offset, --tries, --checkpoint или --resume"));
     if (opt.random_mode && opt.stop_after)
-        die(tr("--random cannot be combined with --stop-after (it counts deterministic indices)",
-               "--random нельзя сочетать с --stop-after (он считает детерминированные индексы)"));
+        die_reason("usage_error", tr("--random cannot be combined with --stop-after (it counts deterministic indices)",
+                                     "--random нельзя сочетать с --stop-after (он считает детерминированные индексы)"));
     // EN: --in belongs to --checkpoint-merge only; a lone flag must not be silently ignored
     // RU: --in принадлежит только --checkpoint-merge; одиночный флаг не должен молча игнорироваться
     if (opt.n_merge_ins && !opt.checkpoint_merge)
-        die(tr("--in is only valid together with --checkpoint-merge",
-               "--in допустим только вместе с --checkpoint-merge"));
+        die_reason("usage_error", tr("--in is only valid together with --checkpoint-merge",
+                                     "--in допустим только вместе с --checkpoint-merge"));
     if (opt.checkpoint_merge && !opt.n_merge_ins)
-        die(tr("--checkpoint-merge needs at least one --in input (see --help)",
-               "--checkpoint-merge нужен хотя бы один вход --in (см. --help)"));
+        die_reason("usage_error", tr("--checkpoint-merge needs at least one --in input (see --help)",
+                                     "--checkpoint-merge нужен хотя бы один вход --in (см. --help)"));
     if (opt.testnet && opt.mode != TG && !opt.resume[0])
-        die(tr("--net testnet is only supported for --mode tg-wallet",
-               "--net testnet поддерживается только с --mode tg-wallet"));
+        die_reason("usage_error", tr("--net testnet is only supported for --mode tg-wallet",
+                                     "--net testnet поддерживается только с --mode tg-wallet"));
+    // EN: ASCII check for explicit CLI paths (docs/ui.md section 7.1)
+    // RU: проверка ASCII для явно заданных путей CLI (docs/ui.md раздел 7.1)
+    if (opt.out_given) check_path_ascii(opt.out_dir, "--out");
+    for (int i = 0; i < n_targets; i++)
+        if (targets[i].out_given) check_path_ascii(targets[i].out_dir, "--out");
+    if (opt.checkpoint[0])
+        check_path_ascii(opt.checkpoint, opt.checkpoint_info ? "--checkpoint-info"
+                                         : opt.checkpoint_fix ? "--checkpoint-fix"
+                                                              : "--checkpoint");
+    if (opt.resume[0]) check_path_ascii(opt.resume, "--resume");
+    if (opt.dump_file[0]) check_path_ascii(opt.dump_file, "--dump");
+    if (opt.reveal_file[0]) check_path_ascii(opt.reveal_file, "--reveal");
+    if (opt.set_status) check_path_ascii(opt.status_path, "--status");
+    if (opt.set_control) check_path_ascii(opt.control_path, "--control");
+    for (int i = 0; i < opt.n_merge_ins; i++)
+        check_path_ascii(opt.merge_ins[i], "--in");
 }
 
 // ---------------------------------------------------------------- CPU-only utility modes
+
+// EN: --pattern-info: CPU-only JSON estimate of the parsed targets (docs/ui.md section 4.1).
+// EN: No GPU, no GPU lock, no job folder, no checkpoint, no run.lock or status.json.
+// EN: Unreachable prefixes yield possible=false rather than calling die().
+// RU: --pattern-info: JSON-оценка разобранных целей только на CPU (docs/ui.md раздел 4.1).
+// RU: Без GPU, блокировки GPU, папки задания, checkpoint, run.lock и status.json.
+// RU: Недостижимые префиксы дают possible=false вместо вызова die().
+static int cmd_pattern_info(void) {
+    if (n_targets == 0 && g_prefix.n == 0 && g_suffix.n == 0)
+        die_reason("usage_error", tr("--suffix or --prefix is required (see --help)",
+                                     "нужен --suffix или --prefix (см. --help)"));
+    if (n_targets == 0) new_target();
+    targets_prepare();
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_printf(&jb, "{\"ok\":true,\"v\":1,\"mode\":");
+    jb_string(&jb, MODE_NAME[opt.mode]);
+    jb_printf(&jb, ",\"form\":\"%s\",\"net\":\"%s\",\"targets\":[",
+              opt.bounceable ? "eq" : "uq", opt.testnet ? "testnet" : "mainnet");
+    int certain = 0;
+    double log_miss = 0.0;
+    for (int i = 0; i < n_targets; i++) {
+        const Target *t = &targets[i];
+        int possible = 1;
+        for (int k = 0; k < t->n_pre; k++)
+            if (!pattern_possible(&t->pre[k])) { possible = 0; break; }
+        double p = target_probability(t);
+        double e = target_expected(t);
+        if (p >= 1.0) certain = 1;
+        else if (p > 0.0) log_miss += log1p(-p);
+        jb_printf(&jb, "%s{\"id\":", i ? "," : "");
+        jb_string(&jb, t->name);
+        jb_printf(&jb, ",\"label\":");
+        jb_string(&jb, t->label);
+        jb_printf(&jb, ",\"prefix\":[");
+        for (int k = 0; k < t->n_pre; k++) {
+            if (k) jb_printf(&jb, ",");
+            jb_string(&jb, t->pre[k].str);
+        }
+        jb_printf(&jb, "],\"suffix\":[");
+        for (int k = 0; k < t->n_suf; k++) {
+            if (k) jb_printf(&jb, ",");
+            jb_string(&jb, t->suf[k].str);
+        }
+        jb_printf(&jb, "],\"ignore_case\":%s,\"match\":\"%s\",\"possible\":%s,\"probability\":%.6g,\"expected\":",
+                  t->ignore_case ? "true" : "false", t->match_or ? "or" : "and",
+                  possible ? "true" : "false", p);
+        if (p > 0 && isfinite(e)) jb_printf(&jb, "%.0f", e);
+        else jb_printf(&jb, "null");
+        jb_printf(&jb, "}");
+    }
+    double combined = certain ? 1.0 : (log_miss < 0.0 ? -1.0 / expm1(log_miss) : INFINITY);
+    jb_printf(&jb, "],\"combined_expected\":");
+    if (isfinite(combined) && combined > 0) jb_printf(&jb, "%.0f}", combined);
+    else jb_printf(&jb, "null}");
+    if (!jb_ok(&jb)) {
+        jb_free(&jb);
+        die(tr("out of memory", "не хватает памяти"));
+    }
+    printf("%s\n", jb_text(&jb));
+    jb_free(&jb);
+    return 0;
+}
 
 // EN: --checkpoint-info: dump of a checkpoint file (without the secret key). The field labels stay
 // EN: English on purpose: this output is machine-readable and is parsed by tests and scripts.
@@ -311,6 +484,63 @@ static int cmd_checkpoint_info(void) {
     struct Checkpoint in;
     char err[256];
     if (checkpoint_load(opt.checkpoint, &in, err, sizeof err)) die("%s: %s", opt.checkpoint, err);
+    if (opt.json) {
+        JsonBuf jb;
+        jb_init(&jb);
+        jb_printf(&jb, "{\"v\":1,\"mode\":");
+        jb_string(&jb, MODE_NAME[in.mode]);
+        jb_printf(&jb, ",\"form\":\"%s\",\"net\":\"%s\",\"job_dir\":",
+                  (in.flags & 1) ? "eq" : "uq", (in.flags & 2) ? "testnet" : "mainnet");
+        if (in.job_dir[0]) jb_string(&jb, in.job_dir);
+        else jb_printf(&jb, "null");
+        jb_printf(&jb, ",\"start\":\"%llu\",\"next\":\"%llu\",\"s1_next\":\"%llu\",\"end\":",
+                  (unsigned long long)in.start, (unsigned long long)in.next,
+                  (unsigned long long)in.s1_next);
+        if (in.end) jb_printf(&jb, "\"%llu\"", (unsigned long long)in.end);
+        else jb_printf(&jb, "null");
+        jb_printf(&jb, ",\"done\":\"%llu\",\"unique_hits\":\"%llu\",\"verified\":\"%llu\",\"targets\":[",
+                  (unsigned long long)in.done, (unsigned long long)in.unique_hits,
+                  (unsigned long long)in.verified);
+        for (uint32_t t = 0; t < in.n_targets; t++) {
+            const CheckpointTarget *ct = &in.targets[t];
+            jb_printf(&jb, "%s{\"id\":", t ? "," : "");
+            jb_string(&jb, ct->name);
+            jb_printf(&jb, ",\"label\":");
+            jb_string(&jb, ct->label[0] ? ct->label : ct->name);
+            jb_printf(&jb, ",\"count\":");
+            if (ct->flags & 2) jb_printf(&jb, "\"%llu\"", (unsigned long long)ct->count);
+            else jb_printf(&jb, "null");
+            jb_printf(&jb, ",\"hits\":\"%llu\",\"out\":", (unsigned long long)ct->hits);
+            if (ct->out[0]) jb_string(&jb, ct->out);
+            else jb_printf(&jb, "null");
+            jb_printf(&jb, ",\"ignore_case\":%s,\"match\":\"%s\",\"all_patterns\":%s,\"prefix\":[",
+                      (ct->flags & 1) ? "true" : "false", (ct->flags & 4) ? "or" : "and",
+                      (ct->flags & 8) ? "true" : "false");
+            for (uint32_t k = 0; k < ct->n_prefix; k++) {
+                jb_printf(&jb, "%s{\"pattern\":", k ? "," : "");
+                jb_string(&jb, ct->prefix[k]);
+                if (ct->pre_hits) jb_printf(&jb, ",\"hits\":\"%llu\"}", (unsigned long long)ct->pre_hits[k]);
+                else jb_printf(&jb, ",\"hits\":null}");
+            }
+            jb_printf(&jb, "],\"suffix\":[");
+            for (uint32_t k = 0; k < ct->n_suffix; k++) {
+                jb_printf(&jb, "%s{\"pattern\":", k ? "," : "");
+                jb_string(&jb, ct->suffix[k]);
+                if (ct->suf_hits) jb_printf(&jb, ",\"hits\":\"%llu\"}", (unsigned long long)ct->suf_hits[k]);
+                else jb_printf(&jb, ",\"hits\":null}");
+            }
+            jb_printf(&jb, "]}");
+        }
+        jb_printf(&jb, "]}");
+        checkpoint_free(&in);
+        if (!jb_ok(&jb)) {
+            jb_free(&jb);
+            die(tr("out of memory", "не хватает памяти"));
+        }
+        printf("%s\n", jb_text(&jb));
+        jb_free(&jb);
+        return 0;
+    }
     printf("checkpoint: %s\n  job folder: %s\n  mode %s, form %s%s\n", opt.checkpoint,
            in.job_dir[0] ? in.job_dir : "(not stored)", MODE_NAME[in.mode],
            (in.flags & 2) ? ((in.flags & 1) ? "kQ" : "0Q") : ((in.flags & 1) ? "EQ" : "UQ"),
@@ -467,6 +697,43 @@ static void print_derived(const Derived *d) {
     }
 }
 
+// EN: JSON output shared by --reveal --json and --derive --json (docs/ui.md section 4.2).
+// EN: Wipes the JsonBuf heap memory before freeing so the secret phrase does not linger.
+// RU: JSON-вывод, общий для --reveal --json и --derive --json (docs/ui.md раздел 4.2).
+// RU: Затирает буфер JsonBuf в куче перед освобождением, чтобы секретная фраза не оставалась в памяти.
+static void print_derived_json(const Derived *d, uint64_t index) {
+    char uq[49], eq[49], ph[65], sph[65];
+    friendly(d->id, 0, uq);
+    friendly(d->id, 1, eq);
+    hexs(d->pub, 32, ph);
+    JsonBuf jb;
+    jb_init(&jb);
+    // EN: preallocate so realloc() never frees an unwiped copy of d->phrase
+    // RU: заранее выделяем место, чтобы realloc() не освободил незатёртую копию d->phrase
+    jb_reserve(&jb, 1024);
+    jb_printf(&jb, "{\"v\":1,\"mode\":");
+    jb_string(&jb, MODE_NAME[opt.mode]);
+    jb_printf(&jb, ",\"index\":\"%llu\",\"phrase\":", (unsigned long long)index);
+    jb_string(&jb, d->phrase);
+    jb_printf(&jb, ",\"pub\":\"%s\",\"spub\":", ph);
+    if (opt.mode == TG) {
+        hexs(d->spub, 32, sph);
+        jb_printf(&jb, "\"%s\"", sph);
+    } else {
+        jb_printf(&jb, "null");
+    }
+    jb_printf(&jb, ",\"uq\":\"%s\",\"eq\":\"%s\",\"net\":\"%s\"}",
+              uq, eq, opt.testnet ? "testnet" : "mainnet");
+    if (!jb_ok(&jb)) {
+        if (jb.buf) crypto_wipe(jb.buf, jb.cap);
+        jb_free(&jb);
+        die(tr("out of memory", "не хватает памяти"));
+    }
+    printf("%s\n", jb_text(&jb));
+    if (jb.buf) crypto_wipe(jb.buf, jb.cap);
+    jb_free(&jb);
+}
+
 // EN: --reveal CHECKPOINT INDEX: derive and print the candidate stored at an index of a checkpoint.
 // RU: --reveal CHECKPOINT INDEX: вывести и напечатать кандидата, сохранённого под индексом checkpoint.
 static int cmd_reveal(void) {
@@ -479,14 +746,18 @@ static int cmd_reveal(void) {
     opt.testnet = (in.flags & 2) ? 1 : 0;
     Derived d;
     derive_candidate(in.key, opt.mode, opt.reveal_index, &d);
-    printf("mode: %s, index %llu of checkpoint %s\n", MODE_NAME[opt.mode], (unsigned long long)opt.reveal_index, opt.reveal_file);
-    print_derived(&d);
-    if (opt.mode == TON24)
-        printf(tr("note: indices whose phrase fails the TON basic-seed check were skipped by the search; "
-                  "this one %s the check\n",
-                  "примечание: индексы, чья фраза не проходит проверку basic-seed TON, поиском пропускались; "
-                  "этот её %s\n"),
-               ton_valid(d.phrase, d.phrase_len) ? tr("passes", "проходит") : tr("does NOT pass", "НЕ проходит"));
+    if (opt.json) {
+        print_derived_json(&d, opt.reveal_index);
+    } else {
+        printf("mode: %s, index %llu of checkpoint %s\n", MODE_NAME[opt.mode], (unsigned long long)opt.reveal_index, opt.reveal_file);
+        print_derived(&d);
+        if (opt.mode == TON24)
+            printf(tr("note: indices whose phrase fails the TON basic-seed check were skipped by the search; "
+                      "this one %s the check\n",
+                      "примечание: индексы, чья фраза не проходит проверку basic-seed TON, поиском пропускались; "
+                      "этот её %s\n"),
+                   ton_valid(d.phrase, d.phrase_len) ? tr("passes", "проходит") : tr("does NOT pass", "НЕ проходит"));
+    }
     crypto_wipe(&d, sizeof d);
     checkpoint_free(&in);
     return 0;
@@ -508,8 +779,12 @@ static int cmd_derive(void) {
     }
     Derived d;
     derive_candidate(key, opt.mode, opt.derive_index, &d);
-    printf("mode: %s, index %llu\n", MODE_NAME[opt.mode], (unsigned long long)opt.derive_index);
-    print_derived(&d);
+    if (opt.json) {
+        print_derived_json(&d, opt.derive_index);
+    } else {
+        printf("mode: %s, index %llu\n", MODE_NAME[opt.mode], (unsigned long long)opt.derive_index);
+        print_derived(&d);
+    }
     crypto_wipe(&d, sizeof d);
     crypto_wipe(key, sizeof key);
     return 0;
@@ -520,10 +795,17 @@ static int cmd_derive(void) {
 // EN: Builds the target table, the job folder and the deterministic state (fresh or from --resume).
 // RU: Собирает таблицу целей, папку задания и детерминированное состояние (новое или из --resume).
 static void setup_search(int real_search) {
-    if (real_search && !opt.resume[0] && n_targets == 0 && g_prefix.n == 0 && g_suffix.n == 0)
-        die(tr("--suffix or --prefix is required (see --help)",
-               "нужен --suffix или --prefix (см. --help)"));
-
+    // EN: the target table for a fresh run is built and validated in real_main, before the GPU
+    // EN: lock: a usage error must not take the lock or create any application data. The resume
+    // EN: branch rebuilds its targets from the checkpoint here (docs/ui.md section 1.3, step 6);
+    // EN: bench/dump --resume also take this branch for CLI compatibility and drop the targets
+    // EN: right after the rebuild (the pre-PR-1 behavior, kept deliberately).
+    // RU: таблица целей нового запуска строится и проверяется в real_main до GPU-блокировки:
+    // RU: ошибка параметров не должна брать блокировку или создавать данные приложения.
+    // RU: ветка resume восстанавливает свои цели из checkpoint здесь (docs/ui.md раздел 1.3,
+    // RU: шаг 6); --resume с bench/dump тоже проходит через эту ветку ради совместимости CLI
+    // RU: и сбрасывает цели сразу после восстановления (прежнее поведение до PR 1 сохранено
+    // RU: намеренно).
     if (opt.resume[0]) {
         struct Checkpoint in;
         char err[256];
@@ -598,21 +880,33 @@ static void setup_search(int real_search) {
                        "(возьмите больший --tries или продолжите без него)"),
                     (unsigned long long)opt.tries, (unsigned long long)det.s1_next);
         }
+        // EN: docs/ui.md section 7.1: validate job_dir and per-target out paths loaded from
+        // EN: the checkpoint BEFORE mkdir_p or any write; fail closed leaving the checkpoint
+        // EN: unchanged.
+        // RU: docs/ui.md раздел 7.1: проверяем job_dir и пути out целей, загруженные из
+        // RU: checkpoint, ДО mkdir_p и любых записей; fail closed без изменения checkpoint.
+        if (!gpulock_path_ascii(job_dir))
+            die_reason("usage_error",
+                       tr("non-ASCII job folder in checkpoint: %s",
+                          "не-ASCII папка задания в checkpoint: %s"),
+                       job_dir);
+        for (int i = 0; i < n_targets; i++) {
+            if (targets[i].out_dir[0] && !gpulock_path_ascii(targets[i].out_dir))
+                die_reason("usage_error",
+                           tr("non-ASCII target output path in checkpoint: %s",
+                              "не-ASCII путь вывода цели в checkpoint: %s"),
+                           targets[i].out_dir);
+        }
         mkdir_p(job_dir);
+        if (!dir_exists(job_dir))
+            die_reason("io_error", tr("cannot create job folder %s", "не удалось создать папку задания %s"), job_dir);
         printf(tr("resuming %s search from index %llu (started at %llu, end %s)\n",
                   "продолжаем поиск %s с индекса %llu (начало %llu, конец %s)\n"),
                MODE_NAME[opt.mode], (unsigned long long)det.next, (unsigned long long)det.start,
                det.has_end ? tr("at the value below", "см. значение ниже") : tr("unlimited", "без ограничения"));
     } else {
-        if (real_search) {
-            if (n_targets == 0) new_target(); // EN: the implicit single target of a plain --suffix/--prefix run
-                                              // RU: неявная единственная цель запуска с одним --suffix/--prefix
-            targets_prepare();
-            targets_validate();
-        } else {
-            n_targets = 0; // EN: bench/dump/list-devices: no hit handling
-                           // RU: bench/dump/list-devices: обработка хитов не нужна
-        }
+        if (!real_search) n_targets = 0; // EN: bench/dump/list-devices: no hit handling
+                                         // RU: bench/dump/list-devices: обработка хитов не нужна
         // EN: Deterministic, resumable search is the default. --random keeps the old behavior: fresh
         // EN: OS randomness for every candidate, no search key and no checkpoint.
         // RU: Детерминированный возобновляемый поиск — по умолчанию. --random сохраняет старое
@@ -671,10 +965,14 @@ static void setup_search(int real_search) {
 
 // ---------------------------------------------------------------- startup output
 
-// EN: GPU setup and the startup self-test that gates every run.
-// RU: Настройка GPU и стартовый self-test, который проверяется перед каждым запуском.
+// EN: GPU context, kernel build and the startup self-test that gates every run. The device
+// EN: is already selected and the GPU lock is already held when this runs (docs/ui.md 1.3,
+// EN: step 10).
+// RU: Контекст GPU, сборка ядер и стартовый self-test, который проверяется перед каждым
+// RU: запуском. Устройство уже выбрано и GPU-блокировка уже захвачена к этому моменту
+// RU: (docs/ui.md 1.3, шаг 10).
 static void init_gpu_and_selftest(void) {
-    gpu_init();
+    gpu_context_create(gpu.dev);
     make_mkey();
     double t0 = now_sec();
     self_test();
@@ -772,8 +1070,17 @@ static void print_progress(const LoopState *st, double done, double now) {
     printf(tr(", %d hit(s)", ", хитов: %d"), hits_found);
     if (hits_found > verified)
         printf(tr(" (%d unverified)", " (%d неподтверждённых)"), hits_found - verified);
-    if (det.enabled && det.last_save > 0)
-        printf(tr(", checkpoint saved %.0f s ago", ", checkpoint сохранён %.0f с назад"), now - det.last_save);
+    if (det.enabled) {
+        // EN: det.last_save is written by checkpoint_save under stat_lock nested in checkpoint_lock:
+        // EN: copy it under stat_lock and release before any computation or printf
+        // RU: det.last_save пишется checkpoint_save под stat_lock, вложенным в checkpoint_lock:
+        // RU: копируем под stat_lock и освобождаем её до любых вычислений и printf
+        mutex_lock(&stat_lock);
+        double saved_at = det.last_save;
+        mutex_unlock(&stat_lock);
+        if (saved_at > 0)
+            printf(tr(", checkpoint saved %.0f s ago", ", checkpoint сохранён %.0f с назад"), now - saved_at);
+    }
     if (n_targets > 0) {
         int active = 0;
         double expected_now = expected_tries_remaining(&active);
@@ -875,8 +1182,9 @@ static void bip_step(LoopState *st, double tb, BipBatch **cur) {
     }
     *cur = next;
     if (det.enabled && det.has_end && det.next >= det.end)
-        save_all_and_report(tr("range complete", "диапазон завершён"), 0); // EN: random mode never runs out of indices
-                                                                           // RU: случайный режим никогда не исчерпывает индексы
+        save_all_and_report_status(tr("range complete", "диапазон завершён"),
+                                   ST_COMPLETED, "tries_exhausted", 0); // EN: random mode never runs out of indices
+                                                                        // RU: случайный режим никогда не исчерпывает индексы
 }
 
 // EN: One ton-24 loop iteration: stage 1 (basic-seed check, keeps 1/256), stage 2 (key derivation for
@@ -931,8 +1239,9 @@ static void ton_step(LoopState *st, double tb) {
     if (s1_done && n_surv == 0) {
         det.next = det.s1_next = det.has_end ? det.end : det.next; // EN: everything up to the end is decided
                                                                     // RU: всё до конца уже определено
-        save_all_and_report(det.has_end ? tr("range complete", "диапазон завершён")
-                                        : tr("index space exhausted", "пространство индексов исчерпано"), 0);
+        save_all_and_report_status(det.has_end ? tr("range complete", "диапазон завершён")
+                                               : tr("index space exhausted", "пространство индексов исчерпано"),
+                                   ST_COMPLETED, det.has_end ? "tries_exhausted" : "index_exhausted", 0);
     }
 }
 
@@ -954,20 +1263,38 @@ static void run_search_loop(int real_search) {
     for (;;) {
         double tb = now_sec();
         if (g_stop) {
+            const char *why = g_stop == 1 ? tr("interrupted (Ctrl+C)", "прервано (Ctrl+C)")
+                                          : tr("console closed", "окно консоли закрыто");
+            if (opt.set_status) {
+                status_set_state(ST_STOPPING, "signal", why);
+                status_force();
+            }
             printf(tr("\nstop requested, finishing the current batch...\n",
                       "\nзапрошена остановка, завершаем текущий пакет...\n"));
             // EN: ton-24: decide the pending survivors now, so the checkpoint covers everything checked
             // RU: ton-24: решаем ожидающих выживших сейчас, чтобы checkpoint покрывал всё проверенное
             if (opt.mode == TON24 && n_surv > 0) ton_flush(n_surv);
-            save_all_and_report(g_stop == 1 ? tr("interrupted (Ctrl+C)", "прервано (Ctrl+C)")
-                                            : tr("console closed", "окно консоли закрыто"), 0);
+            save_all_and_report_status(why, ST_STOPPED, "signal", 0);
+        }
+        if (opt.set_control && (g_ctrl_stop || control_poll())) {
+            const char *why = tr("stop requested via control file",
+                                 "запрошена остановка через файл управления");
+            if (opt.set_status) {
+                status_set_state(ST_STOPPING, "control", why);
+                status_force();
+            }
+            printf(tr("\nstop requested via control file, finishing the current batch...\n",
+                      "\nзапрошена остановка через файл управления, завершаем текущий пакет...\n"));
+            if (opt.mode == TON24 && n_surv > 0) ton_flush(n_surv);
+            save_all_and_report_status(why, ST_STOPPED, "control", 0);
         }
         // EN: Stop between batches, after det_commit has recorded everything checked so far. Stopping
         // EN: from inside handle_hit would save a checkpoint that still points before the batch.
         // RU: Останавливаемся между пакетами, после того как det_commit записал всё проверенное.
         // RU: Остановка изнутри handle_hit сохранила бы checkpoint, указывающий до пакета.
         if (real_search && all_targets_done())
-            save_all_and_report(tr("all target counts reached", "все счётчики целей достигнуты"), 0);
+            save_all_and_report_status(tr("all target counts reached", "все счётчики целей достигнуты"),
+                                       ST_COMPLETED, "all_targets_done", 0);
         if (opt.mode != TON24) {
             bip_step(&st, tb, &cur);
         } else {
@@ -996,9 +1323,14 @@ static void run_search_loop(int real_search) {
         }
         if (opt.stop_after && det.enabled && !opt.dump && !opt.bench &&
             det.s1_next - st.session_start_index >= opt.stop_after) {
+            const char *why = tr("stopped by --stop-after", "остановлено по --stop-after");
+            if (opt.set_status) {
+                status_set_state(ST_STOPPING, "stop_after", why);
+                status_force();
+            }
             if (opt.mode == TON24 && n_surv > 0) ton_flush(n_surv); // EN: decide pending survivors first
                                                                     // RU: сначала решаем ожидающих выживших
-            save_all_and_report(tr("stopped by --stop-after", "остановлено по --stop-after"), 0);
+            save_all_and_report_status(why, ST_STOPPED, "stop_after", 0);
         }
         if (opt.bench > 0 && el >= opt.bench) {
             if (done <= 0) {
@@ -1012,6 +1344,7 @@ static void run_search_loop(int real_search) {
                    MODE_NAME[opt.mode], done / el, el, st.n, opt.power, pow(2, 30) / (done / el) / 3600);
             exit(0);
         }
+        if (opt.set_status) status_tick();
         if (!opt.bench && !opt.dump && now - st.last_print >= 30) {
             print_progress(&st, done, now);
             st.last_print = now;
@@ -1042,6 +1375,7 @@ static int real_main(int argc, char **argv) {
     opt.threads = cpu_count();
     opt.power = 65;
     opt.checkpoint_interval = 30;
+    opt.status_interval = 2000;
     exe_dir(root_dir, sizeof root_dir);
     { // EN: root = parent of the executable's directory | RU: корень = родитель каталога бинарника
         char *s = strrchr(root_dir, PATH_SEP);
@@ -1058,22 +1392,97 @@ static int real_main(int argc, char **argv) {
                "GRAMVANITY_LANG: неподдерживаемое значение '%s' (ожидается en или ru)"), bad_lang);
     parse_args(argc, argv);
     validate_args();
-    mutex_init(&hit_lock);
-    mutex_init(&stat_lock);
-    mutex_init(&checkpoint_lock);
-    mutex_init(&finish_lock);
+    mutex_init(&hit_lock);        mutex_tag(&hit_lock, GV_LOCK_HIT);
+    mutex_init(&stat_lock);       mutex_tag(&stat_lock, GV_LOCK_STAT);
+    mutex_init(&checkpoint_lock); mutex_tag(&checkpoint_lock, GV_LOCK_CHECKPOINT);
+    mutex_init(&finish_lock);     mutex_tag(&finish_lock, GV_LOCK_FINISH);
 
     // EN: CPU-only utility modes that need no GPU and no search state
     // RU: служебные режимы только на CPU, которым не нужны GPU и состояние поиска
     if (opt.selftest_det) return selftest_det();
+    if (opt.pattern_info) return cmd_pattern_info();
     if (opt.checkpoint_fix) return cmd_checkpoint_fix();
     if (opt.checkpoint_merge) return cmd_checkpoint_merge();
     if (opt.checkpoint_info) return cmd_checkpoint_info();
-    if (opt.reveal_file[0]) return cmd_reveal();
-    if (opt.derive_key[0]) return cmd_derive();
+    if (opt.set_reveal) return cmd_reveal();
+    if (opt.set_derive) return cmd_derive();
+
+    // EN: Validate and configure --control before acquiring the GPU lock or creating any job
+    // EN: artifact (docs/ui.md section 5 and 7.1: fail closed on UNC/device/remote/non-ASCII).
+    // RU: Проверяем и настраиваем --control до захвата GPU-блокировки и создания артефактов
+    // RU: задания (docs/ui.md разделы 5 и 7.1: fail closed на UNC/device/remote/не-ASCII).
+    if (opt.set_control) {
+        if (control_init(opt.control_path) != 1)
+            die_reason("usage_error", tr("--control: invalid or unsupported path: %s",
+                                         "--control: неверный или неподдерживаемый путь: %s"),
+                       opt.control_path);
+    }
 
     int real_search = !opt.bench && !opt.dump && !opt.list_devices;
-    init_gpu_and_selftest();
+
+    // EN: Step 3 of the startup order (docs/ui.md 1.3): enumerate OpenCL devices without a
+    // EN: context and select --device. --list-devices prints the list and exits 0 without
+    // EN: creating application data or taking a lock.
+    // RU: Шаг 3 порядка запуска (docs/ui.md 1.3): перечисляем устройства OpenCL без контекста
+    // RU: и выбираем --device. --list-devices печатает список и выходит с кодом 0, не создавая
+    // RU: данные приложения и не беря блокировку.
+    GpuDeviceInfo devs[32];
+    int n = gpu_enumerate(devs, 32);
+    if (opt.list_devices) {
+        if (opt.json) {
+            gpu_list_json(devs, n);
+            exit(0);
+        }
+        for (int i = 0; i < n; i++)
+            printf(tr("[%d] %s, %u compute units, %s\n", "[%d] %s, %u вычислительных блоков, %s\n"),
+                   i, devs[i].name, devs[i].compute_units, devs[i].version);
+        if (!n) printf(tr("no OpenCL GPU found (is the GPU driver with OpenCL support installed?)\n",
+                          "GPU с OpenCL не найден (установлен ли драйвер GPU с поддержкой OpenCL?)\n"));
+        exit(0);
+    }
+    if (!n) die(tr("no OpenCL GPU found: install the GPU driver with OpenCL support (see README)",
+                   "GPU с OpenCL не найден: установите драйвер GPU с поддержкой OpenCL (см. README)"));
+    if (opt.device < 0 || opt.device >= n)
+        die(tr("--device %d: only %d GPU(s), see --list-devices",
+               "--device %d: доступно GPU: %d, см. --list-devices"), opt.device, n);
+    gpu.dev = (cl_device_id)devs[opt.device].id;
+
+    // EN: Step 4: the canonical device key and the lock filename. A key derivation failure is
+    // EN: a lock error: fail closed (docs/ui.md 1.2).
+    // RU: Шаг 4: канонический ключ устройства и имя lock-файла. Отказ вывода ключа - ошибка
+    // RU: блокировки: закрываем запуск (docs/ui.md 1.2).
+    char devkey[512];
+    if (gpu_device_key(&devs[opt.device], opt.device, devkey, sizeof devkey))
+        die(tr("cannot derive the device identity key for GPU %d",
+               "не удалось вычислить ключ идентичности GPU %d"), opt.device);
+
+    // EN: The target table of a fresh run is built and validated before the lock: a usage
+    // EN: error must exit 1 with no GPU lock and no application data (docs/ui.md 3.1).
+    // RU: Таблица целей нового запуска строится и проверяется до блокировки: ошибка параметров
+    // RU: должна завершать запуск с кодом 1 без GPU-блокировки и данных приложения
+    // RU: (docs/ui.md 3.1).
+    if (real_search && !opt.resume[0]) {
+        if (n_targets == 0 && g_prefix.n == 0 && g_suffix.n == 0)
+            die(tr("--suffix or --prefix is required (see --help)",
+                   "нужен --suffix или --prefix (см. --help)"));
+        if (n_targets == 0) new_target(); // EN: the implicit single target of a plain --suffix/--prefix run
+                                          // RU: неявная единственная цель запуска с одним --suffix/--prefix
+        targets_prepare();
+        targets_validate();
+    }
+
+    // EN: Step 5: the mandatory per-device GPU lock. On failure gpulock_acquire has printed
+    // EN: the busy error or the failing path: exit 1 with no job folder, no run.lock, no
+    // EN: status and no checkpoint.
+    // RU: Шаг 5: обязательная блокировка GPU на уровне ОС. При отказе gpulock_acquire уже
+    // RU: напечатал ошибку занятости или путь: выход с кодом 1 без папки задания, run.lock,
+    // RU: статуса и checkpoint.
+    GpuLock glock = {-1};
+    char gpu_lock_path[4096];
+    if (gpulock_acquire(root_dir, devkey, opt.device, devs[opt.device].name, &glock,
+                        gpu_lock_path, sizeof gpu_lock_path))
+        exit(1);
+
     setup_search(real_search);
     // EN: the Windows console-close handler saves state from its own thread once the paths are
     // EN: known; the handler itself is installed later, in run_search_loop().
@@ -1081,9 +1490,53 @@ static int real_main(int argc, char **argv) {
     // RU: уже известны; сам обработчик ставится позже, в run_search_loop().
     set_emergency_save(save_all_and_report);
 
+    // EN: step 8 of the startup order (docs/ui.md 1.3): the diagnostic <job>/run.lock snapshot is
+    // EN: written for every real search (--bench/--dump/--list-devices write none; --random and
+    // EN: --resume are real searches) once the GPU lock is held and the job folder exists. The
+    // EN: fields come from devs[opt.device].name, devkey and opt; the run id comes from
+    // EN: status_run(). The call precedes install_signal_handlers() in run_search_loop()
+    // EN: (main.c:958 -> platform.c:554): until the handler is registered, console events
+    // EN: terminate the process by default and no removal path exists in that window.
+    // RU: шаг 8 порядка запуска (docs/ui.md 1.3): диагностический snapshot <job>/run.lock пишется
+    // RU: для каждого реального поиска (--bench/--dump/--list-devices не пишут; --random и
+    // RU: --resume - реальные поиски) после захвата GPU-блокировки и создания папки задания.
+    // RU: Поля берутся из devs[opt.device].name, devkey и opt; run-id - из status_run(). Вызов
+    // RU: предшествует install_signal_handlers() в run_search_loop() (main.c:958 ->
+    // RU: platform.c:554): до регистрации обработчика console events завершают процесс по
+    // RU: умолчанию, пути удаления в этом окне нет.
+    if (real_search)
+        runlock_init(job_dir, devs[opt.device].name, devkey);
+
+    // EN: step 9 of the startup order (docs/ui.md 1.3): write the initial status.json as
+    // EN: `starting` when --status is active, then register the fatal-status hook only if
+    // EN: status_init succeeded (rc == 1), before step 10 so startup self-test failures record
+    // EN: failed/gpu_error. rc == 0 means the initial write failed (warned once, disabled,
+    // EN: search continues); rc == -1 means unusable path (fail closed, exit 1).
+    // RU: шаг 9 порядка запуска (docs/ui.md 1.3): пишем начальный status.json как `starting`
+    // RU: при активном --status, затем регистрируем фатальный хук только при успехе
+    // RU: status_init (rc == 1), до шага 10, чтобы сбой стартового self-test записался как
+    // RU: failed/gpu_error. rc == 0 — сбой начальной записи (предупреждение, статус отключён,
+    // RU: поиск продолжается); rc == -1 — непригодный путь (fail closed, выход 1).
+    if (opt.set_status) {
+        int st_rc = status_init(opt.status_path, opt.status_interval);
+        if (st_rc < 0) exit(1);
+        if (st_rc == 1) set_fatal_hook(status_fatal_hook);
+    }
+
+    // EN: step 10 of the startup order: the OpenCL context, the kernels and the startup
+    // EN: self-test come after the lock, the resume load and the job folder.
+    // RU: шаг 10 порядка запуска: контекст OpenCL, ядра и стартовый self-test идут после
+    // RU: блокировки, загрузки resume и папки задания.
+    init_gpu_and_selftest();
+
     int expected_active = 0;
     double expected = expected_tries_remaining(&expected_active);
     print_banner(real_search, expected, expected_active);
+
+    if (opt.set_status) {
+        status_set_state(ST_SEARCHING, NULL, "");
+        status_force();
+    }
 
     run_search_loop(real_search);
     return 0;

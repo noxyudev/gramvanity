@@ -18,7 +18,13 @@
 #include "addresses.h"
 #include "gpu.h"
 #include "checkpoint.h"
+#include "hits.h"
 #include "search.h"
+#include "json.h"
+#include "gpulock.h"
+#include "status.h"
+#include "control.h"
+#include "runlock.h"
 #include "selftest.h"
 
 #include <stdio.h>
@@ -27,7 +33,11 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #endif
 
 #include "sha256.h"
@@ -57,12 +67,12 @@ void self_test(void) {
     sha256((const uint8_t *)"abc", 3, h);
     char hx[129];
     hexs(h, 32, hx);
-    if (strcmp(hx, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")) die("SELF-TEST FAILED: SHA-256");
+    if (strcmp(hx, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")) die_reason("gpu_error", "SELF-TEST FAILED: SHA-256");
     const char *abandon = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     cpu_pbkdf2((const uint8_t *)abandon, strlen(abandon), SALT_MNEMONIC, 8, 2048, seed);
     hexs(seed, 64, hx);
     if (strcmp(hx, "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4"))
-        die("SELF-TEST FAILED: CPU PBKDF2 vs BIP39 test vector");
+        die_reason("gpu_error", "SELF-TEST FAILED: CPU PBKDF2 vs BIP39 test vector");
     // EN: 2. full derivation -> W5 address vs vectors produced by @ton/ton (throwaway phrases, never
     // EN: fund them)
     // RU: 2. полный вывод -> адрес W5 против векторов из @ton/ton (одноразовые фразы, не пополняйте их)
@@ -94,9 +104,9 @@ void self_test(void) {
         w5_account_id(pub, id);
         char uq[49];
         friendly(id, 0, uq);
-        if (strcmp(uq, vec[v].want)) die("SELF-TEST FAILED: %s W5 address %s != %s", MODE_NAME[vec[v].mode], uq, vec[v].want);
+        if (strcmp(uq, vec[v].want)) die_reason("gpu_error", "SELF-TEST FAILED: %s W5 address %s != %s", MODE_NAME[vec[v].mode], uq, vec[v].want);
     }
-    if (!ton_valid(vec[2].phrase, strlen(vec[2].phrase))) die("SELF-TEST FAILED: TON validity");
+    if (!ton_valid(vec[2].phrase, strlen(vec[2].phrase))) die_reason("gpu_error", "SELF-TEST FAILED: TON validity");
     // EN: 2b. WalletTg (Telegram Wallet) addresses: trampoline code hash + BIP39 anchor key, both nets
     // RU: 2b. адреса WalletTg (Telegram Wallet): хеш кода trampoline + якорный ключ BIP39, обе сети
     struct { const char *anchor; int testnet; const char *want; } tgv[2] = {
@@ -113,7 +123,7 @@ void self_test(void) {
         char uq[49];
         friendly(id, 0, uq);
         if (strcmp(uq, tgv[v].want))
-            die("SELF-TEST FAILED: WalletTg %s address %s != %s", tgv[v].testnet ? "testnet" : "mainnet", uq, tgv[v].want);
+            die_reason("gpu_error", "SELF-TEST FAILED: WalletTg %s address %s != %s", tgv[v].testnet ? "testnet" : "mainnet", uq, tgv[v].want);
     }
     opt.testnet = saved_testnet;
     { // EN: the signing half is an ordinary BIP39-12 phrase; check one known key
@@ -124,7 +134,7 @@ void self_test(void) {
         ed25519_public(priv, pub);
         hexs(pub, 32, hx);
         if (strcmp(hx, "9c3927b809a6c8d1459cdf08ca97657bab56bee90556d92c19e8d424da2e77f9"))
-            die("SELF-TEST FAILED: WalletTg signing key");
+            die_reason("gpu_error", "SELF-TEST FAILED: WalletTg signing key");
     }
     // EN: 3. GPU PBKDF2 + SLIP-10 == CPU, incl. >128-byte keys and chunked iterations
     // RU: 3. GPU PBKDF2 + SLIP-10 == CPU, включая ключи >128 байт и разбитые на части итерации
@@ -150,9 +160,9 @@ void self_test(void) {
         cpu_pbkdf2(pws[i], lens[i], SALT_MNEMONIC, 8, 2048, ref);
         cpu_slip10(ref, rp);
         words_to_bytes(out + i * 4, 4, got);
-        if (memcmp(rp, got, 32)) die("SELF-TEST FAILED: GPU PBKDF2+SLIP-10 != CPU (thread %d)", i);
+        if (memcmp(rp, got, 32)) die_reason("gpu_error", "SELF-TEST FAILED: GPU PBKDF2+SLIP-10 != CPU (thread %d)", i);
         ed25519_public(rp, rpub);
-        if (memcmp(rpub, gpub + i * 32, 32)) die("SELF-TEST FAILED: GPU Ed25519 != CPU (thread %d)", i);
+        if (memcmp(rpub, gpub + i * 32, 32)) die_reason("gpu_error", "SELF-TEST FAILED: GPU Ed25519 != CPU (thread %d)", i);
     }
     { // EN: RFC 8032 test vector 1: seed -> public key, straight through the GPU kernel
       // RU: тестовый вектор 1 RFC 8032: seed -> публичный ключ, напрямую через ядро GPU
@@ -184,7 +194,7 @@ void self_test(void) {
         CK(clEnqueueReadBuffer(gpu.q, pout, CL_TRUE, 0, 32, got, 0, NULL, NULL));
         clReleaseMemObject(pin);
         clReleaseMemObject(pout);
-        if (memcmp(got, tv_pub, 32)) die("SELF-TEST FAILED: GPU Ed25519 RFC 8032 test vector");
+        if (memcmp(got, tv_pub, 32)) die_reason("gpu_error", "SELF-TEST FAILED: GPU Ed25519 RFC 8032 test vector");
     }
     job_submit(&j, keys, N, gpu.salt_ton_version, TON_BASIC_ITERS, 0, 8, outt, NULL);
     job_wait(&j);
@@ -193,7 +203,7 @@ void self_test(void) {
         uint8_t ref[64], got[64];
         cpu_pbkdf2(pws[i], lens[i], SALT_TON_VERSION, 16, TON_BASIC_ITERS, ref);
         words_to_bytes(outt + i * 8, 8, got);
-        if (memcmp(ref, got, 64)) die("SELF-TEST FAILED: GPU PBKDF2 (TON salt) != CPU (thread %d)", i);
+        if (memcmp(ref, got, 64)) die_reason("gpu_error", "SELF-TEST FAILED: GPU PBKDF2 (TON salt) != CPU (thread %d)", i);
     }
     { // EN: TON stage 2: private key at words 24..27 of the PState, public key on the GPU
       // RU: стадия 2 TON: приватный ключ в словах 24..27 PState, публичный ключ на GPU
@@ -206,10 +216,10 @@ void self_test(void) {
             uint8_t ref[64], priv[32], rpub[32], got[32];
             cpu_pbkdf2(pws[i], lens[i], SALT_TON_DEFAULT, 16, TON_ITERS, ref);
             words_to_bytes(tout + i * 4, 4, got);
-            if (memcmp(ref, got, 32)) die("SELF-TEST FAILED: GPU PBKDF2 (TON stage 2) != CPU (thread %d)", i);
+            if (memcmp(ref, got, 32)) die_reason("gpu_error", "SELF-TEST FAILED: GPU PBKDF2 (TON stage 2) != CPU (thread %d)", i);
             memcpy(priv, ref, 32);
             ed25519_public(priv, rpub);
-            if (memcmp(rpub, tpub + i * 32, 32)) die("SELF-TEST FAILED: GPU Ed25519 (TON stage 2) != CPU (thread %d)", i);
+            if (memcmp(rpub, tpub + i * 32, 32)) die_reason("gpu_error", "SELF-TEST FAILED: GPU Ed25519 (TON stage 2) != CPU (thread %d)", i);
         }
     }
     chunk_iters = saved;
@@ -219,9 +229,9 @@ void self_test(void) {
     int idx[24];
     random_bytes(ent, 32);
     bip39_indices(ent, 16, idx);
-    if (!bip39_valid(idx, 12)) die("SELF-TEST FAILED: BIP39 checksum (12)");
+    if (!bip39_valid(idx, 12)) die_reason("gpu_error", "SELF-TEST FAILED: BIP39 checksum (12)");
     bip39_indices(ent, 32, idx);
-    if (!bip39_valid(idx, 24)) die("SELF-TEST FAILED: BIP39 checksum (24)");
+    if (!bip39_valid(idx, 24)) die_reason("gpu_error", "SELF-TEST FAILED: BIP39 checksum (24)");
 }
 
 // EN: test helpers: rewrite a checkpoint file line by line, simulating hand edits. The line whose
@@ -269,6 +279,791 @@ static void test_write_cp(const char *path, const char *body, size_t body_len) {
     fwrite(body, 1, body_len, f);
     fprintf(f, "checksum = %s\n", sumhex);
     fclose(f);
+}
+
+// -------------------------------------------------------------- block 12 helpers (status)
+
+// EN: Block 12 helpers. The ring and the snapshot of the status module are private (the Stage 3
+// EN: architecture is frozen), so the ring-level behavior is asserted through the only public
+// EN: observability path: the JSON file. The 48-char address markers embed the form number, plain
+// EN: ASCII passes the serializer unchanged, so the expected fragments below match byte for byte.
+// RU: Помощники блока 12. Кольцо и снимок модуля статуса приватны (архитектура Stage 3 заморожена),
+// RU: поэтому поведение кольца проверяется через единственный публичный путь наблюдения - JSON-файл.
+// RU: 48-символьные адресные маркеры содержат номер формы, чистый ASCII сериализатор проходит без
+// RU: изменений, поэтому ожидаемые фрагменты ниже совпадают побайтово.
+static void status_form_addr(int k, char *uq, size_t uqcap, char *eq, size_t eqcap) {
+    snprintf(uq, uqcap, "UQFORM%02d%s", k, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    snprintf(eq, eqcap, "EQFORM%02d%s", k, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+}
+
+// EN: Builds and publishes one test form of block 12 (newest-first ring input): a zeroed StatusHit
+// EN: with explicit flag values and, when file_prefix is given, n_files paths "<prefix><k>.txt".
+// RU: Строит и публикует одну тестовую форму блока 12 (вход кольца, новые первыми): обнулённый
+// RU: StatusHit с явными значениями флагов и, если задан file_prefix, n_files путями
+// RU: "<prefix><k>.txt".
+static void status_test_publish(uint64_t index, const char *uq, const char *eq, int tgt,
+                                int verified, int saved, int n_files, const char *file_prefix,
+                                int files_truncated, int path_truncated) {
+    StatusHit h;
+    memset(&h, 0, sizeof h);
+    h.index = index;
+    snprintf(h.uq, sizeof h.uq, "%s", uq);
+    snprintf(h.eq, sizeof h.eq, "%s", eq);
+    h.n_targets = 1;
+    h.targets[0] = (uint16_t)tgt;
+    h.verified = verified;
+    h.saved = saved;
+    for (int k = 0; k < n_files; k++)
+        snprintf(h.files[k], sizeof h.files[0], "%s%d.txt", file_prefix, k);
+    h.n_files = n_files;
+    h.files_truncated = files_truncated;
+    h.files_path_truncated = path_truncated;
+    ts_iso(h.ts, sizeof h.ts);
+    mutex_lock(&stat_lock);
+    status_hit_publish(&h);
+    mutex_unlock(&stat_lock);
+}
+
+// EN: Byte position of the `"index":"<v>"` marker of one entry, or -1.
+// RU: Позиция в байтах маркера `"index":"<v>"` одной записи или -1.
+static int status_entry_at(const char *txt, uint64_t index) {
+    char needle[32];
+    snprintf(needle, sizeof needle, "\"index\":\"%llu\"", (unsigned long long)index);
+    const char *p = strstr(txt, needle);
+    return p ? (int)(p - txt) : -1;
+}
+
+// EN: Whether the file contains the stable pre-ts prefix of one serialized hit entry: index, uq, eq,
+// EN: the resolved target label, verified/saved, file/files, and both flags - everything except the
+// EN: varying ts.
+// RU: Есть ли в файле стабильный префикс сериализованной записи хита до ts: index, uq, eq,
+// RU: разрешённую метку цели, verified/saved, file/files и оба флага - всё, кроме меняющегося ts.
+static int status_entry_present(const char *txt, uint64_t index, int k, const char *label,
+                                int verified, int saved, int n_files, const char *file_prefix,
+                                int files_truncated, int path_truncated) {
+    char frag[2400], uq[49], eq[49], files[2048];
+    if (!txt) return 0;
+    status_form_addr(k, uq, sizeof uq, eq, sizeof eq);
+    files[0] = 0;
+    size_t off = 0;
+    for (int m = 0; m < n_files; m++) {
+        char one[STATUS_HIT_PATH_MAX + 8];
+        int w = snprintf(one, sizeof one, "%s\"%s%d.txt\"", m ? "," : "", file_prefix, m);
+        if (w < 0 || off + (size_t)w >= sizeof files) return 0;
+        memcpy(files + off, one, (size_t)w);
+        off += (size_t)w;
+    }
+    files[off] = 0;
+    int n = snprintf(frag, sizeof frag,
+                     "{\"index\":\"%llu\",\"uq\":\"%s\",\"eq\":\"%s\",\"targets\":[\"%s\"],"
+                     "\"verified\":%s,\"saved\":%s,\"file\":",
+                     (unsigned long long)index, uq, eq, label,
+                     verified ? "true" : "false", saved ? "true" : "false");
+    if (n < 0 || (size_t)n >= sizeof frag) return 0;
+    off = (size_t)n;
+    if (n_files > 0)
+        n = snprintf(frag + off, sizeof frag - off, "\"%s0.txt\",\"files\":[%s],"
+                                                  "\"files_truncated\":%s,\"files_path_truncated\":%s",
+                     file_prefix, files, files_truncated ? "true" : "false",
+                     path_truncated ? "true" : "false");
+    else
+        n = snprintf(frag + off, sizeof frag - off, "null,\"files\":[],"
+                                                    "\"files_truncated\":%s,\"files_path_truncated\":%s",
+                     files_truncated ? "true" : "false", path_truncated ? "true" : "false");
+    if (n < 0 || off + (size_t)n >= sizeof frag) return 0;
+    return strstr(txt, frag) != NULL;
+}
+
+// EN: Every `"ts":"..."` occurrence (hit entries only: the top-level ts is a number) must be the
+// EN: 20-char ISO 8601 UTC form of ts_iso(), and there must be exactly `want` of them.
+// RU: Каждое вхождение `"ts":"..."` (только записи хитов: ts верхнего уровня - число) должно быть
+// RU: 20-символьной формой ISO 8601 UTC от ts_iso(), и их должно быть ровно `want`.
+static int status_ts_iso_all(const char *txt, int want) {
+    int n = 0;
+    for (const char *p = strstr(txt, "\"ts\":\""); p; p = strstr(p + 1, "\"ts\":\"")) {
+        const char *v = p + 6;
+        if (strlen(v) < 20) return 0;
+        if (v[4] != '-' || v[7] != '-' || v[10] != 'T' || v[13] != ':' || v[16] != ':' || v[19] != 'Z')
+            return 0;
+        for (int i = 0; i < 20; i++) {
+            if (i == 4 || i == 7 || i == 10 || i == 13 || i == 16 || i == 19) continue;
+            if (v[i] < '0' || v[i] > '9') return 0;
+        }
+        n++;
+    }
+    return n == want;
+}
+
+// EN: Reads a whole small file into a heap buffer (the status record is about 25 KiB with a full
+// EN: ring). Returns NULL on any failure; the caller frees.
+// RU: Читает небольшой файл целиком в буфер из кучи (запись статуса с полным кольцом - около
+// RU: 25 КиБ). Возвращает NULL при любой ошибке; вызывающий освобождает.
+static char *status_read_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n < 0 || n > 1 << 20) {
+        fclose(f);
+        return NULL;
+    }
+    char *buf = malloc((size_t)n + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t got = fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    buf[got] = 0;
+    return buf;
+}
+
+// EN: Removes every file of dir whose name starts with prefix (the per-process
+// EN: write_file_replace temporaries "status-test.json.tmp.<pid>").
+// RU: Удаляет каждые файл dir, имя которого начинается с prefix (временные файлы write_file_replace
+// RU: конкретного процесса "status-test.json.tmp.<pid>").
+static void status_remove_tmp(const char *dir, const char *prefix) {
+#ifdef _WIN32
+    char pat[4200], p[4200];
+    snprintf(pat, sizeof pat, "%s%c%s*", dir, PATH_SEP, prefix);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        snprintf(p, sizeof p, "%s%c%s", dir, PATH_SEP, fd.cFileName);
+        remove(p);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(dir);
+    if (!d) return;
+    size_t pl = strlen(prefix);
+    struct dirent *e;
+    while ((e = readdir(d)))
+        if (!strncmp(e->d_name, prefix, pl)) {
+            char p[4200];
+            snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+            remove(p);
+        }
+    closedir(d);
+#endif
+}
+
+// -------------------------------------------------------------- block 13 helpers (control)
+
+// EN: Block 13 helpers (the control module, docs/ui.md section 5, Stage 5). The fixtures below
+// EN: never overwrite existing objects: every creation is exclusive (CREATE_NEW / O_EXCL) and
+// EN: every created file is registered in the owned list, so the cleanup can verify the identity
+// EN: (Windows: volume serial + file index captured from the creation handle; POSIX: inode +
+// EN: device from fstat) before unlinking. A state machine keeps one slot per file:
+// EN: FREE -> RESERVED (only inside ctrl_excl_write, before the open) -> OWNED (immediately
+// EN: after a successful exclusive creation, unconditionally - the file exists, so "created but
+// EN: unregistered" is impossible) -> FREE (deleted after a confirmed identity match) or
+// EN: RESIDUAL (identity mismatch / identity unavailable / deletion failure - reported, never
+// EN: re-used, never deleted blindly). No unsuccessful scenario leaves a slot RESERVED.
+// EN: Explicit TOCTOU note: the parent walk verifies every component, but a component can still
+// EN: be swapped between the walk and the creation - the intermediate swap is excluded by
+// EN: design only for the FINAL component (its exclusive creation fails on an existing object);
+// EN: this residual risk is documented, not eliminated.
+// RU: Помощники блока 13 (модуль control, docs/ui.md раздел 5, Stage 5). Фикстуры ниже никогда
+// RU: не перезаписывают существующие объекты: каждое создание эксклюзивно (CREATE_NEW / O_EXCL),
+// RU: а каждый созданный файл регистрируется в owned-списке, чтобы очистка могла проверить
+// RU: идентичность (Windows: serial тома + file index с хэндла создания; POSIX: inode + device
+// RU: из fstat) перед удалением. Автомат состояний держит один слот на файл:
+// RU: FREE -> RESERVED (только внутри ctrl_excl_write, до открытия) -> OWNED (сразу после
+// RU: успешного эксклюзивного создания, безусловно - файл существует, состояния "создан, но не
+// RU: зарегистрирован" нет) -> FREE (удалён после подтверждённого совпадения идентичности) или
+// RU: RESIDUAL (несовпадение/недоступность идентичности или ошибка удаления - в отчёт, слот не
+// RU: переиспользуется, слепое удаление запрещено). Ни один неуспешный сценарий не оставляет
+// RU: слот в RESERVED. Явное замечание о TOCTOU: parent_walk проверяет каждый компонент, но
+// RU: компонент всё ещё может быть подменён между проходом и созданием - промежуточная подмена
+// RU: не исключена дизайном; защищён только КОНЕЧНЫЙ компонент (его эксклюзивное создание
+// RU: падает на существующем объекте); остаточный риск задокументирован, не устранён.
+static unsigned char ctrl_fold_ascii(unsigned char c) {
+#ifdef _WIN32
+    // EN: Windows-only ASCII fold (A-Z -> a-z), plain arithmetic, no tolower()/locale
+    // RU: ASCII-свёртка только на Windows (A-Z -> a-z), простая арифметика, без tolower()/locale
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+#else
+    return c;
+#endif
+}
+
+static int ctrl_is_sep(char c) {
+    if (c == '/') return 1;
+#ifdef _WIN32
+    if (c == '\\') return 1;
+#endif
+    return 0;
+}
+
+// EN: Helper for Stage 11 block 16: concurrent atomic write_file_replace writer + reader.
+// RU: Помощник для блока 16 (Stage 11): конкурентный писатель write_file_replace и читатель.
+typedef struct {
+    const char *path;
+    int done;
+    int write_errs;
+    int writes_ok;
+    int reads_ok;
+    int reads_corrupt;
+} ConcRwCtx;
+
+static void conc_rw_worker(void *arg, int tid, int nt) {
+    (void)nt;
+    ConcRwCtx *c = (ConcRwCtx *)arg;
+    char pad[900];
+    memset(pad, 'x', sizeof pad - 1);
+    pad[sizeof pad - 1] = 0;
+    if (tid == 0) {
+        char payload[1024];
+        int w_ok = 0, w_err = 0;
+        for (int i = 1; i <= 100; i++) {
+            int n = snprintf(payload, sizeof payload, "{\"seq\":%06d,\"pad\":\"%s\"}", i, pad);
+            if (write_file_replace(c->path, (const uint8_t *)payload, (size_t)n, 0) == 0)
+                w_ok++;
+            else
+                w_err++;
+        }
+        __atomic_store_n(&c->writes_ok, w_ok, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->write_errs, w_err, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+    } else {
+        char buf[2048];
+        int expect_len = (int)strlen("{\"seq\":000001,\"pad\":\"\"}") + (int)sizeof pad - 1;
+        int last_seq = 0, r_ok = 0, r_bad = 0, post_done = 0, iter = 0;
+        for (;;) {
+            int finished = __atomic_load_n(&c->done, __ATOMIC_ACQUIRE);
+            FILE *f = fopen(c->path, "rb");
+            if (f) {
+                size_t n = fread(buf, 1, sizeof buf - 1, f);
+                fclose(f);
+                buf[n] = 0;
+                int seq = 0;
+                if ((int)n != expect_len || strncmp(buf, "{\"seq\":", 7) != 0 ||
+                    buf[n - 2] != '"' || buf[n - 1] != '}' ||
+                    sscanf(buf + 7, "%6d", &seq) != 1 || seq < 1 || seq < last_seq || seq > 100) {
+                    r_bad++;
+                } else {
+                    last_seq = seq;
+                    r_ok++;
+                }
+                if ((++iter & 15) == 0) sleep_ms(1);
+            } else {
+                sleep_ms(1);
+            }
+            if (finished) {
+                int w_ok = __atomic_load_n(&c->writes_ok, __ATOMIC_RELAXED);
+                if (r_ok > 0 || r_bad > 0 || w_ok == 0 || ++post_done >= 50) break;
+            }
+        }
+        c->reads_ok = r_ok;
+        c->reads_corrupt = r_bad;
+    }
+}
+
+// EN: The fully qualified job directory, prepared once per self-test run: Windows resolves it
+// EN: with GetFullPathNameA (the same CWD semantics control_init uses, 4096-byte buffer) and
+// EN: requires the X:\ form; POSIX requires an absolute path. Trailing separators are trimmed
+// EN: without shortening the root. CWD-dependent by construction: the self-test never changes
+// EN: the global CWD, so the value reflects the launch directory.
+// RU: Полный каталог задания, подготовленный один раз за запуск self-test: на Windows он
+// RU: разрешается через GetFullPathNameA (та же CWD-семантика, что и в control_init, буфер
+// RU: 4096) с обязательной формой X:\; на POSIX требуется абсолютный путь. Хвостовые
+// RU: разделители обрезаются без укорачивания корня. Значение зависит от CWD по построению:
+// RU: self-test никогда не меняет глобальный CWD, поэтому отражает каталог запуска.
+enum { CTRL_JD_CAP = 4096 };
+static char ctrl_jd_buf[CTRL_JD_CAP];
+static size_t ctrl_jd_len;
+static int ctrl_jd_valid;
+
+static void ctrl_jd_prepare(const char *job_dir) {
+    ctrl_jd_valid = 0;
+    ctrl_jd_len = 0;
+    ctrl_jd_buf[0] = 0;
+    size_t len = 0;
+#ifdef _WIN32
+    DWORD ret = GetFullPathNameA(job_dir, CTRL_JD_CAP, ctrl_jd_buf, NULL);
+    if (ret == 0 || ret >= CTRL_JD_CAP) return;
+    len = strlen(ctrl_jd_buf);
+    if (len != (size_t)ret) return;
+    unsigned char c0 = (unsigned char)ctrl_jd_buf[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z'))) return;
+    if (ctrl_jd_buf[1] != ':' || ctrl_jd_buf[2] != '\\') return;
+#else
+    len = strlen(job_dir);
+    if (len == 0 || len >= CTRL_JD_CAP || job_dir[0] != '/') return;
+    memcpy(ctrl_jd_buf, job_dir, len + 1);
+#endif
+    if (!gpulock_path_ascii(ctrl_jd_buf)) return;
+#ifdef _WIN32
+    while (len > 3 && ctrl_is_sep(ctrl_jd_buf[len - 1])) ctrl_jd_buf[--len] = 0; // EN: the root "X:\" stays | RU: корень "X:\" не укорачивается
+#else
+    while (len > 1 && ctrl_is_sep(ctrl_jd_buf[len - 1])) ctrl_jd_buf[--len] = 0; // EN: the root "/" stays | RU: корень "/" не укорачивается
+#endif
+    ctrl_jd_len = len;
+    ctrl_jd_valid = 1;
+}
+
+// EN: 1 when expected equals job_dir followed by a separator (a fixture nested inside the job
+// EN: directory); 0 when the job directory is unknown, expected is job_dir itself or shorter,
+// EN: or the boundary byte is not a separator ("job_dir2" is cut off). The prefix compare is
+// EN: case-sensitive memcmp on POSIX and char-wise through ctrl_fold_ascii on Windows (the ANSI
+// EN: APIs are case-insensitive for A-Z).
+// RU: 1, когда expected равен job_dir с разделителем на границе (фикстура внутри каталога
+// RU: задания); 0, когда каталог задания неизвестен, expected равен job_dir или короче, либо
+// RU: граничный байт - не разделитель ("job_dir2" отсекается). Сравнение префикса: на POSIX -
+// RU: регистрозависимый memcmp, на Windows - посимвольно через ctrl_fold_ascii (ANSI API
+// RU: нечувствительны к регистру A-Z).
+static int ctrl_contained(const char *expected) {
+    if (!ctrl_jd_valid) return 0;
+    size_t plen = strlen(expected);
+    if (plen <= ctrl_jd_len) return 0;
+#ifdef _WIN32
+    for (size_t k = 0; k < ctrl_jd_len; k++)
+        if (ctrl_fold_ascii((unsigned char)expected[k]) != ctrl_fold_ascii((unsigned char)ctrl_jd_buf[k]))
+            return 0;
+#else
+    if (memcmp(expected, ctrl_jd_buf, ctrl_jd_len) != 0) return 0;
+#endif
+    if (!ctrl_is_sep(expected[ctrl_jd_len])) return 0;
+    return 1;
+}
+
+// EN: Walks EVERY component of parent from the root down to parent itself and requires a real
+// EN: directory without reparse/symlink at every step: Windows checks the drive type of the
+// EN: root "X:\" and then GetFileAttributesA on each accumulated component; POSIX skips the
+// EN: "/" root and lstat()s each accumulated component. parent must be fully qualified. Any
+// EN: absence, error, non-directory, reparse point or symlink fails the walk.
+// RU: Проходит ВСЕ компоненты parent от корня до parent включительно и требует на каждом шаге
+// RU: настоящий каталог без reparse/symlink: на Windows проверяется тип диска корня "X:\" и
+// RU: затем GetFileAttributesA каждого накопленного компонента; на POSIX корень "/" не
+// RU: проверяется, каждый накопленный компонент проверяется lstat(). parent обязан быть полным
+// RU: путём. Отсутствие, ошибка, не-каталог, reparse point или symlink проваливают проход.
+static int ctrl_parent_walk(const char *parent) {
+#ifdef _WIN32
+    size_t len = strlen(parent);
+    if (len < 3) return 0;
+    unsigned char c0 = (unsigned char)parent[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z'))) return 0;
+    if (parent[1] != ':' || !ctrl_is_sep(parent[2])) return 0;
+    char root[4] = {parent[0], ':', '\\', 0};
+    UINT dtype = GetDriveTypeA(root);
+    if (dtype == DRIVE_REMOTE || dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR) return 0;
+    // EN: the accumulator starts at "X:"; every component appends its own separator, so the
+    // EN: buffer never carries a doubled separator after the drive
+    // RU: накопитель стартует с "X:"; каждый компонент добавляет свой разделитель, поэтому
+    // RU: буфер никогда не несёт удвоенного разделителя после диска
+    char acc[CTRL_JD_CAP];
+    acc[0] = parent[0];
+    acc[1] = ':';
+    acc[2] = 0;
+    size_t accn = 2, i = 3;
+    while (i < len) {
+        while (i < len && ctrl_is_sep(parent[i])) i++;
+        if (i >= len) break;
+        size_t s = i;
+        while (i < len && !ctrl_is_sep(parent[i])) i++;
+        size_t sl = i - s;
+        if (accn + 1 + sl + 1 > sizeof acc) return 0;
+        acc[accn++] = '\\';
+        memcpy(acc + accn, parent + s, sl);
+        accn += sl;
+        acc[accn] = 0;
+        DWORD a = GetFileAttributesA(acc);
+        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) ||
+            (a & FILE_ATTRIBUTE_REPARSE_POINT))
+            return 0;
+    }
+    return 1;
+#else
+    if (parent[0] != '/') return 0;
+    char acc[CTRL_JD_CAP];
+    size_t accn = 0;
+    const char *p = parent;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && *p != '/') p++;
+        size_t sl = (size_t)(p - s);
+        if (accn + 1 + sl + 1 > sizeof acc) return 0;
+        acc[accn++] = '/';
+        memcpy(acc + accn, s, sl);
+        accn += sl;
+        acc[accn] = 0;
+        struct stat st;
+        if (lstat(acc, &st) != 0 || !S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) return 0;
+    }
+    return 1;
+#endif
+}
+
+// EN: The owned-file registry. CTRL_OWN_MAX slots; a refusal to reserve means the file is NOT
+// EN: created at all (reported as "capacity").
+// RU: Реестр owned-файлов. До CTRL_OWN_MAX слотов; отказ в резервировании означает, что файл
+// RU: вообще НЕ создаётся (в отчёте "capacity").
+enum { CTRL_OWN_MAX = 32, CTRL_OWN_PATH = 4096 };
+enum { CTRL_OWN_FREE = 0, CTRL_OWN_RESERVED, CTRL_OWN_OWNED, CTRL_OWN_RESIDUAL };
+typedef struct {
+    int ok;
+#ifdef _WIN32
+    DWORD vol_serial, idx_hi, idx_lo;
+#else
+    unsigned long long ino, dev;
+#endif
+} CtrlIdentity;
+typedef struct {
+    int state;
+    char path[CTRL_OWN_PATH];
+    CtrlIdentity id;
+} CtrlOwned;
+static CtrlOwned ctrl_owned[CTRL_OWN_MAX];
+static int ctrl_reserve_failed; // EN: set when the last reserve had no free slot | RU: установлен, когда последний reserve не нашёл свободный слот
+
+static int ctrl_own_reserve(const char *path) {
+    ctrl_reserve_failed = 0;
+    size_t len = strlen(path);
+    if (len >= CTRL_OWN_PATH) {
+        ctrl_reserve_failed = 1;
+        return -1;
+    }
+    for (int k = 0; k < CTRL_OWN_MAX; k++)
+        if (ctrl_owned[k].state == CTRL_OWN_FREE) {
+            ctrl_owned[k].state = CTRL_OWN_RESERVED; // EN: the only reserve site: ctrl_excl_write | RU: единственное место резервирования: ctrl_excl_write
+            return k;
+        }
+    ctrl_reserve_failed = 1;
+    return -1;
+}
+
+static void ctrl_own_commit(int slot, const char *path, const CtrlIdentity *id) {
+    // EN: the reserve pre-guaranteed the capacity, so the copy is unconditional
+    // RU: reserve заранее гарантировал вместимость, поэтому копирование безусловно
+    snprintf(ctrl_owned[slot].path, sizeof ctrl_owned[slot].path, "%s", path);
+    ctrl_owned[slot].id = *id;
+    ctrl_owned[slot].state = CTRL_OWN_OWNED; // EN: RESERVED -> OWNED right after the creation | RU: RESERVED -> OWNED сразу после создания
+}
+
+static void ctrl_own_release(int slot) {
+    ctrl_owned[slot].state = CTRL_OWN_FREE; // EN: RESERVED -> FREE: no file was created | RU: RESERVED -> FREE: файл не создан
+}
+
+// EN: Exclusive fixture writer: 1 = created (and registered OWNED), 0 = the object already
+// EN: exists (never overwritten), -1 = reserve refusal or another error. After a successful
+// EN: creation the file stays in the owned list even when the write or the close fails: the
+// EN: caller never deletes it ad hoc, ctrl_own_cleanup removes it after the identity check.
+// RU: Эксклюзивный писатель фикстур: 1 = создан (и зарегистрирован как OWNED), 0 = объект уже
+// RU: существует (никогда не перезаписывается), -1 = отказ reserve или иная ошибка. После
+// RU: успешного создания файл остаётся в owned-списке даже при ошибке записи или close:
+// RU: вызывающий никогда не удаляет его сам - ctrl_own_cleanup удалит его после проверки
+// RU: идентичности.
+static int ctrl_excl_write(const char *path, const void *data, size_t len) {
+    int slot = ctrl_own_reserve(path);
+    if (slot < 0) return -1; // EN: no slot: the file is NOT created | RU: нет слота: файл НЕ создаётся
+#ifdef _WIN32
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        ctrl_own_release(slot);
+        return e == ERROR_FILE_EXISTS ? 0 : -1;
+    }
+    CtrlIdentity id;
+    memset(&id, 0, sizeof id);
+    BY_HANDLE_FILE_INFORMATION fi;
+    // EN: identity capture from the CREATION handle; a capture failure leaves OWNED with
+    // EN: id.ok = 0 (the file exists - it is never treated as unregistered)
+    // RU: идентичность снимается с ХЭНДЛА СОЗДАНИЯ; неудача снятия оставляет OWNED с
+    // RU: id.ok = 0 (файл существует - "незарегистрированным" он не считается)
+    id.ok = GetFileInformationByHandle(h, &fi);
+    if (id.ok) {
+        id.vol_serial = fi.dwVolumeSerialNumber;
+        id.idx_hi = fi.nFileIndexHigh;
+        id.idx_lo = fi.nFileIndexLow;
+    }
+    ctrl_own_commit(slot, path, &id);
+    const unsigned char *p = (const unsigned char *)data;
+    size_t left = len;
+    int werr = 0;
+    while (left > 0) {
+        DWORD wr = 0;
+        if (!WriteFile(h, p, (DWORD)left, &wr, NULL) || wr == 0) {
+            werr = 1;
+            break;
+        }
+        p += wr;
+        left -= wr;
+    }
+    BOOL closed = CloseHandle(h); // EN: close on ANY write error; the file stays OWNED | RU: close при любой ошибке записи; файл остаётся OWNED
+    if (werr) return -1;
+    if (!closed) return -1; // EN: OWNED remains -> cleanup reports it | RU: OWNED остаётся -> cleanup сообщит
+    return 1;
+#else
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        int e = errno;
+        ctrl_own_release(slot);
+        // EN: EEXIST: the object exists. O_NOFOLLOW: a symlink target yields EEXIST/ELOOP -
+        // EN: both documented POSIX rejections, the exact errno is not guaranteed, and the
+        // EN: target is never created through the link.
+        // RU: EEXIST: объект существует. O_NOFOLLOW: цель-symlink даёт EEXIST/ELOOP -
+        // RU: оба - документированные отказы POSIX, точный errno не гарантируется, а цель
+        // RU: через ссылку не создаётся.
+        return e == EEXIST ? 0 : -1;
+    }
+    CtrlIdentity id;
+    memset(&id, 0, sizeof id);
+    struct stat st;
+    id.ok = fstat(fd, &st) == 0;
+    if (id.ok) {
+        id.ino = (unsigned long long)st.st_ino;
+        id.dev = (unsigned long long)st.st_dev;
+    }
+    ctrl_own_commit(slot, path, &id);
+    const unsigned char *p = (const unsigned char *)data;
+    size_t off = 0;
+    int werr = 0;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+            werr = 1;
+            break;
+        }
+        off += (size_t)w;
+    }
+    int closed = close(fd); // EN: close on ANY write error; the file stays OWNED | RU: close при любой ошибке записи; файл остаётся OWNED
+    if (werr) return -1;
+    if (closed != 0) return -1; // EN: OWNED remains -> cleanup reports it | RU: OWNED остаётся -> cleanup сообщит
+    return 1;
+#endif
+}
+
+// EN: 1 = documented absence (the exact not-found codes), 0 = the object exists or the answer
+// EN: is ambiguous (any other error): ambiguity never authorizes a touch.
+// RU: 1 = документированное отсутствие (точные коды not-found), 0 = объект существует или ответ
+// RU: неоднозначен (любая другая ошибка): неоднозначность никогда не разрешает касание.
+static int ctrl_absent(const char *path) {
+#ifdef _WIN32
+    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return 0;
+    DWORD e = GetLastError();
+    return (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? 1 : 0;
+#else
+    struct stat st;
+    if (stat(path, &st) == 0) return 0;
+    return errno == ENOENT ? 1 : 0;
+#endif
+}
+
+// EN: Owned-list cleanup: every OWNED file is deleted only after an identity re-check on a
+// EN: freshly opened handle/stat. Already-gone files free their slot; identity mismatches,
+// EN: unavailable identities and deletion failures become RESIDUAL with a report. No retry.
+// RU: Очистка owned-списка: каждый OWNED-файл удаляется только после повторной проверки
+// RU: идентичности на свежесозданном хэндле/stat. Уже исчезнувшие файлы освобождают слот;
+// RU: несовпадения идентичности, недоступная идентичность и ошибки удаления переводят слот в
+// RU: RESIDUAL с отчётом. Повторных попыток нет.
+static void ctrl_own_cleanup(void) {
+    for (int k = 0; k < CTRL_OWN_MAX; k++) {
+        if (ctrl_owned[k].state != CTRL_OWN_OWNED) continue;
+        const char *path = ctrl_owned[k].path;
+        if (!ctrl_owned[k].id.ok) {
+            ctrl_owned[k].state = CTRL_OWN_RESIDUAL;
+            printf("     control selftest: identity unavailable - left in place: %s\n", path);
+            continue;
+        }
+#ifdef _WIN32
+        HANDLE h2 = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, 0, NULL);
+        if (h2 == INVALID_HANDLE_VALUE) {
+            DWORD e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND) {
+                printf("     control selftest: already gone: %s\n", path);
+                ctrl_owned[k].state = CTRL_OWN_FREE;
+            } else {
+                ctrl_owned[k].state = CTRL_OWN_RESIDUAL;
+                printf("     control selftest: reopen failed (error %lu) - left in place: %s\n",
+                       (unsigned long)e, path);
+            }
+            continue;
+        }
+        BY_HANDLE_FILE_INFORMATION fi;
+        int match = GetFileInformationByHandle(h2, &fi) &&
+                    fi.dwVolumeSerialNumber == ctrl_owned[k].id.vol_serial &&
+                    fi.nFileIndexHigh == ctrl_owned[k].id.idx_hi &&
+                    fi.nFileIndexLow == ctrl_owned[k].id.idx_lo;
+        CloseHandle(h2);
+        if (!match) {
+            ctrl_owned[k].state = CTRL_OWN_RESIDUAL;
+            printf("     control selftest: identity mismatch - left in place: %s\n", path);
+            continue;
+        }
+        if (DeleteFileA(path)) {
+            ctrl_owned[k].state = CTRL_OWN_FREE;
+        } else {
+            ctrl_owned[k].state = CTRL_OWN_RESIDUAL;
+            printf("     control selftest: delete failed (error %lu) - left in place: %s\n",
+                   (unsigned long)GetLastError(), path);
+        }
+#else
+        struct stat st;
+        if (stat(path, &st) != 0) {
+            if (errno == ENOENT) {
+                printf("     control selftest: already gone: %s\n", path);
+                ctrl_owned[k].state = CTRL_OWN_FREE;
+            } else {
+                ctrl_owned[k].state = CTRL_OWN_RESIDUAL;
+                printf("     control selftest: stat failed (errno %d) - left in place: %s\n", errno,
+                       path);
+            }
+            continue;
+        }
+        if ((unsigned long long)st.st_ino != ctrl_owned[k].id.ino ||
+            (unsigned long long)st.st_dev != ctrl_owned[k].id.dev) {
+            ctrl_owned[k].state = CTRL_OWN_RESIDUAL;
+            printf("     control selftest: identity mismatch - left in place: %s\n", path);
+            continue;
+        }
+        if (unlink(path) == 0) {
+            ctrl_owned[k].state = CTRL_OWN_FREE;
+        } else {
+            ctrl_owned[k].state = CTRL_OWN_RESIDUAL;
+            printf("     control selftest: unlink failed (errno %d) - left in place: %s\n", errno,
+                   path);
+        }
+#endif
+    }
+    // EN: the final report lists every RESIDUAL path with its slot
+    // RU: итоговый отчёт перечисляет каждый RESIDUAL-путь со своим слотом
+    for (int k = 0; k < CTRL_OWN_MAX; k++)
+        if (ctrl_owned[k].state == CTRL_OWN_RESIDUAL)
+            printf("     control selftest: RESIDUAL (not deleted, left for the owner): %s\n",
+                   ctrl_owned[k].path);
+}
+
+// EN: Directories created by the relative-fixture case, registered one by one and removed in
+// EN: reverse order at the end (only while empty; a failure is reported and the directory is
+// EN: left for the owner).
+// RU: Каталоги, созданные случаем относительной фикстуры: регистрируются по одному и удаляются
+// RU: в обратном порядке в конце (только пустые; ошибка - в отчёт, каталог остаётся владельцу).
+enum { CTRL_DIRS_MAX = 16, CTRL_DIR_PATH = 4096 };
+static char ctrl_dirs[CTRL_DIRS_MAX][CTRL_DIR_PATH];
+static int ctrl_dirs_n;
+
+static void ctrl_dirs_register(const char *path) {
+    if (ctrl_dirs_n < CTRL_DIRS_MAX && strlen(path) < CTRL_DIR_PATH) {
+        snprintf(ctrl_dirs[ctrl_dirs_n], CTRL_DIR_PATH, "%s", path);
+        ctrl_dirs_n++;
+    }
+}
+
+static void ctrl_dirs_remove_reverse(void) {
+    while (ctrl_dirs_n > 0) {
+        ctrl_dirs_n--;
+        const char *path = ctrl_dirs[ctrl_dirs_n];
+#ifdef _WIN32
+        if (!RemoveDirectoryA(path))
+            printf("     control selftest: RemoveDirectory failed (error %lu) - left in place: %s\n",
+                   (unsigned long)GetLastError(), path);
+#else
+        if (rmdir(path) != 0)
+            printf("     control selftest: rmdir failed (errno %d) - left in place: %s\n", errno,
+                   path);
+#endif
+    }
+}
+
+// EN: Creates one nested parent component: 1 = created by this test (registered by the caller),
+// EN: 0 = already existed and verified as a REAL directory without reparse/symlink (not ours:
+// EN: not registered, not removed), -1 = unusable (a file, a reparse point, a symlink or an
+// EN: error).
+// RU: Создаёт один вложенный родительский компонент: 1 = создан этим тестом (регистрирует
+// RU: вызывающий), 0 = уже существовал и проверен как НАСТОЯЩИЙ каталог без reparse/symlink
+// RU: (не наш: не регистрируется, не удаляется), -1 = непригоден (файл, reparse point, symlink
+// RU: или ошибка).
+static int ctrl_mkdir_component(const char *path) {
+#ifdef _WIN32
+    if (CreateDirectoryA(path, NULL)) return 1;
+    DWORD e = GetLastError();
+    if (e != ERROR_ALREADY_EXISTS) return -1;
+    DWORD a = GetFileAttributesA(path);
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) ||
+        (a & FILE_ATTRIBUTE_REPARSE_POINT))
+        return -1;
+    return 0;
+#else
+    if (mkdir(path, 0700) == 0) return 1;
+    if (errno != EEXIST) return -1;
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) return -1;
+    return 0;
+#endif
+}
+
+// EN: Test-side byte reader for the content-preservation check (stdio; the control module
+// EN: itself never uses stdio paths).
+// RU: Тестовое побайтовое чтение для проверки сохранности содержимого (stdio; сам модуль
+// RU: control путей stdio не использует).
+static int ctrl_read_exact(const char *path, unsigned char *buf, size_t cap, size_t *out_n) {
+    *out_n = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, cap, f);
+    int extra = fgetc(f) != EOF; // EN: more data than cap -> refuse | RU: больше cap -> отказ
+    fclose(f);
+    if (extra) return 0;
+    *out_n = n;
+    return 1;
+}
+
+// EN: Counts entries named control-* in dir (any type); a missing or unreadable directory
+// EN: counts as 0. This is the "ls confirmation" that the test cleaned up after itself.
+// RU: Считает записи control-* в каталоге (любого типа); отсутствующий или нечитаемый каталог
+// RU: даёт 0. Это "ls-подтверждение" того, что тест убрал за собой.
+static int ctrl_scan_leftovers(const char *dir) {
+#ifdef _WIN32
+    char pat[4224];
+    snprintf(pat, sizeof pat, "%s\\control-*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int n = 0;
+    do {
+        if (!strncmp(fd.cFileName, "control-", 8)) n++;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return n;
+#else
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL)
+        if (!strncmp(e->d_name, "control-", 8)) n++;
+    closedir(d);
+    return n;
+#endif
+}
+
+// -------------------------------------------------------------- block 14 helpers (runlock)
+
+// EN: 1 when the JSON holds "key":<number> with a fractional part (digit, then '.', then a
+// EN: digit); the number scan stops at the first character outside [0-9.]. Used for the
+// EN: "started" field of the run.lock snapshot.
+// RU: 1, когда JSON содержит "key":<число> с дробной частью (цифра, затем '.', затем цифра);
+// RU: разбор числа останавливается на первом символе вне [0-9.]. Используется для поля
+// RU: "started" snapshot run.lock.
+static int rl_fraction_number(const char *buf, const char *key) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\":", key);
+    const char *p = strstr(buf, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') p++;
+    if (*p != '.') return 0;
+    p++;
+    return *p >= '0' && *p <= '9';
 }
 
 static void det_unit_tests(void) {
@@ -1167,6 +1962,1236 @@ static void det_unit_tests(void) {
     mutex_unlock(&stat_lock);
     tcheck(!done_unlimited && fills_unlimited,
            "all-patterns: an unlimited target never finishes and saves every matching hit");
+    // EN: 10. json builder: escaping, growth and a small document (status.json / run.lock shape)
+    // RU: 10. сборщик JSON: экранирование, рост и небольшой документ (форма status.json / run.lock)
+    {
+        JsonBuf jb;
+        jb_init(&jb);
+        jb_string(&jb, "");
+        tcheck(jb_ok(&jb) && !strcmp(jb_text(&jb), "\"\""), "json: an empty string is two quotes");
+        jb_free(&jb);
+
+        jb_init(&jb);
+        jb_string(&jb, "plain text 123");
+        tcheck(jb_ok(&jb) && !strcmp(jb_text(&jb), "\"plain text 123\""),
+               "json: plain ASCII is copied verbatim");
+        jb_free(&jb);
+
+        jb_init(&jb);
+        jb_string(&jb, "a\"b\\c\bd\fe\nf\rg\th");
+        tcheck(jb_ok(&jb) && !strcmp(jb_text(&jb), "\"a\\\"b\\\\c\\bd\\fe\\nf\\rg\\th\""),
+               "json: the six named escapes");
+        jb_free(&jb);
+
+        jb_init(&jb);
+        jb_string(&jb, "\x01\x1f\x7f");
+        tcheck(jb_ok(&jb) && !strcmp(jb_text(&jb), "\"\\u0001\\u001f\x7f\""),
+               "json: control bytes become \\u00XX, DEL passes through");
+        jb_free(&jb);
+
+        // EN: UTF-8 passes through unchanged (П = D0 9F, ё = D1 91)
+        // RU: UTF-8 проходит без изменений (П = D0 9F, ё = D1 91)
+        jb_init(&jb);
+        jb_string(&jb, "\xD0\x9F\xD1\x91");
+        tcheck(jb_ok(&jb) && !strcmp(jb_text(&jb), "\"\xD0\x9F\xD1\x91\""),
+               "json: UTF-8 bytes are not escaped");
+        jb_free(&jb);
+
+        jb_init(&jb);
+        jb_printf(&jb, "{\"v\":%d,\"rate\":%.1f,\"n\":%llu,\"s\":",
+                  1, 405123.4, (unsigned long long)1234567890123ULL);
+        jb_string(&jb, "line1\nline2 \"q\" П");
+        jb_printf(&jb, "}");
+        tcheck(jb_ok(&jb) && !strcmp(jb_text(&jb),
+               "{\"v\":1,\"rate\":405123.4,\"n\":1234567890123,\"s\":\"line1\\nline2 \\\"q\\\" П\"}"),
+               "json: a small document with numbers and an escaped string");
+        jb_free(&jb);
+
+        // EN: 900 bytes of 'x' force several doublings of the initial 256-byte buffer
+        // RU: 900 байт 'x' вызывают несколько удвоений стартового буфера в 256 байт
+        char big[901];
+        memset(big, 'x', sizeof big - 1);
+        big[sizeof big - 1] = 0;
+        jb_init(&jb);
+        jb_string(&jb, big);
+        const char *bt = jb_text(&jb);
+        size_t bl = strlen(bt);
+        int big_match = bl == 902 && bt[0] == '"' && bt[1] == 'x' && bt[900] == 'x' && bt[901] == '"';
+        tcheck(jb_ok(&jb) && big_match, "json: the buffer grows past its initial size");
+        jb_free(&jb);
+    }
+    // EN: 11. gpu lock helpers: lock filename vectors, ASCII paths, the owner metadata line and
+    // EN: buffer boundaries (no real OpenCL device is touched: the boundary cases use a NULL
+    // EN: device id and enumeration only lists devices; the uuid/pci selection itself needs a
+    // EN: real device and belongs to the GPU suite)
+    // RU: 11. помощники GPU-блокировки: векторы имени lock-файла, ASCII-пути, строка метаданных
+    // RU: владельца и границы буферов (реальное устройство OpenCL не затрагивается: граничные
+    // RU: случаи используют NULL-id устройства, а перечисление только перечисляет устройства;
+    // RU: сам выбор uuid/pci требует реального устройства и относится к GPU-набору)
+    {
+        char fn[64];
+        gpu_lock_filename("uuid:0123456789abcdef0123456789abcdef", fn, sizeof fn);
+        tcheck(!strcmp(fn, "gpu-f7ec1b9eb998141ab4398491210a9bed.lock"),
+               "gpulock: uuid key maps to its golden lock filename");
+        gpu_lock_filename("pci:0000:01:00.0", fn, sizeof fn);
+        tcheck(!strcmp(fn, "gpu-136240bec6153925515d492473760765.lock"),
+               "gpulock: pci key maps to its golden lock filename");
+        gpu_lock_filename("fallback:4098:16376574336:0:NVIDIA GeForce RTX 4070 Ti SUPER", fn, sizeof fn);
+        tcheck(!strcmp(fn, "gpu-1495fe841d35fcfd20aa5161b0e79766.lock"),
+               "gpulock: fallback key maps to its golden lock filename");
+
+        tcheck(gpulock_path_ascii("D:/code/gramvanity/data/locks/gpu-aa.lock") &&
+               gpulock_path_ascii("/tmp/locks") && gpulock_path_ascii("x"),
+               "gpulock: plain ASCII paths are accepted");
+        tcheck(!gpulock_path_ascii("") && !gpulock_path_ascii(NULL),
+               "gpulock: empty and NULL paths are rejected");
+        tcheck(!gpulock_path_ascii("D:/\xD0\x9F" "asha"),
+               "gpulock: a UTF-8 (non-ASCII) path is rejected");
+        tcheck(!gpulock_path_ascii("bad\xFF" "byte"),
+               "gpulock: a path with a high byte is rejected");
+
+        char line[256];
+        tcheck(gpulock_metadata_line("{\"v\":1,\"pid\":123}", line, sizeof line) == 0 &&
+               !strcmp(line, "{\"v\":1,\"pid\":123}"
+                             "\t683e865bec7005db45bd38fe7b0a85c1d23351f00a422429427bb8a06b8c14bd\n"),
+               "gpulock: the metadata line carries the checksum of the exact JSON bytes");
+
+        // EN: read/verify roundtrip on a real file, then the unavailable cases: a broken
+        // EN: checksum, no newline, no tab, an empty file. Byte 0 stays untouched.
+        // RU: roundtrip чтения/проверки на реальном файле, затем недоступные случаи: битая
+        // RU: сумма, без перевода строки, без таба, пустой файл. Байт 0 не трогается.
+        char mpath[4096], meta[256];
+        snprintf(mpath, sizeof mpath, "%s%cgpulock-meta-test", job_dir, PATH_SEP);
+        snprintf(line, sizeof line, "{\"v\":1,\"pid\":123}"
+                                     "\t683e865bec7005db45bd38fe7b0a85c1d23351f00a422429427bb8a06b8c14bd\n");
+        FILE *f = fopen(mpath, "wb");
+        if (f) {
+            fputc(0, f); // EN: byte 0 is outside the locked range and never written
+                         // RU: байт 0 вне блокируемого диапазона и никогда не пишется
+            fwrite(line, 1, strlen(line), f);
+            fclose(f);
+        }
+        tcheck(f && gpulock_read_metadata(mpath, meta, sizeof meta) == 1 &&
+               !strcmp(meta, "{\"v\":1,\"pid\":123}"),
+               "gpulock: a complete line with a valid checksum is accepted");
+        // EN: corrupt the checksum in place (one hex digit)
+        // RU: портим контрольную сумму на месте (одна hex-цифра)
+        f = fopen(mpath, "r+b");
+        if (f) {
+            fseek(f, (long)(1 + strlen("{\"v\":1,\"pid\":123}") + 1 + 5), SEEK_SET);
+            fputc('f', f); // EN: 'f' != the digest digit at that position | RU: 'f' != цифра суммы на этой позиции
+            fclose(f);
+        }
+        tcheck(gpulock_read_metadata(mpath, meta, sizeof meta) == 0,
+               "gpulock: a broken checksum is owner metadata unavailable");
+        // EN: no newline: the writer was killed mid-write
+        // RU: без перевода строки: писателя убили посреди записи
+        f = fopen(mpath, "wb");
+        if (f) {
+            fwrite("\0{\"v\":1", 1, 7, f); // EN: byte 0 stays zero | RU: байт 0 остаётся нулевым
+            fclose(f);
+        }
+        tcheck(gpulock_read_metadata(mpath, meta, sizeof meta) == 0,
+               "gpulock: a partial line without a newline is unavailable");
+        // EN: no tab: not our format
+        // RU: без таба: не наш формат
+        f = fopen(mpath, "wb");
+        if (f) {
+            fwrite("\0just some text\n", 1, 15, f);
+            fclose(f);
+        }
+        tcheck(gpulock_read_metadata(mpath, meta, sizeof meta) == 0,
+               "gpulock: a line without a tab is unavailable");
+        // EN: empty file
+        // RU: пустой файл
+        f = fopen(mpath, "wb");
+        if (f) fclose(f);
+        tcheck(gpulock_read_metadata(mpath, meta, sizeof meta) == 0,
+               "gpulock: an empty file is unavailable");
+        tcheck(gpulock_read_metadata("no-such-file-gpulock-test", meta, sizeof meta) == 0,
+               "gpulock: a missing file is unavailable");
+        remove(mpath);
+        // EN: buffer-boundary cases without a real device: a NULL device id makes the uuid and
+        // EN: pci queries fail, so gpu_device_key falls through to the fallback form, whose
+        // EN: small-cap rejection and exact fit are deterministic on every machine
+        // RU: граничные случаи буфера без реального устройства: NULL-id устройства заставляет
+        // RU: запросы uuid и pci завершиться ошибкой, и gpu_device_key уходит в fallback-форму,
+        // RU: чьё отклонение при малом cap и точное помещение детерминированы на любой машине
+        {
+            GpuDeviceInfo fake;
+            memset(&fake, 0, sizeof fake);
+            snprintf(fake.name, sizeof fake.name, "a longer fallback device name");
+            char small[16];
+            tcheck(gpu_device_key(&fake, 3, small, sizeof small) == -1,
+                   "gpulock: a device key that does not fit the buffer is rejected");
+            snprintf(fake.name, sizeof fake.name, "x");
+            char fit[32];
+            tcheck(gpu_device_key(&fake, 3, fit, sizeof fit) == 0 && !strcmp(fit, "fallback:0:0:3:x"),
+                   "gpulock: the fallback key builds canonically with a NULL device id");
+        }
+        // EN: enumeration must respect the caller's max on any machine; this touches the OpenCL
+        // EN: ICD loader only (clGetPlatformIDs/clGetDeviceIDs): no context, no device work
+        // RU: перечисление обязано уважать max вызывающего на любой машине; здесь затрагивается
+        // RU: только загрузчик OpenCL ICD (clGetPlatformIDs/clGetDeviceIDs): без контекста и без
+        // RU: работы с устройством
+        {
+            GpuDeviceInfo one[1], many[32];
+            int n1 = gpu_enumerate(one, 1);
+            int n32 = gpu_enumerate(many, 32);
+            tcheck(n1 >= 0 && n1 <= 1 && n32 >= 0 && n32 <= 32,
+                   "gpulock: enumeration never exceeds the caller's max");
+        }
+    }
+    // EN: 12. status module: the recent-hits ring (12a) and the public serialization path (12b).
+    // EN: The production publication site (handle_hit) is exercised by the GPU suite; here the
+    // EN: publisher is driven directly and the contract is checked through the JSON file, like
+    // EN: docs/ui.md section 3 prescribes.
+    // RU: 12. модуль статуса: кольцо recent_hits (12a) и публичный путь сериализации (12b).
+    // RU: Производственное место публикации (handle_hit) проверяется GPU-набором; здесь публикатор
+    // RU: вызывается напрямую, а контракт проверяется через JSON-файл, как предписывает
+    // RU: docs/ui.md раздел 3.
+    {
+        // EN: own named targets of the block: the labels the serializer resolves for entries
+        // RU: именованные цели блока: метки, которые сериализатор разрешает для записей
+        n_targets = 0;
+        for (int k = 0; k < 3; k++) {
+            Target *t = new_target();
+            snprintf(t->name, sizeof t->name, "S%d", k);
+            snprintf(t->label, sizeof t->label, "S%d", k);
+            t->name_given = 1;
+            t->has_suffix = 1;
+            char pat[16];
+            snprintf(pat, sizeof pat, "N%d", k);
+            strlist_add(&t->suffix, pat, strlen(pat));
+            t->count_given = 1;
+            t->count = 100;
+            target_compile(t);
+        }
+        char bu[49], be[49];
+        // EN: 12a. the ring driven directly, under stat_lock: > 8 publications (indices 5xx) with
+        // EN: NULL interleaved. The ring is module-private, so newest-first order, the cap of 8,
+        // EN: the eviction of the oldest entries (whole-element memmove) and the survival of
+        // EN: files_path_truncated are asserted through the public JSON path in 12b: the eight
+        // EN: (i)-(viii) forms evict the 12a leftovers completely, and a broken NULL publish would
+        // EN: displace a form and break the exact 8-entry check below.
+        // RU: 12a. кольцо напрямую, под stat_lock: больше 8 публикаций (индексы 5xx) с NULL между
+        // RU: ними. Кольцо приватно для модуля, поэтому порядок newest-first, предел 8, вытеснение
+        // RU: старейших (memmove целых элементов) и сохранность files_path_truncated проверяются
+        // RU: через публичный JSON-путь в 12b: восемь форм (i)-(viii) вытесняют остаток 12a
+        // RU: полностью, а сломанная NULL-публикация вытеснила бы форму и сломала бы точную
+        // RU: проверку 8 записей ниже.
+        mutex_lock(&stat_lock);
+        for (int i = 0; i < 10; i++) {
+            StatusHit old;
+            memset(&old, 0, sizeof old);
+            old.index = 500 + (uint64_t)i;
+            snprintf(old.uq, sizeof old.uq, "UQOLD%02d%s", i, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+            snprintf(old.eq, sizeof old.eq, "EQOLD%02d%s", i, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+            old.n_targets = 1;
+            old.targets[0] = 0;
+            old.verified = i % 2;
+            old.saved = 1;
+            old.n_files = 1;
+            old.files_truncated = i % 2;
+            old.files_path_truncated = i % 3 == 0;
+            snprintf(old.files[0], sizeof old.files[0], "hit-old-%d.txt", i);
+            ts_iso(old.ts, sizeof old.ts);
+            status_hit_publish(&old);
+            if (i == 2 || i == 7) status_hit_publish(NULL); // EN: null is ignored | RU: null игнорируется
+        }
+        mutex_unlock(&stat_lock);
+        // EN: 12b. the (i)-(viii) forms: every combination of the two flags and the owner's cases
+        // EN: 3-7, published BEFORE status_init, so the starting record contains exactly them.
+        // RU: 12b. формы (i)-(viii): все комбинации двух флагов и случаи владельца 3-7,
+        // RU: публикуются ДО status_init, поэтому стартовая запись содержит ровно их.
+        status_form_addr(0, bu, sizeof bu, be, sizeof be);
+        status_test_publish(300, bu, be, 0, 1, 0, 0, NULL, 0, 0);            // (i)
+        status_form_addr(1, bu, sizeof bu, be, sizeof be);
+        status_test_publish(301, bu, be, 1, 1, 1, 1, "hit-form-ii-", 0, 0);  // (ii)
+        status_form_addr(2, bu, sizeof bu, be, sizeof be);
+        status_test_publish(302, bu, be, 2, 1, 1, 0, NULL, 0, 1);            // (iii)
+        status_form_addr(3, bu, sizeof bu, be, sizeof be);
+        status_test_publish(303, bu, be, 0, 1, 1, 8, "hit-form-iv-", 1, 0);  // (iv)
+        status_form_addr(4, bu, sizeof bu, be, sizeof be);
+        status_test_publish(304, bu, be, 1, 1, 1, 8, "hit-form-v-", 1, 1);   // (v)
+        status_form_addr(5, bu, sizeof bu, be, sizeof be);
+        status_test_publish(305, bu, be, 2, 1, 1, 3, "hit-form-vi-", 0, 1);  // (vi)
+        status_form_addr(6, bu, sizeof bu, be, sizeof be);
+        status_test_publish(306, bu, be, 0, 1, 1, 0, NULL, 0, 1);            // (vii)
+        status_form_addr(7, bu, sizeof bu, be, sizeof be);
+        status_test_publish(307, bu, be, 1, 0, 1, 1, "hit-form-viii-", 0, 0);// (viii)
+        mutex_lock(&stat_lock);
+        status_hit_publish(NULL); // EN: a null publish must not displace a form
+                                  // RU: null-публикация не должна вытеснить форму
+        mutex_unlock(&stat_lock);
+
+        char stp[4096];
+        snprintf(stp, sizeof stp, "%s%cstatus-test.json", job_dir, PATH_SEP);
+        int init_rc = status_init(stp, 1000);
+        // EN: any return other than 1 is a failure: 0 = the initial write failed, -1 = the path is
+        // EN: unusable. The failed tcheck keeps the coverage loss visible; the file assertions of
+        // EN: 12b are then skipped without crashing the process.
+        // RU: любой возврат, кроме 1, - провал: 0 = начальная запись не удалась, -1 = путь
+        // RU: непригоден. Проваленный tcheck делает потерю покрытия видимой; файловые проверки
+        // RU: 12b тогда пропускаются без обвала процесса.
+        tcheck(init_rc == 1, "status: init accepts the fixture path and writes the starting record");
+        if (init_rc != 1) {
+            printf("     status-test: status_init returned %d, the file assertions of block 12b are skipped\n",
+                   init_rc);
+        }
+        char *txt = init_rc == 1 ? status_read_file(stp) : NULL;
+        if (txt) {
+            tcheck(strstr(txt, "\"state\":\"starting\"") && strstr(txt, "\"recent_hits\":["),
+                   "status: the starting record with the ring is on disk");
+            tcheck(status_entry_present(txt, 307, 7, "S1", 0, 1, 1, "hit-form-viii-", 0, 0),
+                   "status: form (viii) verified=false, saved=true, one file, both flags false");
+            tcheck(status_entry_present(txt, 306, 6, "S0", 1, 1, 0, NULL, 0, 1),
+                   "status: form (vii) saved=true, file=null, files_path_truncated=true");
+            tcheck(status_entry_present(txt, 305, 5, "S2", 1, 1, 3, "hit-form-vi-", 0, 1),
+                   "status: form (vi) 3 files, files_path_truncated only (owner case 6)");
+            tcheck(status_entry_present(txt, 304, 4, "S1", 1, 1, 8, "hit-form-v-", 1, 1),
+                   "status: form (v) 8 files, both flags (owner case 5)");
+            tcheck(status_entry_present(txt, 303, 3, "S0", 1, 1, 8, "hit-form-iv-", 1, 0),
+                   "status: form (iv) 8 files, files_truncated only (owner case 4)");
+            tcheck(status_entry_present(txt, 302, 2, "S2", 1, 1, 0, NULL, 0, 1),
+                   "status: form (iii) empty files, files_path_truncated only (owner cases 3/7)");
+            tcheck(status_entry_present(txt, 301, 1, "S1", 1, 1, 1, "hit-form-ii-", 0, 0),
+                   "status: form (ii) one file, both flags false");
+            tcheck(status_entry_present(txt, 300, 0, "S0", 1, 0, 0, NULL, 0, 0),
+                   "status: form (i) empty files, both flags false, saved=false");
+            // EN: newest first: the byte positions of the index markers must strictly increase
+            // EN: from (viii) down to (i)
+            // RU: новые первыми: позиции в байтах маркеров index должны строго расти от (viii)
+            // RU: к (i)
+            int ordered = 1, prev = -1;
+            for (uint64_t idx = 307; idx >= 300; idx--) {
+                int cur = status_entry_at(txt, idx);
+                if (cur < 0 || (prev >= 0 && cur <= prev)) ordered = 0;
+                prev = cur;
+            }
+            tcheck(ordered, "status: recent_hits order is newest-first");
+            // EN: cap 8 kept, every 12a entry evicted, no zeroed entry from a NULL publish
+            // RU: предел 8 сохранён, все записи 12a вытеснены, нулевых записей от NULL-публикаций нет
+            int count = 0;
+            for (const char *p = strstr(txt, "\"files_path_truncated\":"); p;
+                 p = strstr(p + 1, "\"files_path_truncated\":"))
+                count++;
+            tcheck(count == 8 && !strstr(txt, "\"index\":\"50") && !strstr(txt, "\"uq\":\"\""),
+                   "status: cap 8, older direct publications evicted, NULL publishes ignored");
+            tcheck(status_ts_iso_all(txt, 8), "status: hit ts is ISO 8601 UTC on every entry");
+
+            // EN: the force path: publish one more hit whose BOTH flags differ from the previous
+            // EN: newest (form (viii): both false) and re-read the updated file
+            // RU: путь force: публикуем ещё один хит, у которого ОБОА флага отличаются от
+            // RU: предыдущего нового (форма (viii): оба false), и перечитываем обновлённый файл
+            status_form_addr(99, bu, sizeof bu, be, sizeof be);
+            status_test_publish(400, bu, be, 0, 1, 1, 1, "hit-form-force-", 1, 1);
+            status_force();
+            char *txt2 = status_read_file(stp);
+            tcheck(txt2 && status_entry_present(txt2, 400, 99, "S0", 1, 1, 1, "hit-form-force-", 1, 1),
+                   "status: the forced record refreshes both flags on the newest hit");
+            int fpos = txt2 ? status_entry_at(txt2, 400) : -1;
+            int spos = txt2 ? status_entry_at(txt2, 307) : -1;
+            int count2 = 0;
+            if (txt2)
+                for (const char *p = strstr(txt2, "\"files_path_truncated\":"); p;
+                     p = strstr(p + 1, "\"files_path_truncated\":"))
+                    count2++;
+            tcheck(fpos >= 0 && spos >= 0 && fpos < spos && count2 == 8,
+                   "status: the forced hit is newest-first, cap 8 kept");
+            free(txt2);
+        } else if (init_rc == 1) {
+            tcheck(0, "status: the status file is readable for the 12b assertions");
+        }
+        free(txt);
+        // EN: cleanup: the fixture file and this process's write_file_replace temporaries
+        // RU: очистка: файл фикстуры и временные файлы write_file_replace этого процесса
+        remove(stp);
+        status_remove_tmp(job_dir, "status-test.json.tmp.");
+    }
+    // EN: 13. control module (docs/ui.md section 5, PR 1 item 5 / Stage 5): the dormant stop
+    // EN: reader. init semantics (reset-first, V1 normalization, fail-closed rejections), the
+    // EN: token parse (first whitespace-delimited token, case-insensitive "stop", EOF rule
+    // EN: n == size, partial -> ignore), the silent-0 anomaly policy, and the fixture hygiene
+    // EN: rules: exclusive creation only, existing objects never touched, created files removed
+    // EN: only after an identity re-check, created directories removed in reverse order. The
+    // EN: global CWD is never changed and no mapped network drive is required. The relative
+    // EN: fixture documents its CWD dependence: when CWD == root_dir it resolves inside job_dir
+    // EN: (contained branch, the poll is exercised), otherwise only init semantics are asserted
+    // EN: (init-only branch, reported) - both branches are valid outcomes.
+    // RU: 13. модуль control (docs/ui.md раздел 5, пункт 5 PR 1 / Stage 5): спящий читатель
+    // RU: остановки. Семантика init (reset-first, нормализация V1, отказы fail-closed), разбор
+    // RU: токена (первый токен до пробельного разделителя, "stop" без учёта регистра, EOF-правило
+    // RU: n == size, неполный -> игнор), политика молчаливого 0 при аномалиях и правила гигиены
+    // RU: фикстур: только эксклюзивное создание, существующие объекты не трогаются, созданные
+    // RU: файлы удаляются только после повторной проверки идентичности, созданные каталоги
+    // RU: удаляются в обратном порядке. Глобальный CWD не меняется, примонтированный сетевой
+    // RU: диск не требуется. Относительная фикстура документирует зависимость от CWD: при
+    // RU: CWD == root_dir она разрешается внутри job_dir (ветвь contained, poll проверяется),
+    // RU: иначе проверяется только семантика init (ветвь init-only, в отчёт) - обе ветви валидны.
+    {
+        ctrl_jd_prepare(job_dir);
+        int create_ok = ctrl_jd_valid && ctrl_parent_walk(ctrl_jd_buf);
+        if (!create_ok)
+            printf("     control selftest: the job directory is not a walkable local directory "
+                   "(jd_valid=%d), the creating cases run init-only\n",
+                   ctrl_jd_valid);
+
+        // EN: the module starts uninitialized: poll is 0, and NULL/empty keep it that way
+        // RU: модуль стартует неинициализированным: poll равен 0, NULL/пусто это сохраняют
+        tcheck(control_poll() == 0, "control: poll before any init returns 0");
+        tcheck(control_init(NULL) == 0, "control: init(NULL) leaves the module uninitialized");
+        tcheck(control_init("") == 0, "control: init(\"\") leaves the module uninitialized");
+
+        // EN: fail-closed rejections. The UNC/device-namespace/drive V1 policy is
+        // EN: Windows-specific: the same byte strings are ordinary (valid) POSIX paths, so the
+        // EN: expected value forks per platform and the assertion stays cross-platform.
+        // RU: Отказы fail-closed. Политика V1 для UNC/device-namespace/дисков специфична для
+        // RU: Windows: те же байтовые строки - обычные (валидные) пути POSIX, поэтому ожидаемое
+        // RU: значение ветвится по платформе, а проверка остаётся кроссплатформенной.
+        int unc_want;
+#ifdef _WIN32
+        unc_want = -1;
+#else
+        unc_want = 1;
+#endif
+        tcheck(control_init("\\\\server\\share\\x") == unc_want,
+               "control: the UNC-style prefix follows the platform V1 policy");
+        tcheck(control_init("\\\\.\\pipe\\x") == unc_want,
+               "control: the device-namespace prefix follows the platform V1 policy");
+        tcheck(control_init("\\\\?\\C:\\x") == unc_want,
+               "control: the extended-length prefix follows the platform V1 policy");
+        tcheck(control_init("control-\xD0\xBF-test.txt") == -1,
+               "control: a non-ASCII path is rejected (docs/ui.md section 7.1)");
+        char name4096[4097];
+        memset(name4096, 'a', 4096);
+        name4096[4096] = 0;
+        tcheck(control_init(name4096) == -1,
+               "control: a 4096-character name has no resolution capacity");
+
+#ifdef _WIN32
+        // EN: prefix measurement and the long-name capacity case (GetFullPathNameA is
+        // EN: Windows-only). The measured prefix of "a" is reported together with L and ret2.
+        // RU: измерение префикса и длинноимённый случай ёмкости (GetFullPathNameA существует
+        // RU: только на Windows). Измеренный префикс "a" попадает в отчёт вместе с L и ret2.
+        {
+            char buf_a[4096];
+            DWORD ret_a = GetFullPathNameA("a", 4096, buf_a, NULL);
+            if (ret_a == 0 || (ret_a < 4096 && strlen(buf_a) != (size_t)ret_a)) {
+                // EN: STOP and report: without a trustworthy prefix the long-name cases are skipped
+                // RU: ОСТАНОВКА и доклад: без доверительного префикса длинноимённые случаи пропускаются
+                printf("     control selftest: the prefix probe failed (ret=%lu, strlen%sret) - STOP, "
+                       "the long-name cases are skipped\n",
+                       (unsigned long)ret_a, ret_a == 0 ? " n/a, error " : " != ");
+            } else if (ret_a >= 4096) {
+                // EN: degenerate environment (a huge CWD): the plain long name asserts the
+                // EN: fail-closed rejection; the L-shaped name is skipped
+                // RU: дегенерат окружения (огромный CWD): простой длинный код проверяет
+                // RU: fail-closed отказ; L-имя пропускается
+                tcheck(control_init(name4096) == -1,
+                       "control: the degenerate CWD rejects the plain long name");
+            } else {
+                size_t L = (size_t)(4098 - (int)ret_a + 16);
+                if (L < 64) L = 64;
+                char name_L[4098 + 32];
+                // EN: a single component longer than 255 chars is rejected by the path syntax
+                // EN: itself (ERROR_FILENAME_EXCED_RANGE), so the L-shaped name is built from
+                // EN: <= 200-char components joined by separators: the failure then isolates the
+                // EN: total-resolution-length limit
+                // RU: один компонент длиннее 255 символов отклоняется самой синтаксической
+                // RU: проверкой пути (ERROR_FILENAME_EXCED_RANGE), поэтому L-имя собирается из
+                // RU: компонентов по <= 200 символов с разделителями: тогда отказ изолирует
+                // RU: именно предел суммарной длины разрешения
+                size_t pos = 0;
+                while (pos < L) {
+                    size_t cl = L - pos;
+                    if (cl > 200) cl = 200;
+                    memset(name_L + pos, 'a', cl);
+                    pos += cl;
+                    if (pos < L) name_L[pos++] = '\\';
+                }
+                name_L[L] = 0;
+                char buf2[4096];
+                SetLastError(0);
+                DWORD ret2 = GetFullPathNameA(name_L, 4096, buf2, NULL);
+                DWORD ret2_err = GetLastError();
+                if (ret2 >= 4096) {
+                    // EN: the spec's expected capacity return; the file is NOT created:
+                    // EN: control_init only validates the name
+                    // RU: ожидаемый политикой возврат ёмкости; файл НЕ создаётся:
+                    // RU: control_init только проверяет имя
+                    tcheck(control_init(name_L) == -1,
+                           "control: a name long enough to overflow the 4096 resolution is rejected");
+                } else if (ret2 == 0) {
+                    // EN: REPORT (discovered platform fact, audit item): the ANSI resolver refuses
+                    // EN: to resolve anything beyond MAX_PATH with ERROR_FILENAME_EXCED_RANGE (206)
+                    // EN: before the required-size return can ever be observed, so the
+                    // EN: ret >= 4096 capacity branch is not observable through ANSI inputs; init
+                    // EN: still rejects the name fail-closed via ret == 0, and that rejection is
+                    // EN: asserted instead of being skipped
+                    // RU: ДОКЛАД (обнаруженный факт платформы, пункт аудита): ANSI-резолвер
+                    // RU: отказывается разрешать всё длиннее MAX_PATH с
+                    // RU: ERROR_FILENAME_EXCED_RANGE (206) прежде, чем можно было бы увидеть
+                    // RU: возврат требуемого размера, поэтому ветка ёмкости ret >= 4096 через
+                    // RU: ANSI-входы не наблюдаема; init всё равно отклоняет имя fail-closed через
+                    // RU: ret == 0, и проверяется именно этот отказ, а не пропуск
+                    printf("     control selftest: REPORT: the %zu-char name resolved to ret=0 "
+                           "(err=%lu) - the ret >= 4096 capacity return is not observable on the "
+                           "ANSI resolver; the fail-closed init rejection is asserted instead\n",
+                           L, (unsigned long)ret2_err);
+                    tcheck(control_init(name_L) == -1,
+                           "control: the long name is rejected fail-closed (ANSI resolver refusal)");
+                } else {
+                    // EN: STOP and report: the control name unexpectedly resolved within capacity
+                    // RU: ОСТАНОВКА и доклад: контрольное имя неожиданно уложилось в ёмкость
+                    printf("     control selftest: the %zu-char name resolved to %lu (< 4096) - STOP, "
+                           "the long-name init case is skipped\n",
+                           L, (unsigned long)ret2);
+                }
+                printf("     control selftest: prefix ret_a=%lu, L=%zu, ret2=%lu\n",
+                       (unsigned long)ret_a, L, (unsigned long)ret2);
+            }
+        }
+#endif
+
+        // EN: token fixtures: 13 variants of the documented token matrix. Every fixture is
+        // EN: created exclusively with a unique name; a conflict (the object already exists) or
+        // EN: an owned-list capacity refusal skips the poll assertion of that variant without
+        // EN: touching the existing object (reported below).
+        // RU: токен-фикстуры: 13 вариантов документированной матрицы токенов. Каждая создаётся
+        // RU: эксклюзивно с уникальным именем; конфликт (объект уже существует) или отказ
+        // RU: owned-списка по вместимости пропускают poll-проверку варианта, не трогая
+        // RU: существующий объект (сообщается ниже).
+        char d64x2[64], d65[65], dw62[67], dw59[64], d70x[75];
+        memset(d64x2, 'x', sizeof d64x2);
+        memcpy(d64x2, "stop\nstop\n", 10);
+        memset(d65, 'x', sizeof d65);
+        memset(dw62, ' ', 62);
+        memcpy(dw62 + 62, "stopx", 5);
+        memset(dw59, ' ', 59);
+        memcpy(dw59 + 59, "stop\n", 5);
+        memcpy(d70x, "stop\n", 5);
+        memset(d70x + 5, 'x', 70);
+        const struct {
+            const char *name, *label, *data;
+            size_t len;
+            int want;
+        } toks[] = {
+            {"control-stop-lf.txt", "stop newline", "stop\n", 5, 1},
+            {"control-stop-upper.txt", "STOP newline", "STOP\n", 5, 1},
+            {"control-stop-mixed.txt", "StOp without newline, exact EOF", "StOp", 4, 1},
+            {"control-stop-spaces.txt", "whitespace around stop", "  stop  \n", 9, 1},
+            {"control-st-short.txt", "st: complete, not stop", "st", 2, 0},
+            {"control-stopping.txt", "stopping: complete, not stop (EOF)", "stopping", 8, 0},
+            {"control-pause.txt", "pause: unknown token", "pause\n", 6, 0},
+            {"control-stopx-eof.txt", "stopx: complete, not stop (EOF)", "stopx", 5, 0},
+            {"control-64-two.txt", "64 bytes: two tokens, first wins", d64x2, 64, 1},
+            {"control-65-flat.txt", "65 bytes, no separator: partial", d65, 65, 0},
+            {"control-w62-stopx.txt", "62 spaces + stopx, cut by the 64-byte read", dw62, 67, 0},
+            {"control-w59-stop.txt", "59 spaces + stop newline = 64 bytes", dw59, 64, 1},
+            {"control-stop-70x.txt", "stop newline + 70 filler bytes = 75", d70x, 75, 1},
+        };
+        int tok_ok = create_ok && ctrl_parent_walk(ctrl_jd_buf); // EN: re-walk right before creating (the spec's parent_tok gate) | RU: повторный проход прямо перед созданием (gate parent_tok из задания)
+        if (!tok_ok)
+            printf("     control selftest: token fixtures are skipped (init-only mode)\n");
+        int stop_fixture_ok = 0;
+        char stop_fixture_path[4096];
+        for (size_t ti = 0; ti < sizeof toks / sizeof toks[0]; ti++) {
+            char fpath[4096];
+            snprintf(fpath, sizeof fpath, "%s%c%s", ctrl_jd_buf, PATH_SEP, toks[ti].name);
+            if (!tok_ok) continue;
+            int rc = ctrl_excl_write(fpath, toks[ti].data, toks[ti].len);
+            if (rc != 1) {
+                printf("     control selftest: fixture %s creation returned %d (%s) - the poll "
+                       "assertion is skipped, the existing object is not touched\n",
+                       toks[ti].name, rc,
+                       ctrl_reserve_failed ? "owned-list capacity"
+                                           : (rc == 0 ? "already exists" : "error"));
+                continue;
+            }
+            tcheck(control_init(fpath) == 1, "control: init accepts the created fixture path");
+            tcheck(control_poll() == toks[ti].want, "control: poll matches the token expectation");
+            if (ti == 0) {
+                snprintf(stop_fixture_path, sizeof stop_fixture_path, "%s", fpath);
+                stop_fixture_ok = 1;
+            }
+        }
+
+        // EN: relative fixture (the documented CWD dependence): rel is nested, so when
+        // EN: CWD == root_dir it resolves to <job_dir>/results/job-selftest/control-rel-test.txt.
+        // RU: относительная фикстура (документированная зависимость от CWD): rel вложена, поэтому
+        // RU: при CWD == root_dir она разрешается в
+        // RU: <job_dir>/results/job-selftest/control-rel-test.txt.
+        if (create_ok) {
+            const char *rel = "results/job-selftest/results/job-selftest/control-rel-test.txt";
+            char expected[4096];
+            int resolved = 0;
+#ifdef _WIN32
+            DWORD eret = GetFullPathNameA(rel, 4096, expected, NULL);
+            if (eret == 0) {
+                // EN: defensive: an unresolvable relative path must be fail-closed; no poll, no creation
+                // RU: защитно: неразрешимый относительный путь обязан быть fail-closed; без poll и создания
+                tcheck(control_init(rel) == -1,
+                       "control: an unresolvable relative path is fail-closed");
+            } else if (eret >= 4096) {
+                // EN: capacity: a truncated resolution buffer is never read; no poll, no creation
+                // RU: ёмкость: усечённый буфер разрешения не читается; без poll и создания
+                tcheck(control_init(rel) == -1,
+                       "control: an overlong relative resolution is fail-closed");
+            } else if (strlen(expected) != (size_t)eret) {
+                printf("     control selftest: rel resolution strlen != ret (%zu vs %lu) - init-only, "
+                       "the init value is not asserted\n",
+                       strlen(expected), (unsigned long)eret);
+            } else {
+                resolved = 1;
+            }
+#else
+            char cwd_buf[4096];
+            if (!getcwd(cwd_buf, sizeof cwd_buf)) {
+                printf("     control selftest: getcwd failed - init-only, the init value is not asserted\n");
+            } else {
+                int w = snprintf(expected, sizeof expected, "%s/%s", cwd_buf, rel);
+                if (w < 0 || w >= 4096) {
+                    // EN: capacity: the resolution does not fit; no poll, no creation
+                    // RU: ёмкость: разрешение не помещается; без poll и создания
+                    tcheck(control_init(rel) == -1,
+                           "control: an overlong relative resolution is fail-closed");
+                } else {
+                    resolved = 1;
+                }
+            }
+#endif
+            if (resolved) {
+                int predicted = -1;
+                int form_ok;
+#ifdef _WIN32
+                unsigned char e0 = (unsigned char)expected[0];
+                form_ok = ((e0 >= 'A' && e0 <= 'Z') || (e0 >= 'a' && e0 <= 'z')) &&
+                          expected[1] == ':' && expected[2] == '\\';
+#else
+                form_ok = expected[0] == '/';
+#endif
+                if (form_ok && gpulock_path_ascii(expected) && strlen(expected) < 4096) {
+#ifdef _WIN32
+                    char drv[4] = {expected[0], ':', '\\', 0};
+                    UINT dt = GetDriveTypeA(drv);
+                    if (dt != DRIVE_REMOTE && dt != DRIVE_UNKNOWN && dt != DRIVE_NO_ROOT_DIR)
+                        predicted = 1;
+#else
+                    predicted = 1;
+#endif
+                }
+                tcheck(control_init(rel) == predicted,
+                       "control: the relative control path resolves per the V1 policy");
+                if (predicted == 1) {
+                    int contained = ctrl_contained(expected);
+                    if (!contained) {
+                        // EN: CWD != root_dir: the resolved path is outside job_dir; init-only
+                        // RU: CWD != root_dir: разрешённый путь вне job_dir; init-only
+                        printf("     control selftest: CWD != root_dir, %s is outside job_dir - "
+                               "init-only (no fixture created)\n",
+                               expected);
+                    } else {
+                        // EN: stepwise creation of the nested parents (NOT bulk mkdir_p): each
+                        // EN: component is created and registered, or verified as a pre-existing
+                        // EN: real directory, or the case degrades with a rollback
+                        // RU: пошаговое создание вложенных родителей (НЕ bulk mkdir_p): каждый
+                        // RU: компонент создаётся и регистрируется, либо проверяется как
+                        // RU: существующий настоящий каталог, либо случай деградирует с откатом
+                        static const char *const comps[] = {"results", "job-selftest"};
+                        int dirs_ok = 1;
+                        char parent_rel[4096];
+                        size_t prel_n = snprintf(parent_rel, sizeof parent_rel, "%s", ctrl_jd_buf);
+                        for (int ci = 0; ci < 2 && dirs_ok; ci++) {
+                            int w = snprintf(parent_rel + prel_n, sizeof parent_rel - prel_n,
+                                             "%c%s", PATH_SEP, comps[ci]);
+                            if (w < 0 || (size_t)w >= sizeof parent_rel - prel_n) {
+                                printf("     control selftest: parent component %s does not fit the "
+                                       "buffer - created dirs are rolled back, init-only\n",
+                                       comps[ci]);
+                                ctrl_dirs_remove_reverse();
+                                dirs_ok = 0;
+                                break;
+                            }
+                            prel_n += (size_t)w;
+                            int mrc = ctrl_mkdir_component(parent_rel);
+                            if (mrc == 1) {
+                                ctrl_dirs_register(parent_rel);
+                            } else if (mrc == 0) {
+                                // EN: pre-existing: verified as a real directory without
+                                // EN: reparse/symlink; not ours - not registered, not removed
+                                // RU: существовал ранее: проверен как настоящий каталог без
+                                // RU: reparse/symlink; не наш - не регистрируется, не удаляется
+                            } else {
+                                printf("     control selftest: parent component %s is unusable - "
+                                       "created dirs are rolled back, init-only\n",
+                                       parent_rel);
+                                ctrl_dirs_remove_reverse();
+                                dirs_ok = 0;
+                            }
+                        }
+                        if (dirs_ok && !ctrl_parent_walk(parent_rel)) {
+                            printf("     control selftest: parent_walk failed for %s - created dirs "
+                                   "are rolled back, init-only\n",
+                                   parent_rel);
+                            ctrl_dirs_remove_reverse();
+                            dirs_ok = 0;
+                        }
+                        if (dirs_ok) {
+                            if (!ctrl_absent(expected)) {
+                                printf("     control selftest: %s already exists - the poll is not "
+                                       "run, the existing object is not touched\n",
+                                       expected);
+                            } else {
+                                int rc = ctrl_excl_write(expected, "stop\n", 5);
+                                if (rc == 1) {
+                                    tcheck(control_poll() == 1,
+                                           "control: the relative path polls the nested stop fixture");
+                                } else {
+                                    printf("     control selftest: the relative fixture creation "
+                                           "returned %d - the poll is not run\n",
+                                           rc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+#ifdef _WIN32
+        // EN: drive-relative form: the resolution uses the per-drive CWD, which the test cannot
+        // EN: prove, so only init semantics are asserted and the poll is never run; no file is
+        // EN: created anywhere.
+        // RU: drive-relative форма: разрешение использует per-drive CWD, который тест доказать не
+        // RU: может, поэтому проверяется только семантика init, poll не вызывается; файл нигде
+        // RU: не создаётся.
+        if (ctrl_jd_valid) {
+            char dname[4096];
+            snprintf(dname, sizeof dname, "%c:control-drv-test.txt", ctrl_jd_buf[0]);
+            char ebuf[4096];
+            DWORD dret = GetFullPathNameA(dname, 4096, ebuf, NULL);
+            if (dret == 0 || dret >= 4096) {
+                tcheck(control_init(dname) == -1,
+                       "control: an unresolvable drive-relative path is fail-closed");
+            } else if (strlen(ebuf) != (size_t)dret) {
+                printf("     control selftest: drive-relative resolution strlen != ret - init-only, "
+                       "the init value is not asserted\n");
+            } else {
+                int predicted_drv = -1;
+                unsigned char e0 = (unsigned char)ebuf[0];
+                if (((e0 >= 'A' && e0 <= 'Z') || (e0 >= 'a' && e0 <= 'z')) && ebuf[1] == ':' &&
+                    ebuf[2] == '\\' && gpulock_path_ascii(ebuf) && strlen(ebuf) < 4096) {
+                    char drv[4] = {ctrl_jd_buf[0], ':', '\\', 0};
+                    UINT dt = GetDriveTypeA(drv);
+                    if (dt != DRIVE_REMOTE && dt != DRIVE_UNKNOWN && dt != DRIVE_NO_ROOT_DIR)
+                        predicted_drv = 1;
+                }
+                tcheck(control_init(dname) == predicted_drv,
+                       "control: the drive-relative path resolves per the V1 policy");
+            }
+            tcheck(control_init(NULL) == 0, "control: init(NULL) resets after the drive-relative probe");
+        }
+#endif
+
+        // EN: absent-file case: a syntactically valid path whose file does not exist (the name
+        // EN: carries the pid, so a residue from an older run cannot collide)
+        // RU: случай отсутствующего файла: синтаксически валидный путь, файла нет (в имени pid,
+        // RU: поэтому остаток от старого запуска не столкнётся)
+        if (ctrl_jd_valid) {
+            char apath[4096];
+            snprintf(apath, sizeof apath, "%s%ccontrol-absent-%d.txt", ctrl_jd_buf, PATH_SEP,
+                     process_id());
+            if (!ctrl_absent(apath)) {
+                printf("     control selftest: %s exists - the absent-file case is skipped\n", apath);
+            } else {
+                tcheck(control_init(apath) == 1,
+                       "control: init accepts a syntactically valid absent path");
+                tcheck(control_poll() == 0, "control: an absent control file means no stop");
+            }
+        }
+
+        // EN: reset semantics: after ANY non-1 return (or an explicit reset) the next poll is 0
+        // EN: and the previous path is never used, although the fixture on disk still holds
+        // EN: "stop"; and a poll never modifies or removes the control file.
+        // RU: семантика сброса: после ЛЮБОГО не-1 возврата (или явного сброса) следующий poll
+        // RU: равен 0 и прежний путь не используется, хотя фикстура на диске всё ещё содержит
+        // RU: "stop"; и poll никогда не изменяет и не удаляет файл управления.
+        if (stop_fixture_ok) {
+            tcheck(control_init(stop_fixture_path) == 1, "control: re-init with the stop fixture");
+            tcheck(control_poll() == 1, "control: the stop token is observed");
+        } else {
+            printf("     control selftest: the stop fixture was not created - the poll==1 reset "
+                   "assertions are skipped\n");
+        }
+        tcheck(control_init(NULL) == 0, "control: init(NULL) resets the module");
+        tcheck(control_poll() == 0, "control: poll after the reset is 0");
+        if (stop_fixture_ok) {
+            tcheck(control_init(stop_fixture_path) == 1,
+                   "control: init re-accepts the fixture after the reset");
+            tcheck(control_poll() == 1, "control: poll works again after the reset");
+        }
+        tcheck(control_init("control-\xD0\xBF-test.txt") == -1, "control: a failed non-ASCII re-init");
+        tcheck(control_poll() == 0, "control: poll after the failed re-init ignores the old path");
+        if (stop_fixture_ok) {
+            tcheck(control_init(stop_fixture_path) == 1, "control: the module accepts the fixture again");
+        }
+        tcheck(control_init(name4096) == -1, "control: the long name fails the re-init (capacity)");
+        tcheck(control_poll() == 0, "control: poll after the failed long re-init ignores the old path");
+        if (stop_fixture_ok) {
+            unsigned char got[64];
+            size_t got_n = 0;
+            int read_ok = ctrl_read_exact(stop_fixture_path, got, sizeof got, &got_n);
+            tcheck(read_ok && got_n == 5 && !memcmp(got, "stop\n", 5),
+                   "control: poll never modifies or removes the control file");
+        }
+
+        // EN: cleanup: owned files first (identity re-checked), then the created directories in
+        // EN: reverse order, then the ls-confirmation that no control-* object remains
+        // RU: очистка: сначала owned-файлы (с повторной проверкой идентичности), затем созданные
+        // RU: каталоги в обратном порядке, затем ls-подтверждение отсутствия control-*
+        ctrl_own_cleanup();
+        ctrl_dirs_remove_reverse();
+        if (ctrl_jd_valid) {
+            tcheck(ctrl_scan_leftovers(ctrl_jd_buf) == 0,
+                   "control: no control-* fixtures remain in the job dir");
+            char nested[4096];
+            snprintf(nested, sizeof nested, "%s%cresults%cjob-selftest", ctrl_jd_buf, PATH_SEP,
+                     PATH_SEP);
+            tcheck(ctrl_scan_leftovers(nested) == 0,
+                   "control: no control-* fixtures remain in the nested results dir");
+        }
+    }
+
+    // EN: 14. run.lock snapshot module (docs/ui.md section 2, PR 1 item 6 / Stage 6): the
+    // EN: diagnostic JSON snapshot written for every real search once the GPU lock is held and
+    // EN: the job folder exists (docs/ui.md section 1.3 step 8), removed on a clean exit
+    // EN: (docs/ui.md section 3.1), kept as a trace otherwise. The assertions cover: the fresh
+    // EN: state and the silent no-ops, the refusal semantics (NULL/empty arguments), the closed
+    // EN: field set with its types and order (v:1, pid/device numbers, proc_start and the other
+    // EN: 64-bit values as strings, "control":null, never a phrase/key/"words"), the run-id
+    // EN: equality with status_run(), the remove state machine (written drops, ENOENT counts as
+    // EN: removed, the second remove is silent), the atomic replace on a repeated init and the
+    // EN: failed-init case (a non-writable path keeps written=1 and the previous snapshot). The
+    // EN: fixture is the self-test job folder itself (results/job-selftest); the pre-check
+    // EN: requires the documented absence of <job>/run.lock (the ctrl_absent semantics of block
+    // EN: 13: exact not-found codes only) before any destructive case, an existing or ambiguous
+    // EN: object skips the write/remove cases with a report and is never touched, and the
+    // EN: cleanup removes only the snapshot this test created.
+    // RU: 14. модуль snapshot run.lock (docs/ui.md раздел 2, пункт 6 PR 1 / Stage 6):
+    // RU: диагностический JSON-snapshot, который пишется для каждого реального поиска после
+    // RU: захвата GPU-блокировки и создания папки задания (docs/ui.md раздел 1.3, шаг 8),
+    // RU: удаляется при чистом выходе (docs/ui.md раздел 3.1) и остаётся как след в остальных
+    // RU: случаях. Проверки: свежее состояние и тихие no-op, семантика отказов (NULL/пустые
+    // RU: аргументы), закрытый набор полей с их типами и порядком (v:1, pid/device - числа,
+    // RU: proc_start и прочие 64-битные значения - строки, "control":null, никогда
+    // RU: фраза/ключ/"words"), равенство run-id с status_run(), автомат удаления (written
+    // RU: сбрасывается, ENOENT считается удалением, повторный remove молчит), атомарная замена
+    // RU: при повторном init и случай неудачного init (неписуемый путь сохраняет written=1 и
+    // RU: прежний snapshot). Фикстура - сама папка задания self-test (results/job-selftest);
+    // RU: пред-проверка требует документированного отсутствия <job>/run.lock (семантика
+    // RU: ctrl_absent блока 13: только точные коды not-found) до любых destructive-кейсов,
+    // RU: существующий или неоднозначный объект пропускает write/remove-кейсы с диагностикой
+    // RU: и никогда не затрагивается, а очистка удаляет только snapshot, созданный самим тестом.
+    {
+        ctrl_jd_prepare(job_dir);
+        char rl_path[4096];
+        snprintf(rl_path, sizeof rl_path, "%s%crun.lock", job_dir, PATH_SEP);
+        // EN: the pre-check: the documented absence before any destructive case
+        // RU: пред-проверка: документированное отсутствие до любых destructive-кейсов
+        int rl_case_ok = ctrl_jd_valid && ctrl_absent(rl_path);
+        if (ctrl_jd_valid && !rl_case_ok)
+            printf("     runlock selftest: %s exists or the answer is ambiguous - the write and "
+                   "remove cases are skipped, the object is not touched\n", rl_path);
+        if (!ctrl_jd_valid)
+            printf("     runlock selftest: the job directory is not a walkable local directory - "
+                   "only the fresh-state assertions run\n");
+
+        // EN: fresh module state: written is 0 and remove is a silent no-op that touches nothing
+        // RU: свежее состояние модуля: written равен 0, remove - тихий no-op, ничего не трогает
+        tcheck(runlock_written() == 0, "runlock: written is 0 before any init");
+        runlock_remove(0); // EN: must stay silent | RU: должен остаться молчаливым
+        tcheck(runlock_written() == 0, "runlock: remove before init is a silent no-op");
+        if (ctrl_jd_valid) {
+            if (rl_case_ok)
+                tcheck(ctrl_absent(rl_path), "runlock: the pre-init remove creates no file");
+            else
+                tcheck(!ctrl_absent(rl_path),
+                       "runlock: the pre-init remove leaves the pre-existing object alone");
+        }
+
+        if (rl_case_ok) {
+            // EN: refusal semantics: NULL/empty arguments refuse with one warning, the state
+            // EN: and the filesystem stay untouched
+            // RU: семантика отказов: NULL/пустые аргументы отклоняются с одним предупреждением,
+            // RU: состояние и файловая система не затрагиваются
+            tcheck(runlock_init(NULL, "Test GPU", "uuid:0123456789abcdef0123456789abcdef") == 0,
+                   "runlock: init with a NULL job_dir refuses");
+            tcheck(runlock_init(job_dir, NULL, "uuid:0123456789abcdef0123456789abcdef") == 0,
+                   "runlock: init with a NULL gpu name refuses");
+            tcheck(runlock_init(job_dir, "Test GPU", NULL) == 0,
+                   "runlock: init with a NULL device key refuses");
+            tcheck(runlock_init("", "", "") == 0,
+                   "runlock: init with empty arguments refuses");
+            char rl_long[4100];
+            memset(rl_long, 'a', sizeof rl_long - 1);
+            rl_long[sizeof rl_long - 1] = 0;
+            tcheck(runlock_init(rl_long, "Test GPU", "uuid:0123456789abcdef0123456789abcdef") == 0,
+                   "runlock: init with an overlong job_dir refuses");
+            tcheck(runlock_init("nonascii_\xd0\x9f", "Test GPU",
+                                "uuid:0123456789abcdef0123456789abcdef") == 0,
+                   "runlock: init with a non-ASCII job_dir refuses");
+            tcheck(runlock_written() == 0, "runlock: the refusals keep written at 0");
+            tcheck(ctrl_absent(rl_path), "runlock: the refusals write nothing");
+
+            // EN: a successful init writes the snapshot; opt fields are pinned and restored so
+            // EN: the content assertions are deterministic regardless of the earlier blocks
+            // RU: успешный init записывает snapshot; поля opt фиксируются и восстанавливаются,
+            // RU: чтобы проверки содержимого были детерминированными независимо от ранних блоков
+            int sv_mode = opt.mode, sv_bounce = opt.bounceable, sv_net = opt.testnet,
+                sv_dev = opt.device;
+            opt.mode = TG; opt.bounceable = 0; opt.testnet = 0; opt.device = 0;
+            tcheck(runlock_init(job_dir, "Test GPU", "uuid:0123456789abcdef0123456789abcdef") == 1,
+                   "runlock: init writes the snapshot");
+            tcheck(runlock_written() == 1, "runlock: written is 1 after a successful init");
+            opt.mode = sv_mode; opt.bounceable = sv_bounce; opt.testnet = sv_net; opt.device = sv_dev;
+            tcheck(!ctrl_absent(rl_path), "runlock: the snapshot file exists after init");
+
+            // EN: content: the closed field set, its types and the run-id equality. Read back
+            // EN: the file this test just wrote (owned fixture).
+            // RU: содержимое: закрытый набор полей, их типы и равенство run-id. Читаем файл,
+            // RU: который этот тест только что записал (owned-фикстура).
+            static char rl_buf[65536];
+            FILE *rf = fopen(rl_path, "rb");
+            size_t rl_len = rf ? fread(rl_buf, 1, sizeof rl_buf - 1, rf) : 0;
+            if (rf) fclose(rf);
+            rl_buf[rl_len] = 0;
+            tcheck(rl_len > 0, "runlock: the snapshot file is readable and non-empty");
+            if (rl_len > 0) {
+                char expect[4600];
+                tcheck(strncmp(rl_buf, "{\"v\":1,", 7) == 0,
+                       "runlock: the snapshot starts with {\"v\":1,");
+                snprintf(expect, sizeof expect, "\"pid\":%d", process_id());
+                tcheck(strstr(rl_buf, expect) != NULL,
+                       "runlock: pid is the process id (number)");
+                char tok[128];
+                proc_start_token(tok, sizeof tok);
+                snprintf(expect, sizeof expect, "\"proc_start\":\"%s\"", tok);
+                tcheck(tok[0] != 0 && strstr(rl_buf, expect) != NULL,
+                       "runlock: proc_start is the process-creation token (string)");
+                const char *run = status_run(); // EN: run-id only | RU: только run-id
+                snprintf(expect, sizeof expect, "\"run\":\"%s\"", run);
+                tcheck(strlen(run) == 23 && run[8] == 'T' && run[15] == 'Z' && run[16] == '-' &&
+                       strstr(rl_buf, expect) != NULL,
+                       "runlock: run equals the status_run() id (YYYYMMDDTHHMMSSZ-6hex)");
+                tcheck(rl_fraction_number(rl_buf, "started"),
+                       "runlock: started is a number with a fractional part");
+                tcheck(strstr(rl_buf, "\"mode\":\"tg-wallet\"") != NULL,
+                       "runlock: mode follows opt (tg-wallet)");
+                tcheck(strstr(rl_buf, "\"form\":\"uq\"") != NULL,
+                       "runlock: form follows opt (uq)");
+                tcheck(strstr(rl_buf, "\"net\":\"mainnet\"") != NULL,
+                       "runlock: net follows opt (mainnet)");
+                tcheck(strstr(rl_buf, "\"device\":0") != NULL,
+                       "runlock: device is the opt.device number");
+                tcheck(strstr(rl_buf, "\"device_key\":\"uuid:0123456789abcdef0123456789abcdef\"") != NULL,
+                       "runlock: device_key is the canonical key");
+                tcheck(strstr(rl_buf, "\"gpu\":\"Test GPU\"") != NULL,
+                       "runlock: gpu is the device name");
+                snprintf(expect, sizeof expect, "\"job_dir\":\"%s\"", job_dir);
+                tcheck(strstr(rl_buf, expect) != NULL, "runlock: job_dir is the passed folder");
+                tcheck(strstr(rl_buf, "\"control\":null") != NULL,
+                       "runlock: control is null before the Stage 8 wiring");
+                tcheck(strstr(rl_buf, "\"words\"") == NULL,
+                       "runlock: no words/phrase/key fields ever");
+                // EN: the closed field set in the contract order, ending with '}'
+                // RU: закрытый набор полей в порядке контракта, завершается '}'
+                static const char *const rl_keys[] = {
+                    "\"pid\":", "\"proc_start\":", "\"run\":", "\"started\":", "\"mode\":",
+                    "\"form\":", "\"net\":", "\"device\":", "\"device_key\":", "\"gpu\":",
+                    "\"job_dir\":", "\"control\":"};
+                int order_ok = rl_buf[rl_len - 1] == '}';
+                const char *prev = rl_buf;
+                for (size_t k = 0; k < sizeof rl_keys / sizeof rl_keys[0] && order_ok; k++) {
+                    const char *p = strstr(prev, rl_keys[k]);
+                    if (!p) order_ok = 0;
+                    else prev = p + 1;
+                }
+                tcheck(order_ok, "runlock: the closed field set in the contract order");
+            }
+
+            // EN: removal: written drops, the file disappears, a repeated remove is silent
+            // RU: удаление: written сбрасывается, файл исчезает, повторный remove молчит
+            runlock_remove(0);
+            tcheck(runlock_written() == 0, "runlock: written drops to 0 after remove");
+            tcheck(ctrl_absent(rl_path), "runlock: the file is gone after remove");
+            runlock_remove(0);
+            tcheck(runlock_written() == 0 && ctrl_absent(rl_path),
+                   "runlock: the second remove is a silent no-op");
+
+            // EN: repeated init with the same job_dir: an idempotent atomic replace
+            // RU: повторный init с тем же job_dir: идемпотентная атомарная замена
+            tcheck(runlock_init(job_dir, "Test GPU", "uuid:0123456789abcdef0123456789abcdef") == 1,
+                   "runlock: the first repeated init succeeds");
+            tcheck(runlock_init(job_dir, "Test GPU", "uuid:0123456789abcdef0123456789abcdef") == 1,
+                   "runlock: the second repeated init atomically replaces the snapshot");
+            tcheck(runlock_written() == 1 && !ctrl_absent(rl_path),
+                   "runlock: written stays 1 and the file survives the repeated init");
+            rf = fopen(rl_path, "rb");
+            rl_len = rf ? fread(rl_buf, 1, sizeof rl_buf - 1, rf) : 0;
+            if (rf) fclose(rf);
+            rl_buf[rl_len] = 0;
+            tcheck(rl_len > 0 && strncmp(rl_buf, "{\"v\":1,", 7) == 0,
+                   "runlock: the replaced snapshot keeps the contract form");
+
+            // EN: failed init: a job path whose final component is a regular file makes the
+            // EN: write fail deterministically on both platforms (the temporary name cannot be
+            // EN: opened under a file component); the state and the previous snapshot survive
+            // RU: неудачный init: путь задания, у которого конечный компонент - обычный файл,
+            // RU: детерминированно проваливает запись на обеих платформах (временное имя нельзя
+            // RU: открыть под файлом-компонентом); состояние и прежний snapshot выживают
+            char rl_block[4096];
+            snprintf(rl_block, sizeof rl_block, "%s%crunlock-block-%d", job_dir, PATH_SEP,
+                     process_id());
+            if (ctrl_absent(rl_block)) {
+                FILE *bf = fopen(rl_block, "wb");
+                if (bf) {
+                    fclose(bf);
+                    tcheck(runlock_init(rl_block, "Test GPU",
+                                        "uuid:0123456789abcdef0123456789abcdef") == 0,
+                           "runlock: an unwritable job path refuses the init");
+                    tcheck(runlock_written() == 1,
+                           "runlock: the failed init keeps written=1 (the previous target stays)");
+                    tcheck(!ctrl_absent(rl_path),
+                           "runlock: the failed init does not destroy the previous snapshot");
+                    remove(rl_block); // EN: owned fixture | RU: owned-фикстура
+                } else {
+                    // EN: the blocking file could not be created (capacity/deny): skip with a
+                    // EN: report, nothing was created and nothing is touched
+                    // RU: блокирующий файл создать не удалось (ёмкость/отказ): пропуск с
+                    // RU: докладом, ничего не создано и не затронуто
+                    printf("     runlock selftest: %s could not be created - the failed-init case "
+                           "is skipped\n", rl_block);
+                }
+            } else {
+                printf("     runlock selftest: %s exists - the failed-init case is skipped\n",
+                       rl_block);
+            }
+
+            // EN: cleanup + ENOENT branch: remove the snapshot externally, then verify
+            // EN: runlock_remove(0) treats ENOENT as removed and resets written to 0
+            // RU: очистка + ветка ENOENT: удаляем snapshot извне и проверяем, что
+            // RU: runlock_remove(0) считает ENOENT удалением и сбрасывает written в 0
+            remove(rl_path);
+            tcheck(ctrl_absent(rl_path),
+                   "runlock: the selftest fixture run.lock is removed (ls-confirmation)");
+            runlock_remove(0);
+            tcheck(runlock_written() == 0,
+                   "runlock: remove after external deletion (ENOENT) resets written to 0");
+        }
+    }
+
+    // EN: 15. die() fatal-status hook & status_finalized non-overwrite (PR 1 item 7 / Stage 7):
+    // EN: verifies hook registration, lock-free-of-stat_lock terminal write (called while
+    // EN: holding stat_lock to prove no deadlock), failed/gpu_error/message output, and that
+    // EN: subsequent status_force()/status_tick()/status_fatal_hook() calls never overwrite.
+    // RU: 15. фатальный хук die() и неперезаписываемость status_finalized (пункт 7 PR 1 / Stage 7):
+    // RU: проверяет регистрацию хука, терминальную запись без взятия stat_lock (вызов под
+    // RU: stat_lock доказывает отсутствие deadlock), вывод failed/gpu_error/message и то, что
+    // RU: последующие status_force()/status_tick()/status_fatal_hook() никогда не перезаписывают файл.
+    {
+        set_fatal_hook(status_fatal_hook);
+        if (status_is_active()) {
+            char stp[4096];
+            snprintf(stp, sizeof stp, "%s%cstatus-test.json", job_dir, PATH_SEP);
+            // EN: invoke status_fatal_hook while holding stat_lock: must not deadlock
+            // RU: вызываем status_fatal_hook под stat_lock: не должно быть deadlock
+            mutex_lock(&stat_lock);
+            status_fatal_hook("gpu_error", "simulated GPU self-test failure");
+            mutex_unlock(&stat_lock);
+            tcheck(!status_is_active(), "fatal hook: status becomes inactive after terminal write");
+            char *ftxt = status_read_file(stp);
+            tcheck(ftxt != NULL, "fatal hook: terminal status file written");
+            if (ftxt) {
+                tcheck(strstr(ftxt, "\"state\":\"failed\"") != NULL,
+                       "fatal hook: state is failed");
+                tcheck(strstr(ftxt, "\"reason\":\"gpu_error\"") != NULL,
+                       "fatal hook: reason is gpu_error");
+                tcheck(strstr(ftxt, "\"message\":\"simulated GPU self-test failure\"") != NULL,
+                       "fatal hook: message preserved");
+            }
+            // EN: subsequent live and terminal attempts must not overwrite the terminal file
+            // RU: последующие живые и терминальные попытки не должны перезаписывать файл
+            status_set_state(ST_SEARCHING, NULL, "must be ignored");
+            status_force();
+            status_tick();
+            status_fatal_hook("io_error", "must not overwrite");
+            char *ftxt2 = status_read_file(stp);
+            tcheck(ftxt && ftxt2 && strcmp(ftxt, ftxt2) == 0,
+                   "fatal hook: status_finalized prevents any later overwrite");
+            free(ftxt);
+            free(ftxt2);
+            remove(stp);
+            status_remove_tmp(job_dir, "status-test.json.tmp.");
+        } else {
+            printf("     fatal hook selftest: status is inactive - assertions skipped\n");
+        }
+        set_fatal_hook(NULL);
+        // EN: jb_reserve preallocates capacity without changing length
+        // RU: jb_reserve заранее выделяет ёмкость, не меняя длину
+        {
+            JsonBuf rjb;
+            jb_init(&rjb);
+            jb_reserve(&rjb, 65536);
+            tcheck(jb_ok(&rjb) && rjb.cap >= 65537 && rjb.len == 0,
+                   "json: jb_reserve preallocates requested capacity");
+            jb_free(&rjb);
+        }
+    }
+
+    // EN: 16. Concurrent atomic write_file_replace writer + reader (PR 1 item 11 / Stage 11):
+    // EN: verifies atomic replacement never exposes truncated/corrupt payloads to a concurrent
+    // EN: reader on Windows or POSIX and handles Windows sharing-violation retries cleanly.
+    // RU: 16. Конкурентный писатель write_file_replace и читатель (пункт 11 PR 1 / Stage 11):
+    // RU: проверяет, что атомарная замена не показывает обрезанных/битых данных конкурентному
+    // RU: читателю на Windows и POSIX и корректно отрабатывает повторы sharing violation на Windows.
+    {
+        char cpath[4096];
+        snprintf(cpath, sizeof cpath, "%s%cconc-rw-test.json", job_dir, PATH_SEP);
+        if (ctrl_jd_valid && ctrl_absent(cpath)) {
+            ConcRwCtx ctx = {0};
+            ctx.path = cpath;
+            parallel(2, conc_rw_worker, &ctx);
+            tcheck(ctx.writes_ok == 100 && ctx.write_errs == 0,
+                   "write_file_replace: 100 concurrent atomic replaces succeed");
+            tcheck(ctx.reads_ok > 0 && ctx.reads_corrupt == 0,
+                   "write_file_replace: concurrent reader observes zero torn/corrupt reads");
+            remove(cpath);
+            status_remove_tmp(job_dir, "conc-rw-test.json.tmp.");
+        } else {
+            printf("     concurrent-rw selftest: fixture skipped (job dir invalid or file exists)\n");
+        }
+    }
+
+    // EN: 17. GV_LOCK_DEBUG lock-order contract (docs/architecture.md "Rules for new code",
+    // EN: PR 1 items 10-11): verifies every legal and illegal lock-nesting pair via the pure
+    // EN: predicate and exercises all legal runtime lock chains on the tagged mutexes.
+    // RU: 17. Контракт порядка блокировок GV_LOCK_DEBUG (docs/architecture.md "Rules for new code",
+    // RU: пункты 10-11 PR 1): проверяет все допустимые и недопустимые пары вложения через чистый
+    // RU: предикат и прогоняет допустимые цепочки на помеченных мьютексах в рантайме.
+    {
+        unsigned b_fin = 1u << GV_LOCK_FINISH;
+        unsigned b_hit = 1u << GV_LOCK_HIT;
+        unsigned b_chk = 1u << GV_LOCK_CHECKPOINT;
+        unsigned b_sta = 1u << GV_LOCK_STAT;
+        unsigned b_sts = 1u << GV_LOCK_STATUS;
+        // EN: legal transitions | RU: допустимые переходы
+        tcheck(gv_lock_order_ok(0, GV_LOCK_FINISH, 0) &&
+               gv_lock_order_ok(0, GV_LOCK_HIT, 0) &&
+               gv_lock_order_ok(0, GV_LOCK_CHECKPOINT, 0) &&
+               gv_lock_order_ok(0, GV_LOCK_STAT, 0) &&
+               gv_lock_order_ok(0, GV_LOCK_STATUS, 0),
+               "lockdbg: every lock is allowed standalone");
+        tcheck(gv_lock_order_ok(b_hit, GV_LOCK_STAT, 0) &&
+               gv_lock_order_ok(b_chk, GV_LOCK_STAT, 0) &&
+               gv_lock_order_ok(b_fin, GV_LOCK_CHECKPOINT, 0) &&
+               gv_lock_order_ok(b_fin | b_chk, GV_LOCK_STAT, 0) &&
+               gv_lock_order_ok(b_fin, GV_LOCK_STAT, 0),
+               "lockdbg: documented nesting chains are allowed");
+        // EN: illegal transitions | RU: запрещённые переходы
+        tcheck(!gv_lock_order_ok(b_sta, GV_LOCK_HIT, 0) &&
+               !gv_lock_order_ok(b_sta, GV_LOCK_CHECKPOINT, 0) &&
+               !gv_lock_order_ok(b_sta, GV_LOCK_FINISH, 0) &&
+               !gv_lock_order_ok(b_sta, GV_LOCK_STATUS, 0),
+               "lockdbg: stat_lock cannot nest any lock on normal paths");
+        tcheck(!gv_lock_order_ok(b_sts, GV_LOCK_STAT, 0) &&
+               !gv_lock_order_ok(b_sts, GV_LOCK_HIT, 0) &&
+               !gv_lock_order_ok(b_sts, GV_LOCK_CHECKPOINT, 0) &&
+               !gv_lock_order_ok(b_sts, GV_LOCK_FINISH, 0) &&
+               !gv_lock_order_ok(b_fin, GV_LOCK_STATUS, 0) &&
+               !gv_lock_order_ok(b_hit, GV_LOCK_CHECKPOINT, 0) &&
+               !gv_lock_order_ok(b_chk, GV_LOCK_FINISH, 0),
+               "lockdbg: status_lock is standalone and reversed orders are forbidden");
+        tcheck(!gv_lock_order_ok(b_fin, GV_LOCK_FINISH, 0) &&
+               !gv_lock_order_ok(b_hit, GV_LOCK_HIT, 0) &&
+               !gv_lock_order_ok(b_chk, GV_LOCK_CHECKPOINT, 0) &&
+               !gv_lock_order_ok(b_sta, GV_LOCK_STAT, 0) &&
+               !gv_lock_order_ok(b_sts, GV_LOCK_STATUS, 0),
+               "lockdbg: recursive re-lock is forbidden for every lock");
+        tcheck(gv_lock_order_ok(b_sta, GV_LOCK_STATUS, 1) &&
+               gv_lock_order_ok(b_fin | b_chk | b_sta, GV_LOCK_STATUS, 1) &&
+               !gv_lock_order_ok(b_sts, GV_LOCK_STATUS, 1) &&
+               !gv_lock_order_ok(b_sts, GV_LOCK_STAT, 1),
+               "lockdbg: fatal-hook path allows leaf status_lock beneath other locks");
+        // EN: live runtime acquisitions on the real tagged mutexes
+        // RU: живые захваты реальных помеченных мьютексов
+        mutex_lock(&hit_lock);
+        mutex_lock(&stat_lock);
+        mutex_unlock(&stat_lock);
+        mutex_unlock(&hit_lock);
+        mutex_lock(&finish_lock);
+        mutex_lock(&checkpoint_lock);
+        mutex_lock(&stat_lock);
+        mutex_unlock(&stat_lock);
+        mutex_unlock(&checkpoint_lock);
+        mutex_unlock(&finish_lock);
+        tcheck(gv_lock_held_mask() == 0u,
+               "lockdbg: legal runtime lock chains succeed with empty held mask afterwards");
+    }
+
+    // EN: 18. Non-ASCII checkpoint job_dir / target out rejection (docs/ui.md section 7.1,
+    // EN: PR 1 item 11): verifies checkpoint_load preserves the raw values without mutating the
+    // EN: file, and gpulock_path_ascii() rejects both non-ASCII job_dir and non-ASCII target out.
+    // RU: 18. Отклонение не-ASCII job_dir / target out из checkpoint (docs/ui.md раздел 7.1,
+    // RU: пункт 11 PR 1): проверяет, что checkpoint_load читает значения без изменения файла, а
+    // RU: gpulock_path_ascii() отклоняет и не-ASCII job_dir, и не-ASCII target out.
+    {
+        char npath[4096];
+        snprintf(npath, sizeof npath, "%s%cnonascii-ckpt.checkpoint", job_dir, PATH_SEP);
+        if (ctrl_jd_valid && ctrl_absent(npath) && n_targets > 0) {
+            char save_jd[4096], save_cp[4096];
+            snprintf(save_jd, sizeof save_jd, "%s", job_dir);
+            snprintf(save_cp, sizeof save_cp, "%s", det.checkpoint_path);
+            // EN: craft a valid signed checkpoint with non-ASCII job_dir and non-ASCII target out
+            // RU: создаём валидный подписанный checkpoint с не-ASCII job_dir и не-ASCII target out
+            snprintf(job_dir, sizeof job_dir, "results/job-\xd0\xbf\xd0\xb0\xd0\xbf\xd0\xba\xd0\xb0");
+            snprintf(det.checkpoint_path, sizeof det.checkpoint_path, "%s", npath);
+            char save_out[4096];
+            snprintf(save_out, sizeof save_out, "%s", targets[0].out_dir);
+            int save_og = targets[0].out_given;
+            snprintf(targets[0].out_dir, sizeof targets[0].out_dir, "results/out-\xd1\x86\xd0\xb5\xd0\xbb\xd1\x8c");
+            targets[0].out_given = 1;
+            int wrc = checkpoint_save();
+            snprintf(job_dir, sizeof job_dir, "%s", save_jd);
+            snprintf(det.checkpoint_path, sizeof det.checkpoint_path, "%s", save_cp);
+            snprintf(targets[0].out_dir, sizeof targets[0].out_dir, "%s", save_out);
+            targets[0].out_given = save_og;
+            tcheck(wrc == 0, "checkpoint non-ASCII: signed fixture written");
+            if (wrc == 0) {
+                char *before = status_read_file(npath);
+                struct Checkpoint in;
+                char err[256];
+                int lrc = checkpoint_load(npath, &in, err, sizeof err);
+                tcheck(lrc == 0, "checkpoint non-ASCII: checkpoint_load reads the signed fixture");
+                if (lrc == 0) {
+                    tcheck(!gpulock_path_ascii(in.job_dir),
+                           "checkpoint non-ASCII: non-ASCII job_dir rejected by gpulock_path_ascii");
+                    tcheck(in.n_targets > 0 && !gpulock_path_ascii(in.targets[0].out),
+                           "checkpoint non-ASCII: non-ASCII target out rejected by gpulock_path_ascii");
+                    checkpoint_free(&in);
+                }
+                char *after = status_read_file(npath);
+                tcheck(before && after && strcmp(before, after) == 0,
+                       "checkpoint non-ASCII: checkpoint file remains untouched");
+                free(before);
+                free(after);
+            }
+            remove(npath);
+            status_remove_tmp(job_dir, "nonascii-ckpt.checkpoint.tmp.");
+        } else {
+            printf("     non-ASCII checkpoint selftest: fixture skipped (job dir invalid or file exists)\n");
+        }
+    }
     printf("%s: %d failure(s)\n", fails ? "SELF-TEST FAILED" : "deterministic-search self-test passed", fails);
     if (!fails) {
 #ifdef _WIN32

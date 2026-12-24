@@ -46,6 +46,19 @@ typedef struct {
     // EN: which search-defining options came from the command line (checked on --resume)
     // RU: какие опции, задающие поиск, пришли из командной строки (проверяется при --resume)
     int set_mode, set_suffix, set_prefix, set_form, set_case, set_net, set_match;
+    // EN: Control Center introspection & stop control (PR 1, docs/ui.md section 4)
+    // RU: интроспекция и управление остановкой Control Center (PR 1, docs/ui.md раздел 4)
+    char status_path[4096];
+    int status_interval;
+    int status_interval_given;
+    char control_path[4096];
+    int pattern_info;
+    int json;
+    // EN: explicit-presence flags so --pattern-info rejects forbidden flags even at default values
+    // RU: флаги явного указания, чтобы --pattern-info отклонял запрещённые флаги даже со значением по умолчанию
+    int set_status, set_control, set_run_lock, set_bench, set_dump, set_resume;
+    int set_stop_after, set_checkpoint, set_checkpoint_interval, set_reveal, set_derive;
+    int set_any_target_out;
 } Options;
 
 extern Options opt;

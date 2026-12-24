@@ -301,6 +301,30 @@ try {
              "Установка не удалась: $($_.Exception.Message). Если gramvanity запущен, закройте его и повторите."
     }
     say ("Program files installed.") ("Программные файлы установлены.")
+
+    # EN: Best-effort Start Menu shortcut for gramvanity UI (if packaged in this release).
+    # RU: Best-effort ярлык в меню Пуск для gramvanity UI (если он есть в релизе).
+    $uiExe = Join-Path $target 'ui\gramvanity-ui.exe'
+    if (Test-Path $uiExe) {
+        try {
+            $programsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+            if (Test-Path $programsDir) {
+                $lnkPath = Join-Path $programsDir 'gramvanity.lnk'
+                $ws = New-Object -ComObject WScript.Shell
+                $sc = $ws.CreateShortcut($lnkPath)
+                $sc.TargetPath = $uiExe
+                $sc.WorkingDirectory = $target
+                $sc.Description = 'gramvanity'
+                $uiIcon = Join-Path $target 'ui\gramvanity.ico'
+                if (Test-Path $uiIcon) { $sc.IconLocation = "$uiIcon,0" }
+                $sc.Save()
+                say ("Start Menu shortcut created: $lnkPath") ("Ярлык в меню Пуск создан: $lnkPath")
+            }
+        } catch {
+            warn "Could not create Start Menu shortcut: $($_.Exception.Message)" `
+                 "Не удалось создать ярлык в меню Пуск: $($_.Exception.Message)"
+        }
+    }
 } finally {
     if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 }

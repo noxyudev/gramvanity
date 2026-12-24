@@ -170,7 +170,7 @@ fi
 [ -f "$TARGET/verify-go/w5addr" ] || fail "'$TARGET' does not look like a gramvanity installation (verify-go/w5addr is missing). Refusing to delete anything; check the path and retry." \
                                          "'$TARGET' не похож на установку gramvanity (verify-go/w5addr отсутствует). Ничего не удаляю; проверьте путь и повторите."
 
-PROGRAM_ITEMS="opencl verify-go docs tools README.md CHANGELOG.md LICENSE NOTICE"
+PROGRAM_ITEMS="opencl verify-go ui docs tools README.md CHANGELOG.md LICENSE NOTICE"
 
 # ---------------------------------------------------------------- plan and confirmation
 
@@ -180,14 +180,14 @@ PROGRAM_ITEMS="opencl verify-go docs tools README.md CHANGELOG.md LICENSE NOTICE
 # RU:    hit- и stop-файлы и всё, что не является программным файлом.
 say ''
 say "Uninstall plan for $TARGET" "План удаления для $TARGET"
-say '  delete:  program files (opencl/, verify-go/, docs/, tools/, README.md, CHANGELOG.md, LICENSE, NOTICE)' \
-    '  удалить: программные файлы (opencl/, verify-go/, docs/, tools/, README.md, CHANGELOG.md, LICENSE, NOTICE)'
+say '  delete:  program files (opencl/, verify-go/, ui/, docs/, tools/, README.md, CHANGELOG.md, LICENSE, NOTICE)' \
+    '  удалить: программные файлы (opencl/, verify-go/, ui/, docs/, tools/, README.md, CHANGELOG.md, LICENSE, NOTICE)'
 if [ "$FULL" -eq 1 ]; then
-    say '  delete:  EVERYTHING, including results/ - seed phrases, checkpoints and hit files are lost forever' \
-        '  удалить: ВСЁ, включая results/ - seed-фразы, checkpoints и hit-файлы будут потеряны навсегда'
+    say '  delete:  EVERYTHING, including results/, data/, config/ - seed phrases, checkpoints and hit files are lost forever' \
+        '  удалить: ВСЁ, включая results/, data/, config/ - seed-фразы, checkpoints и hit-файлы будут потеряны навсегда'
 else
-    say '  keep:    user data (results/ and anything else)' \
-        '  оставить: данные пользователя (results/ и всё остальное)'
+    say '  keep:    user data (results/, data/, config/, logs/ and anything else)' \
+        '  оставить: данные пользователя (results/, data/, config/, logs/ и всё остальное)'
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -238,6 +238,11 @@ for item in $PROGRAM_ITEMS; do
     [ -e "$TARGET/$item" ] || continue
     rm -rf "$TARGET/$item" || fail "Could not delete '$TARGET/$item'." "Не удалось удалить '$TARGET/$item'."
 done
+# EN: Best-effort cleanup of the .desktop entry created by install-user.sh.
+# RU: Best-effort удаление .desktop-ярлыка, созданного install-user.sh.
+if [ -n "${HOME:-}" ]; then
+    rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/gramvanity.desktop" 2>/dev/null || true
+fi
 if [ "$FULL" -eq 1 ]; then
     [ -e "$TARGET" ] && rm -rf "$TARGET" || fail "Could not delete '$TARGET'." "Не удалось удалить '$TARGET'."
 else

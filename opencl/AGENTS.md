@@ -120,10 +120,10 @@ GPU and integration checks:
 sh tests/test_det.sh
 ```
 
-- `--selftest-det` — deterministic unit assertions, no GPU needed.
-- `test_det.sh` — 20 scenarios/166 checks; requires a GPU and a built binary. It can be run from
-  `opencl/` or from the root: the script changes to the right directory itself and uses temporary
-  folders.
+- `--selftest-det` — 246 deterministic assertions in the current build; no GPU needed.
+- `test_det.sh` — 26 named sections including T14 plus the trailing T13 checks; requires a GPU and a built binary.
+  The assertion count grows with the suite. It can be run from `opencl/` or from the root: the script
+  changes to the right directory itself and uses temporary folders.
 - `GRAMVANITY_DEBUG=1` enables debug output for batch/chunk tuning.
 - A successful compilation does not prove that the computation is correct; after `SELF-TEST FAILED`
   do not use the device for searching.

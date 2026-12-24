@@ -33,13 +33,80 @@
 static void restrict_to_current_user(const char *path); // EN: defined below | RU: определена ниже
 #endif
 
+static void (*fatal_hook)(const char *reason, const char *message);
+static volatile int fatal_in_progress;
+static __thread int in_fatal_hook;
+
+void set_fatal_hook(void (*fn)(const char *reason, const char *message)) {
+    fatal_hook = fn;
+}
+
+// EN: If vsnprintf truncated inside a multi-byte UTF-8 sequence, drop the incomplete trailing
+// EN: sequence so the status.json message remains valid UTF-8.
+// RU: Если vsnprintf оборвал многобайтовую последовательность UTF-8, отбрасываем неполный
+// RU: хвост, чтобы message в status.json оставался корректным UTF-8.
+static void trim_utf8_tail(char *s, size_t cap) {
+    size_t len = strlen(s);
+    if (len == 0 || len + 1 < cap) return;
+    size_t i = len;
+    while (i > 0 && ((unsigned char)s[i - 1] & 0xC0) == 0x80) i--;
+    if (i > 0) {
+        unsigned char lead = (unsigned char)s[i - 1];
+        size_t expected = 1;
+        if ((lead & 0xE0) == 0xC0) expected = 2;
+        else if ((lead & 0xF0) == 0xE0) expected = 3;
+        else if ((lead & 0xF8) == 0xF0) expected = 4;
+        if (len - (i - 1) < expected) s[i - 1] = 0;
+    }
+}
+
+static __attribute__((noreturn)) void die_v(const char *reason, const char *fmt, va_list ap) {
+    va_list ap2;
+    va_copy(ap2, ap);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+    // EN: same-thread recursion inside the fatal hook exits immediately without re-entering
+    // EN: the hook or exit() atexit handlers.
+    // RU: рекурсия в том же потоке внутри фатального хука сразу завершает процесс, не входя
+    // RU: повторно в хук и обработчики atexit.
+    if (in_fatal_hook) {
+        va_end(ap2);
+        _Exit(1);
+    }
+    char msg[512];
+    msg[0] = 0;
+    if (vsnprintf(msg, sizeof msg, fmt, ap2) < 0) msg[0] = 0;
+    va_end(ap2);
+    trim_utf8_tail(msg, sizeof msg);
+    // EN: serialize concurrent cross-thread die(): the first thread runs the fatal hook (if
+    // EN: any) and calls exit(1); a racing thread waits briefly so it does not kill the
+    // EN: process mid-write or invoke exit() concurrently (C11 UB), then falls back to _Exit(1).
+    // RU: сериализуем одновременный die() из разных потоков: первый поток выполняет фатальный
+    // RU: хук (если задан) и вызывает exit(1); конкурирующий поток немного ждёт, чтобы не убить
+    // RU: процесс посреди записи и не вызвать exit() конкурентно (C11 UB), затем _Exit(1).
+    if (__sync_lock_test_and_set(&fatal_in_progress, 1) == 0) {
+        void (*hook)(const char *, const char *) = fatal_hook;
+        if (hook) {
+            in_fatal_hook = 1;
+            hook(reason ? reason : "internal_error", msg);
+        }
+        exit(1);
+    }
+    for (int i = 0; i < 200; i++) sleep_ms(10);
+    _Exit(1);
+}
+
 __attribute__((noreturn)) void die(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fputc('\n', stderr);
-    exit(1);
+    die_v("internal_error", fmt, ap);
+}
+
+__attribute__((noreturn)) void die_reason(const char *reason, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    die_v(reason, fmt, ap);
 }
 
 double now_sec(void) {
@@ -132,10 +199,10 @@ void random_bytes(uint8_t *p, size_t n) {
     }
 #else
     FILE *f = fopen("/dev/urandom", "rb");
-    if (!f) die(tr("cannot open /dev/urandom", "не удалось открыть /dev/urandom"));
+    if (!f) die_reason("io_error", tr("cannot open /dev/urandom", "не удалось открыть /dev/urandom"));
     while (n) {
         size_t r = fread(p, 1, n, f);
-        if (r == 0) { fclose(f); die(tr("cannot read /dev/urandom", "не удалось прочитать /dev/urandom")); }
+        if (r == 0) { fclose(f); die_reason("io_error", tr("cannot read /dev/urandom", "не удалось прочитать /dev/urandom")); }
         p += r;
         n -= r;
     }
@@ -148,6 +215,61 @@ int process_id(void) {
     return (int)_getpid();
 #else
     return (int)getpid();
+#endif
+}
+
+void proc_start_token(char *out, size_t n) {
+#ifdef _WIN32
+    FILETIME create, ex, kernel, user;
+    // EN: separate outputs: aliasing one FILETIME for all four would leave the user time
+    // EN: instead of the creation time
+    // RU: отдельные выходы: один FILETIME на все четыре параметра оставил бы пользовательское
+    // RU: время вместо времени создания
+    if (!GetProcessTimes(GetCurrentProcess(), &create, &ex, &kernel, &user)) {
+        snprintf(out, n, "0");
+        return;
+    }
+    snprintf(out, n, "%llu", (unsigned long long)(((unsigned long long)create.dwHighDateTime << 32) | create.dwLowDateTime));
+#else
+    // EN: boot id first: it keeps a matching PID/starttime pair from a previous boot
+    // EN: from being accepted (docs/ui.md section 2.1)
+    // RU: сначала boot id: он не даёт принять совпавшую пару PID/starttime из прошлой
+    // RU: загрузки (docs/ui.md раздел 2.1)
+    char boot[64] = "";
+    FILE *bf = fopen("/proc/sys/kernel/random/boot_id", "r");
+    if (bf) {
+        size_t bl = fread(boot, 1, sizeof boot - 1, bf);
+        fclose(bf);
+        while (bl && (boot[bl - 1] == '\n' || boot[bl - 1] == '\r')) boot[--bl] = 0;
+        boot[bl] = 0;
+    }
+    // EN: field 22 (starttime) of /proc/self/stat: parse after the last ')' because the
+    // EN: command name may contain spaces and parentheses
+    // RU: поле 22 (starttime) /proc/self/stat: разбираем после последней ')', потому что имя
+    // RU: команды может содержать пробелы и скобки
+    unsigned long long starttick = 0;
+    FILE *f = fopen("/proc/self/stat", "r");
+    if (f) {
+        char line[4096];
+        size_t ll = fread(line, 1, sizeof line - 1, f);
+        fclose(f);
+        line[ll] = 0;
+        const char *p = strrchr(line, ')');
+        if (p) { // EN: the next token is field 3, so starttime is the 20th token after ')'
+                 // RU: следующий токен - поле 3, поэтому starttime - 20-й токен после ')'
+            int field = 0;
+            const char *s = p + 1;
+            while (*s && field < 20) {
+                while (*s == ' ') s++;
+                if (!*s) break;
+                const char *tok = s;
+                while (*s && *s != ' ') s++;
+                field++;
+                if (field == 20) starttick = strtoull(tok, NULL, 10);
+            }
+        }
+    }
+    snprintf(out, n, "%s:%llu", boot, starttick);
 #endif
 }
 
@@ -165,13 +287,28 @@ int cpu_count(void) {
 void exe_dir(char *out, size_t n) {
     char p[4096] = {0};
 #if defined(_WIN32)
-    GetModuleFileNameA(NULL, p, sizeof p - 1);
-    // EN: GetModuleFileNameA returns backslashes while every exe_dir consumer joins with
+    // EN: resolve from the wide executable path and convert to UTF-8: GetModuleFileNameA
+    // EN: would replace non-ASCII characters with the ANSI stand-ins before any validation,
+    // EN: and the GPU lock namespace must be built from the true path (docs/ui.md 1.2).
+    // RU: определяем из широкого пути к исполняемому файлу и переводим в UTF-8:
+    // RU: GetModuleFileNameA подменил бы не-ASCII символы ANSI-заместителями ещё до любых
+    // RU: проверок, а пространство GPU-блокировок обязано строиться по настоящему пути
+    // RU: (docs/ui.md 1.2).
+    wchar_t wp[2048];
+    DWORD wn = GetModuleFileNameW(NULL, wp, (DWORD)(sizeof wp / sizeof *wp));
+    if (wn > 0 && wn < sizeof wp / sizeof *wp) {
+        int m = WideCharToMultiByte(CP_UTF8, 0, wp, -1, p, (int)sizeof p, NULL, NULL);
+        if (m <= 0) p[0] = 0;
+    } else {
+        p[0] = 0; // EN: truncation or failure: stay empty, the ASCII check fails closed
+                  // RU: усечение или сбой: оставляем пустым, ASCII-проверка закроет запуск
+    }
+    // EN: GetModuleFileNameW returns backslashes while every exe_dir consumer joins with
     // EN: PATH_SEP ('/'). Normalize, so the trailing-name cut below actually finds the
     // EN: separator: without it exe_dir returned "." and real_main turned that into "..",
     // EN: breaking the verifier path and the default results folder for any working
     // EN: directory other than opencl/.
-    // RU: GetModuleFileNameA возвращает обратные слеши, а все пользователи exe_dir склеивают
+    // RU: GetModuleFileNameW возвращает обратные слеши, а все пользователи exe_dir склеивают
     // RU: пути через PATH_SEP ('/'). Нормализуем, чтобы срез имени ниже вообще нашёл
     // RU: разделитель: без этого exe_dir возвращал ".", real_main превращал его в "..", и путь
     // RU: к верификатору и папка results по умолчанию ломались для любого рабочего каталога,
@@ -211,7 +348,11 @@ void mkdir_p(const char *dir) {
     char tmp[4096];
     if (snprintf(tmp, sizeof tmp, "%s", dir) >= (int)sizeof tmp) return;
     for (char *s = tmp + 1; *s; s++) {
+#ifdef _WIN32
+        if (*s != '/' && *s != '\\') continue;
+#else
         if (*s != PATH_SEP) continue;
+#endif
         char save = *s;
         *s = 0;
         if (tmp[0]) make_dir(tmp);
@@ -280,9 +421,13 @@ int write_new_secret(const char *path, const uint8_t *data, size_t len) {
 #endif
 }
 
-int write_file_atomic(const char *path, const uint8_t *data, size_t len) {
-    char tmp[4096 + 8];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) return -1;
+int write_file_replace(const char *path, const uint8_t *data, size_t len, int durable) {
+    // EN: the pid suffix keeps two concurrent writers (including two processes) from sharing one
+    // EN: temporary file (docs/ui.md section 3, plan section 6.1)
+    // RU: суффикс с pid не даёт двум параллельным писателям (в том числе двум процессам) делить
+    // RU: один временный файл (docs/ui.md раздел 3, план раздел 6.1)
+    char tmp[4096 + 32];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, process_id()) >= (int)sizeof tmp) return -1;
 #ifdef _WIN32
     int fd = _open(tmp, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
     if (fd < 0) return -1;
@@ -292,10 +437,23 @@ int write_file_atomic(const char *path, const uint8_t *data, size_t len) {
         if (w <= 0) { _close(fd); _unlink(tmp); return -1; }
         off += (size_t)w;
     }
-    _commit(fd);
+    if (durable) _commit(fd);
     _close(fd);
     restrict_to_current_user(tmp); // EN: the ACL travels with the rename | RU: ACL переезжает вместе с переименованием
-    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) { _unlink(tmp); return -1; }
+    // EN: an antivirus, an indexer or an open viewer can hold the target for a moment: five retries
+    // EN: with growing delays before giving up; on any other error, or after the last one, remove the
+    // EN: temporary file and report failure - the previous <path> stays intact either way
+    // RU: антивирус, индексатор или открытый просмотрщик могут удерживать файл: пять повторов с
+    // RU: растущими паузами перед сдачей; при любой другой ошибке или после последней удаляем
+    // RU: временный файл и сообщаем об отказе - прежний <path> в обоих случаях не тронут
+    for (int attempt = 0;; attempt++) {
+        if (MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) return 0;
+        DWORD err = GetLastError();
+        if (attempt >= 5 || (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION)) break;
+        Sleep(10 << attempt); // EN: 10/20/40/80/160 ms | RU: 10/20/40/80/160 мс
+    }
+    _unlink(tmp);
+    return -1;
 #else
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return -1;
@@ -305,12 +463,16 @@ int write_file_atomic(const char *path, const uint8_t *data, size_t len) {
         if (w <= 0) { close(fd); unlink(tmp); return -1; }
         off += (size_t)w;
     }
-    fsync(fd);
+    if (durable) fsync(fd);
     fchmod(fd, 0600);
     close(fd);
     if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
 #endif
     return 0;
+}
+
+int write_file_atomic(const char *path, const uint8_t *data, size_t len) {
+    return write_file_replace(path, data, len, 1);
 }
 
 void unique_path(char *out, size_t n, const char *dir, const char *name) {
@@ -352,27 +514,85 @@ static unsigned __stdcall thunk(void *p) { TArg *a = (TArg *)p; a->fn(a->ctx, a-
 static void *thunk(void *p) { TArg *a = (TArg *)p; a->fn(a->ctx, a->tid, a->nt); return NULL; }
 #endif
 
+#ifdef GV_LOCK_DEBUG
+static __thread unsigned gv_held_locks;
+static __thread int gv_fatal_depth;
+
+void gv_lock_enter_fatal(void) { gv_fatal_depth++; }
+void gv_lock_leave_fatal(void) { if (gv_fatal_depth > 0) gv_fatal_depth--; }
+unsigned gv_lock_held_mask(void) { return gv_held_locks; }
+#endif
+
 void mutex_init(mutex_t *m) {
+#ifdef GV_LOCK_DEBUG
+    m->lock_id = GV_LOCK_ANON;
+#ifdef _WIN32
+    InitializeCriticalSection(&m->cs);
+#else
+    pthread_mutex_init(&m->pm, NULL);
+#endif
+#else
 #ifdef _WIN32
     InitializeCriticalSection(m);
 #else
     pthread_mutex_init(m, NULL);
 #endif
+#endif
 }
 
+#ifdef GV_LOCK_DEBUG
+void mutex_tag(mutex_t *m, int lock_id) {
+    m->lock_id = lock_id;
+}
+#endif
+
 void mutex_lock(mutex_t *m) {
+#ifdef GV_LOCK_DEBUG
+    if (!gv_lock_order_ok(gv_held_locks, m->lock_id, gv_fatal_depth > 0)) {
+        fprintf(stderr, "GV_LOCK_DEBUG: lock order violation acquiring %s (held=0x%x, fatal=%d)\n",
+                gv_lock_name(m->lock_id), gv_held_locks, gv_fatal_depth);
+        fflush(stderr);
+        abort();
+    }
+#ifdef _WIN32
+    EnterCriticalSection(&m->cs);
+#else
+    pthread_mutex_lock(&m->pm);
+#endif
+    if (m->lock_id >= 0 && m->lock_id <= GV_LOCK_STATUS)
+        gv_held_locks |= (1u << (unsigned)m->lock_id);
+#else
 #ifdef _WIN32
     EnterCriticalSection(m);
 #else
     pthread_mutex_lock(m);
 #endif
+#endif
 }
 
 void mutex_unlock(mutex_t *m) {
+#ifdef GV_LOCK_DEBUG
+    if (m->lock_id >= 0 && m->lock_id <= GV_LOCK_STATUS) {
+        unsigned bit = 1u << (unsigned)m->lock_id;
+        if (!(gv_held_locks & bit)) {
+            fprintf(stderr, "GV_LOCK_DEBUG: unlocking %s not held by this thread (held=0x%x)\n",
+                    gv_lock_name(m->lock_id), gv_held_locks);
+            fflush(stderr);
+            abort();
+        }
+        gv_held_locks &= ~bit;
+    }
+#ifdef _WIN32
+    LeaveCriticalSection(&m->cs);
+#else
+    pthread_mutex_unlock(&m->pm);
+#endif
+#else
 #ifdef _WIN32
     LeaveCriticalSection(m);
 #else
     pthread_mutex_unlock(m);
+#endif
 #endif
 }
 

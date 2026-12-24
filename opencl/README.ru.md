@@ -75,6 +75,7 @@ make LIBS="-lOpenCL -lbcrypt -static-libgcc"
 | Цель | Что делает |
 |---|---|
 | `make` | собирает `gramvanity` (`gramvanity.exe` на Windows) из `src/` + `embedded.h` |
+| `make DEBUG_LOCKS=1` | отладочная сборка с проверкой порядка внутрипроцессных блокировок (`-DGV_LOCK_DEBUG`) |
 | `make embed` | перегенерирует `embedded.h` (см. ниже) |
 | `make clean` | удаляет собранный бинарник |
 
@@ -132,7 +133,7 @@ tg-wallet, учёт индексов/диапазонов (без пропуск
 --count N                         (на цель/по умолчанию)
 --out DIR                         (папка задания до первой цели; папка хитов внутри цели)
 --threads N                       --power N             --device N
---list-devices                    --bench SEC           --no-verify
+--list-devices                    --bench SEC           --verify / --no-verify
 --dump N FILE
 --start-offset N                  --tries N             --checkpoint FILE
 --resume FILE                     --checkpoint-interval SEC
@@ -140,6 +141,8 @@ tg-wallet, учёт индексов/диапазонов (без пропуск
 --checkpoint-fix FILE             --checkpoint-merge --in FILE|DIR [--in ...] [--out DIR]
 --random                          --derive KEYHEX INDEX
 --reveal CHECKPOINT INDEX         --selftest-det
+--status PATH                     --status-interval MS  --control PATH
+--pattern-info                    --json                --run-lock
 --help
 ```
 
@@ -158,6 +161,11 @@ tg-wallet, учёт индексов/диапазонов (без пропуск
   checkpoint; каждый `--in` — файл checkpoint или папка задания, `--out` — новая папка задания
   (по умолчанию `results/job-<UTC-метка>`). Выполненные цели отбрасываются; результат — новое
   задание со свежим ключом, подробнее — «Объединение заданий» в основном README.
+- `--status PATH` — атомарно писать машиночитаемый `status.json` v1 (опционально; только обычный детерминированный поиск).
+- `--status-interval MS` — период записи статуса в миллисекундах (`100..3600000`, по умолчанию `2000`; требует `--status`).
+- `--control PATH` — опрашивать локальный файл остановки со словом `stop` (опционально; только обычный детерминированный поиск).
+- `--pattern-info` — напечатать JSON-оценку вероятности/ожидания целей только на CPU и выйти без обращения к GPU и блокировке GPU.
+- `--json` — машиночитаемый вывод JSON v1 для `--list-devices`, `--checkpoint-info`, `--reveal` и `--derive` (no-op с `--pattern-info`).
 - `GRAMVANITY_DEBUG=1` — переменная окружения; печатает подбор размера пакета и длины ядра для
   каждого цикла.
 
@@ -240,8 +248,9 @@ CPU (PBKDF2 HMAC-SHA512 Monocypher и SLIP-10, Ed25519 ed25519-donna), долж�
 суммы BIP39.
 
 **Файлы.** Host-программа живёт в `src/` как сосредоточенные модули (`platform`, `options`,
-`pattern`, `crypto`, `addresses`, `detsearch`, `gpu`, `stats`, `checkpoint`, `hits`, `search`,
-`selftest`, `main`); карта модулей, владение общим состоянием и дисциплина блокировок описаны в
+`pattern`, `crypto`, `addresses`, `detsearch`, `gpu`, `gpulock`, `json`, `status`, `control`,
+`runlock`, `lockdbg.h`, `stats`, `checkpoint`, `hits`, `search`, `selftest`, `i18n`, `main`); карта
+модулей, владение общим состоянием и дисциплина блокировок описаны в
 [../docs/architecture.ru.md](../docs/architecture.ru.md). OpenCL-ядра лежат рядом: `kernel.cl`
 (PBKDF2/SLIP-10) и `ed25519_gpu.cl` (Ed25519). `embedded.h` содержит исходники ядер и словарь
 BIP-0039. `third_party/monocypher/` — Monocypher (CC0 или BSD с 2 пунктами, см. `LICENCE.md` и

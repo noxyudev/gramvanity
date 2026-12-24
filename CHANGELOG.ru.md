@@ -6,6 +6,39 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/); версии — по
 [SemVer](https://semver.org/).
 
+## [1.3.0] - 2026-12-24
+
+Функциональный релиз: добавлен опциональный локальный графический интерфейс **gramvanity**
+(`ui/gramvanity-ui`), системный трей Windows, нативный генератор QR-кодов, активация
+`tg-wallet` в 2 клика и контракт OS-блокировки GPU / статуса в C/OpenCL-ядре.
+
+### Добавлено
+- **Контракт ядра C/OpenCL для UI (`opencl/`):**
+  - Обязательная OS-блокировка GPU на устройство (`data/locks/gpu-<key>.lock`), не допускающая
+    конфликт двух процессов на одной видеокарте; диагностический `<job>/run.lock` с токеном ОС
+    `proc_start`.
+  - Опциональные флаги `--status PATH`, `--status-interval MS`, `--control PATH` (атомарный файл
+    `stop`), CPU-оценка `--pattern-info` и `--json` для `--list-devices`, `--checkpoint-info`,
+    `--reveal` и `--derive`.
+  - Фатальный хук `die()` для терминального `status.json`, отладка порядка блокировок
+    `GV_LOCK_DEBUG`, расширенные детерминированные (`--selftest-det`: 246 проверок) и GPU
+    (`test_det.sh` T14a–T14g) тесты.
+- **Локальный сайдкар UI (`ui/gramvanity-ui`, статический `CGO_ENABLED=0`):**
+  - Локальный HTTP/SSE-сервер строго на `127.0.0.1` (`/api/v1/*`) с одноразовым bootstrap-токеном
+    (TTL 60 с), кукой `HttpOnly; SameSite=Strict`, двойной защитой `X-CSRF`, проверками `Host`/
+    `Origin`, строгим CSP и `Cache-Control: no-store`.
+  - Отделённый запуск C без pipe, безопасное усыновление живых поисков
+    (`config/ui-run-<launch_id>.json` и `<job>/ui-job.lock`) и верифицированная эскалация остановки
+    по `pid` + `proc_start`.
+  - Интерфейс OLED Dark + Coral (`ui/web/`): многоцелевой конструктор поиска с живой оценкой
+    шансов и времени по профилям бенчмарка, монитор прогресса и хитов с безопасной модалкой
+    Reveal, история (инспекция checkpoint, Resume, Merge, удаление), диагностика (`--doctor`,
+    GPU-бенчмарк, CPU self-test, логи), нативный генератор QR PNG без внешних зависимостей (только
+    адреса и `ton://transfer/`) и активация `tg-wallet` через `stdin` (`w5addr activate --phrase -`).
+  - Нативный системный трей Windows на чистом Go (`Shell_NotifyIconW`, balloon-уведомления,
+    Open/Stop/Copy/Quit), уведомления `notify-send` для Linux, а также обновление релизных архивов
+    и установщиков/деинсталляторов Windows и Linux.
+
 ## [1.2.2] - 2026-11-19
 
 Патч-релиз: документированные команды для Windows одинаково работают в MSYS2, CMD и PowerShell, а
@@ -256,6 +289,7 @@
 - CI на GitHub Actions (Linux + Windows) и релизы по тегу с готовыми архивами.
 - Двуязычная документация (английский/русский) и локализация `--lang en|ru`.
 
+[1.3.0]: https://github.com/noxyudev/gramvanity/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/noxyudev/gramvanity/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/noxyudev/gramvanity/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/noxyudev/gramvanity/compare/v1.1.3...v1.2.0

@@ -23,6 +23,9 @@
 #include "addresses.h"
 #include "checkpoint.h"
 #include "gpu.h"
+#include "status.h" // EN: STATUS_HIT_FILES_MAX / STATUS_HIT_PATH_MAX of the hit summary
+                    // RU: STATUS_HIT_FILES_MAX / STATUS_HIT_PATH_MAX сводки хита
+#include "runlock.h"
 #include "hits.h"
 
 #include <stdarg.h>
@@ -259,18 +262,72 @@ size_t target_desc(const Target *t, char *buf, size_t cap, size_t o) {
     return o;
 }
 
+// EN: File-local out-structure of write_hit_files for the Stage 4 status summary (hits.h is not
+// EN: touched). n_written counts EVERY successfully written hit file, independent of the length of
+// EN: its representation and of the capacity of paths[]; n_stored counts the represented paths kept
+// EN: in paths[]; path_truncated is set when at least one written file has a representation (after
+// EN: the basename rule) that does not fit STATUS_HIT_PATH_MAX together with its NUL - such a path
+// EN: is skipped, never truncated. The caller zeroes the structure before the call.
+// RU: Локальная для hits.c out-структура write_hit_files для сводки статуса Stage 4 (hits.h не
+// RU: трогается). n_written считает КАЖДУЮ успешно записанную запись hit-файла, независимо от
+// RU: длины её представления и от ёмкости paths[]; n_stored - число сохранённых представлений путей
+// RU: в paths[]; path_truncated ставится, когда хотя бы один записанный файл имеет представление
+// RU: (после basename-правила), не помещающееся в STATUS_HIT_PATH_MAX вместе с NUL, - такой путь
+// RU: пропускается, а не обрезается. Вызывающий обнуляет структуру перед вызовом.
+typedef struct {
+    int n_written;
+    int n_stored;
+    int path_truncated;
+    char paths[STATUS_HIT_FILES_MAX][STATUS_HIT_PATH_MAX];
+} HitFilesOut;
+
+// EN: Path separator test for the hit-summary path rule: '/' everywhere, '\' additionally on
+// EN: Windows only (both are accepted in paths there, sv.h PATH_SEP is '/').
+// RU: Проверка разделителя пути для правила путей сводки хита: '/' везде, '\' дополнительно
+// RU: только на Windows (там в путях допустимы оба, PATH_SEP в sv.h - '/').
+static int hit_path_is_sep(char c) {
+    if (c == '/') return 1;
+#ifdef _WIN32
+    if (c == '\\') return 1;
+#endif
+    return 0;
+}
+
+// EN: Representation of a hit-file path for the status summary (docs/ui.md section 3): a path
+// EN: inside job_dir collapses to the part after the separators that follow job_dir (a basename,
+// EN: because file-safe target names contain no separators); a path outside job_dir stays whole.
+// EN: Returns a pointer into path - no copy, no modification.
+// RU: Представление пути hit-файла для сводки статуса (docs/ui.md раздел 3): путь внутри job_dir
+// RU: схлопывается до части после разделителей, идущих за job_dir (базовое имя, потому что
+// RU: file-safe имена целей не содержат разделителей); путь вне job_dir остаётся целиком.
+// RU: Возвращает указатель внутрь path - без копии и без изменения.
+static const char *shorten(const char *path) {
+    size_t len = strlen(job_dir);
+    while (len > 1 && hit_path_is_sep(job_dir[len - 1])) len--;
+    size_t plen = strlen(path);
+    if (plen > len && memcmp(path, job_dir, len) == 0 && hit_path_is_sep(path[len])) {
+        size_t start = len;
+        while (hit_path_is_sep(path[start])) start++; // EN: stops at the NUL | RU: останавливается на NUL
+        return path[start] != '\0' ? path + start : path; // EN: fallback protects against a bare prefix
+                                                          // RU: fallback защищает от голого префикса
+    }
+    return path;
+}
+
 // EN: Writes one hit file per distinct target hit directory (targets sharing an out share one file).
 // EN: The file name lists every matched target: hit-A+B-<index>.txt (deterministic) or
-// EN: hit-A+B-<timestamp>.txt (random). Registers the files for the stop report and prints the console
-// EN: line. Deterministic mode stores the search key + index instead of the phrase.
+// EN: hit-A+B-<timestamp>.txt (random). Registers the files for the stop report, fills the Stage 4
+// EN: status summary out-structure (out, zeroed by the caller) and prints the console line.
+// EN: Deterministic mode stores the search key + index instead of the phrase.
 // RU: Пишет один hit-файл на каждую отдельную папку хитов (цели с общей папкой делят один файл).
 // RU: Имя файла перечисляет все совпавшие цели: hit-A+B-<индекс>.txt (детерминированный режим) или
-// RU: hit-A+B-<метка времени>.txt (случайный). Регистрирует файлы для stop-отчёта и печатает строку
-// RU: в консоль. Детерминированный режим хранит ключ поиска и индекс вместо фразы.
+// RU: hit-A+B-<метка времени>.txt (случайный). Регистрирует файлы для stop-отчёта, заполняет
+// RU: out-структуру сводки статуса Stage 4 (out, обнулена вызывающим) и печатает строку в консоль.
+// RU: Детерминированный режим хранит ключ поиска и индекс вместо фразы.
 static int write_hit_files(const uint8_t *matched, int ok, uint64_t cand_index, int nw,
                            const char *phrase, const char *sign_phrase, const char *pubhex,
                            const char *signhex, const char *uq, const char *eq, const char *checks,
-                           const char *shown) {
+                           const char *shown, HitFilesOut *out) {
     char names[2048] = "";
     char display_names[4096] = "";
     char matched_text[16384] = "";
@@ -404,6 +461,22 @@ static int write_hit_files(const uint8_t *matched, int ok, uint64_t cand_index, 
         unique_path(path, sizeof path, outs[k], fname);
         if (write_new_secret(path, (const uint8_t *)text, o) == 0) {
             wrote = 1;
+            // EN: Stage 4 status summary: count every successful write; keep the represented path
+            // EN: (basename rule) only when it fits STATUS_HIT_PATH_MAX with its NUL - a longer
+            // EN: representation sets path_truncated and is skipped, not truncated. The cumulative
+            // EN: hit_files[] for the stop report is filled as before and is not used in the summary.
+            // RU: Сводка статуса Stage 4: считаем каждую успешную запись; представление пути
+            // RU: (basename-правило) сохраняем, только если оно помещается в STATUS_HIT_PATH_MAX
+            // RU: вместе с NUL - более длинное представление ставит path_truncated и пропускается,
+            // RU: а не обрезается. Накопительный hit_files[] для stop-отчёта заполняется как раньше
+            // RU: и в сводке не используется.
+            out->n_written++;
+            const char *rep = shorten(path);
+            if (strlen(rep) >= STATUS_HIT_PATH_MAX) {
+                out->path_truncated = 1;
+            } else if (out->n_stored < STATUS_HIT_FILES_MAX) {
+                snprintf(out->paths[out->n_stored++], STATUS_HIT_PATH_MAX, "%s", rep);
+            }
             if (n_hit_files < 64) snprintf(hit_files[n_hit_files++], sizeof hit_files[0], "%s", path);
             so = sapp(saved, sizeof saved, so, "%s%s", so ? ", " : "", path);
         }
@@ -543,7 +616,41 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
         size_t l = strlen(checks);
         snprintf(checks + l, sizeof checks - l, ", verifier not run (--no-verify)");
     }
-    int wrote = write_hit_files(active, ok, cand_index, nw, phrase, sign_phrase, pubhex, signhex, uq, eq, checks, shown);
+    HitFilesOut out = {0}; // EN: zeroed: no field of the summary may stay uninitialized
+                           // RU: обнулена: ни одно поле сводки не должно остаться неинициализированным
+    int wrote = write_hit_files(active, ok, cand_index, nw, phrase, sign_phrase, pubhex, signhex,
+                                uq, eq, checks, shown, &out);
+    // EN: Stage 4: the recent-hits summary of THIS hit only (docs/ui.md section 3). Zero-initialized:
+    // EN: files_path_truncated must never stay uninitialized. Strictly no cumulative values here
+    // EN: (hit_files[], hits_found, verified, targets[i].hits) and no phrase or key. index is filled
+    // EN: for the deterministic mode only - random is not published at all. ts is formatted before
+    // EN: stat_lock because publish does no formatting; targets hold the indices of the active
+    // EN: targets of this hit (more than STATUS_HIT_TARGETS_MAX keep the first ones, by design,
+    // EN: no flag).
+    // RU: Stage 4: сводка recent_hits только про ЭТОТ хит (docs/ui.md раздел 3). С обнулением:
+    // RU: files_path_truncated не должен остаться неинициализированным. Строго никаких
+    // RU: накопительных значений (hit_files[], hits_found, verified, targets[i].hits), фразы и ключа.
+    // RU: index заполняется только в детерминированном режиме - random не публикуется вовсе. ts
+    // RU: форматируется до stat_lock, потому что публикация ничего не форматирует; targets содержат
+    // RU: индексы активных целей этого хита (сверх STATUS_HIT_TARGETS_MAX сохраняются первые, по
+    // RU: дизайну, без флага).
+    StatusHit hit = {0};
+    if (det.enabled) {
+        hit.index = cand_index;
+        snprintf(hit.uq, sizeof hit.uq, "%s", uq);
+        snprintf(hit.eq, sizeof hit.eq, "%s", eq);
+        for (int i = 0; i < n_targets && hit.n_targets < STATUS_HIT_TARGETS_MAX; i++)
+            if (active[i]) hit.targets[hit.n_targets++] = (uint16_t)i;
+        hit.verified = ok;
+        hit.saved = wrote;
+        for (int k = 0; k < out.n_stored; k++)
+            snprintf(hit.files[k], sizeof hit.files[0], "%s", out.paths[k]); // EN: row by row, only the stored ones
+                                                                            // RU: построчно, только сохранённые
+        hit.n_files = out.n_stored;
+        hit.files_truncated = out.n_written > STATUS_HIT_FILES_MAX;
+        hit.files_path_truncated = out.path_truncated;
+        ts_iso(hit.ts, sizeof hit.ts);
+    }
     if (wrote) {
         mutex_lock(&stat_lock);
         for (int i = 0; i < n_targets; i++)
@@ -553,10 +660,20 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
             }
         hits_found++;
         if (ok) verified++;
+        // EN: Stage 4: publish into the existing section, after the counters (docs/architecture.md
+        // EN: rule 5); deterministic mode only, ambiguous skips and !any_active never reach this point
+        // RU: Stage 4: публикация в существующей секции, после счётчиков (docs/architecture.md,
+        // RU: правило 5); только детерминированный режим; ambiguous-skip и !any_active сюда не доходят
+        if (det.enabled) status_hit_publish(&hit);
         mutex_unlock(&stat_lock);
     } else if (ok) {
         mutex_lock(&stat_lock);
         verified++;
+        // EN: Stage 4: verified but nothing was saved - the same summary with saved=false,
+        // EN: empty files and both flags false
+        // RU: Stage 4: проверен, но ничего не сохранено - та же сводка с saved=false, пустыми
+        // RU: files и обоими флагами false
+        if (det.enabled) status_hit_publish(&hit);
         mutex_unlock(&stat_lock);
     }
     crypto_wipe(phrase, sizeof phrase);
@@ -774,15 +891,54 @@ static void write_stop_file(const char *reason) {
 // RU: Сохраняет checkpoint, пишет stop-отчёт и печатает итоговую сводку. Вызывается из цикла поиска
 // RU: и из обработчиков сигналов; finish_lock вместе с g_finished гарантируют один запуск.
 // RU: Обработчик сигнала не должен печатать, поэтому при in_handler сводка в консоль не выводится.
-void save_all_and_report(const char *reason, int in_handler) {
+void save_all_and_report_status(const char *reason, StatusState final_state,
+                                const char *status_reason, int in_handler) {
+    static int save_started = 0;
     int save_failed = 0;
+    int did_work = 0;
     mutex_lock(&finish_lock);
-    if (!g_finished) {
+    if (!save_started) {
+        save_started = 1;
+        did_work = 1;
         if (det.enabled && !opt.dump) save_failed = checkpoint_save() != 0;
         if (!opt.dump && !opt.bench) write_stop_file(reason);
-        g_finished = 1;
+        // EN: clean exits (completed or stopped) remove the diagnostic run.lock snapshot
+        // EN: (docs/ui.md section 3.1) inside finish_lock before g_finished = 1, so the removal
+        // EN: runs at most once, finishes before win_ctrl_handler observes g_finished == 1, and
+        // EN: avoids stdio when called from the Windows console-close handler (in_handler != 0).
+        // EN: die() never reaches save_all_and_report, so failed exits and hard kills keep the
+        // EN: file as a trace; bench/dump never wrote a snapshot (written == 0 no-op).
+        // RU: чистые выходы (completed или stopped) удаляют диагностический snapshot run.lock
+        // RU: (docs/ui.md раздел 3.1) под finish_lock до g_finished = 1, поэтому удаление
+        // RU: выполняется максимум один раз, завершается до того как win_ctrl_handler увидит
+        // RU: g_finished == 1, и не использует stdio при вызове из обработчика закрытия консоли
+        // RU: Windows (in_handler != 0). die() не доходит до save_all_and_report, поэтому
+        // RU: аварийные выходы и жёсткое убийство оставляют файл как след; bench/dump snapshot
+        // RU: не писали (written == 0 no-op).
+        runlock_remove(in_handler);
     }
     mutex_unlock(&finish_lock);
+    // EN: finalize status.json AFTER releasing finish_lock (status_lock never overlaps another
+    // EN: lock, docs/architecture.md rule 4), and publish g_finished = 1 only afterwards so
+    // EN: win_ctrl_handler waits for the terminal status write before returning FALSE.
+    // EN: In the console-close handler (in_handler != 0), never touch live cursors (F2 rule 10):
+    // EN: status_finalize() uses the retained snapshot only.
+    // RU: финализируем status.json ПОСЛЕ освобождения finish_lock (status_lock не пересекается
+    // RU: с другими блокировками, правило 4 docs/architecture.md), и ставим g_finished = 1 только
+    // RU: после этого, чтобы win_ctrl_handler дождался терминальной записи статуса до возврата FALSE.
+    // RU: В обработчике консоли (in_handler != 0) живые курсоры не читаем (правило 10 F2):
+    // RU: status_finalize() использует только retained-снимок.
+    if (did_work) {
+        if (!in_handler) status_refresh_snapshot();
+        status_finalize(final_state, status_reason, reason);
+        g_finished = 1;
+    } else {
+        // EN: whichever thread lost the save_started race waits for the winning thread to
+        // EN: finish status_finalize() before returning or calling exit(0).
+        // RU: проигравший гонку за save_started поток ждёт завершения status_finalize()
+        // RU: победившим потоком до возврата или вызова exit(0).
+        for (int i = 0; i < 40 && !g_finished; i++) sleep_ms(20);
+    }
     if (in_handler) return;
     if (!opt.dump && !opt.bench) {
         printf(tr("stopped: %s\n", "остановлено: %s\n"), reason);
@@ -804,4 +960,8 @@ void save_all_and_report(const char *reason, int in_handler) {
             printf(tr("session report: %s\n", "отчёт сессии: %s\n"), g_stop_path);
     }
     exit(0);
+}
+
+void save_all_and_report(const char *reason, int in_handler) {
+    save_all_and_report_status(reason, ST_STOPPED, "signal", in_handler);
 }

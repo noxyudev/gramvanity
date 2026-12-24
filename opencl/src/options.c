@@ -15,6 +15,13 @@ Options opt;
 char root_dir[4096];
 char job_dir[4096];
 
+static int path_is_ascii(const char *p) {
+    if (!p || !p[0]) return 0;
+    for (const unsigned char *s = (const unsigned char *)p; *s; s++)
+        if (*s >= 0x80) return 0;
+    return 1;
+}
+
 void job_dir_make(void) {
     if (opt.out_given) {
         snprintf(job_dir, sizeof job_dir, "%s", opt.out_dir);
@@ -27,9 +34,13 @@ void job_dir_make(void) {
         for (int n = 2; dir_exists(job_dir); n++)
             snprintf(job_dir, sizeof job_dir, "%s%cresults%cjob-%s-%d", root_dir, PATH_SEP, PATH_SEP, ts, n);
     }
+    if (!job_dir[0])
+        die_reason("usage_error", tr("empty job folder path", "пустой путь папки задания"));
+    if (!path_is_ascii(job_dir))
+        die_reason("usage_error", tr("non-ASCII job folder path: %s", "не-ASCII путь папки задания: %s"), job_dir);
     mkdir_p(job_dir);
     if (!dir_exists(job_dir))
-        die(tr("cannot create job folder %s", "не удалось создать папку задания %s"), job_dir);
+        die_reason("io_error", tr("cannot create job folder %s", "не удалось создать папку задания %s"), job_dir);
 }
 
 // EN: The full CLI reference. English is the primary text; --lang ru prints the Russian variant.
@@ -100,7 +111,15 @@ void usage(int code) {
                "                    невыполненных целей одного или нескольких checkpoint; --in принимает\n"
                "                    файл или папку задания, --out по умолчанию results/job-<UTC-метка>\n"
                "  --selftest-det    запустить unit-тесты детерминированного поиска и выйти (GPU не нужен)\n"
-               "  --device N     какой GPU OpenCL использовать (см. --list-devices), по умолчанию 0\n");
+               "  --device N     какой GPU OpenCL использовать (см. --list-devices), по умолчанию 0\n"
+               "  --list-devices показать доступные GPU OpenCL и выйти (поддерживает --json)\n"
+               "  --verify / --no-verify  включить (по умолчанию) или отключить внешний верификатор w5addr\n"
+               "интроспекция и управление (опционально, выключено по умолчанию):\n"
+               "  --status PATH       писать status.json v1 по указанному пути (только обычный детерминированный поиск)\n"
+               "  --status-interval MS  период записи статуса, 100..3600000 мс (по умолчанию 2000; требует --status)\n"
+               "  --control PATH      опрашивать файл остановки (одно слово stop; только обычный детерминированный поиск)\n"
+               "  --pattern-info      напечатать JSON-оценку целей на CPU и выйти (GPU и блокировка не нужны)\n"
+               "  --json              вывод в JSON для --list-devices, --checkpoint-info, --reveal, --derive\n");
         exit(code);
     }
     printf("usage: gramvanity --suffix '[a-z_]HELLO' [--prefix PATTERN] [options]\n"
@@ -163,6 +182,14 @@ void usage(int code) {
            "                    unfinished targets of one or more checkpoints; --in takes a file or a\n"
            "                    job folder, --out defaults to results/job-<UTC timestamp>\n"
            "  --selftest-det    run the deterministic-search unit tests and exit (no GPU needed)\n"
-           "  --device N     OpenCL GPU to use (see --list-devices), default 0\n");
+           "  --device N     OpenCL GPU to use (see --list-devices), default 0\n"
+           "  --list-devices list available OpenCL GPUs and exit (supports --json)\n"
+           "  --verify / --no-verify  enable (default) or disable the external w5addr verifier\n"
+           "introspection and control (opt-in, off by default):\n"
+           "  --status PATH       write status.json v1 to this explicit path (normal deterministic search only)\n"
+           "  --status-interval MS  status write period, 100..3600000 ms (default 2000; requires --status)\n"
+           "  --control PATH      poll this stop-control file (one word: stop; normal deterministic search only)\n"
+           "  --pattern-info      print CPU-only target estimate as JSON and exit (no GPU, no lock)\n"
+           "  --json              JSON output for --list-devices, --checkpoint-info, --reveal, --derive\n");
     exit(code);
 }

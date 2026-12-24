@@ -412,9 +412,25 @@ int checkpoint_save(void) {
     if (capture_view(&cp) == 0 && checkpoint_reserve(serialize_need(&cp)) == 0) {
         size_t len = checkpoint_serialize(&cp);
         if (len) ok = write_file_atomic(det.checkpoint_path, checkpoint_buf, len);
+        // EN: det.last_save is published only after a successful write, under stat_lock nested in
+        // EN: checkpoint_lock - the documented order checkpoint_lock -> stat_lock, the same nest
+        // EN: capture_view already uses. Every reader (the autosave checks in det_commit_s1 and
+        // EN: det_commit, the progress line, the status snapshot) copies the field under stat_lock
+        // EN: and releases it before computing or writing, so the value is synchronized on both
+        // EN: sides instead of racing them.
+        // RU: det.last_save публикуется только после успешной записи, под stat_lock, вложенным в
+        // RU: checkpoint_lock - документированный порядок checkpoint_lock -> stat_lock, та же
+        // RU: вложенность, что уже использует capture_view. Каждый читатель (проверки
+        // RU: автосохранения в det_commit_s1 и det_commit, строка прогресса, снимок статуса)
+        // RU: копирует поле под stat_lock и освобождает её до вычислений и записей, поэтому
+        // RU: значение синхронизировано с обеих сторон, а не гонится с ними.
+        if (ok == 0) {
+            mutex_lock(&stat_lock);
+            det.last_save = now_sec();
+            mutex_unlock(&stat_lock);
+        }
     }
     mutex_unlock(&checkpoint_lock);
-    if (ok == 0) det.last_save = now_sec();
     return ok;
 }
 

@@ -18,18 +18,6 @@
 
 GpuState gpu;
 
-static int list_gpus(cl_device_id *devs, int max) {
-    cl_platform_id plats[16];
-    cl_uint np = 0;
-    if (clGetPlatformIDs(16, plats, &np) != CL_SUCCESS) return 0;
-    int n = 0;
-    for (cl_uint p = 0; p < np && n < max; p++) {
-        cl_uint nd = 0;
-        if (clGetDeviceIDs(plats[p], CL_DEVICE_TYPE_GPU, (cl_uint)(max - n), devs + n, &nd) == CL_SUCCESS) n += (int)nd;
-    }
-    return n;
-}
-
 static cl_mem const_buffer(const void *data, size_t size) {
     cl_int e;
     cl_mem m = clCreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, size, (void *)data, &e);
@@ -37,29 +25,14 @@ static cl_mem const_buffer(const void *data, size_t size) {
     return m;
 }
 
-void gpu_init(void) {
-    cl_device_id devs[32];
-    int n = list_gpus(devs, 32);
-    if (opt.list_devices) {
-        for (int i = 0; i < n; i++) {
-            char name[256] = {0}, ver[128] = {0};
-            cl_uint cu = 0;
-            clGetDeviceInfo(devs[i], CL_DEVICE_NAME, sizeof name, name, NULL);
-            clGetDeviceInfo(devs[i], CL_DEVICE_VERSION, sizeof ver, ver, NULL);
-            clGetDeviceInfo(devs[i], CL_DEVICE_MAX_COMPUTE_UNITS, sizeof cu, &cu, NULL);
-            printf(tr("[%d] %s, %u compute units, %s\n", "[%d] %s, %u вычислительных блоков, %s\n"),
-                   i, name, cu, ver);
-        }
-        if (!n) printf(tr("no OpenCL GPU found (is the GPU driver with OpenCL support installed?)\n",
-                          "GPU с OpenCL не найден (установлен ли драйвер GPU с поддержкой OpenCL?)\n"));
-        exit(0);
-    }
-    if (!n) die(tr("no OpenCL GPU found: install the GPU driver with OpenCL support (see README)",
-                   "GPU с OpenCL не найден: установите драйвер GPU с поддержкой OpenCL (см. README)"));
-    if (opt.device < 0 || opt.device >= n)
-        die(tr("--device %d: only %d GPU(s), see --list-devices",
-               "--device %d: доступно GPU: %d, см. --list-devices"), opt.device, n);
-    gpu.dev = devs[opt.device];
+// EN: Creates the context for the selected device and everything the job pipeline needs.
+// EN: No enumeration here: the device was chosen before the GPU lock was taken, and the
+// EN: context is created only afterwards (docs/ui.md section 1.3).
+// RU: Создаёт контекст выбранного устройства и всё необходимое конвейеру заданий.
+// RU: Здесь нет перечисления: устройство выбрано до захвата GPU-блокировки, а контекст
+// RU: создаётся только после неё (docs/ui.md раздел 1.3).
+void gpu_context_create(cl_device_id dev) {
+    gpu.dev = dev;
     clGetDeviceInfo(gpu.dev, CL_DEVICE_NAME, sizeof gpu.name, gpu.name, NULL);
     cl_int e;
     gpu.ctx = clCreateContext(NULL, 1, &gpu.dev, NULL, NULL, &e);
@@ -74,7 +47,7 @@ void gpu_init(void) {
         char *log = malloc(len + 1);
         clGetProgramBuildInfo(gpu.prog, gpu.dev, CL_PROGRAM_BUILD_LOG, len, log, NULL);
         log[len] = 0;
-        die(tr("OpenCL kernel build failed:\n%s", "сборка ядра OpenCL не удалась:\n%s"), log);
+        die_reason("gpu_error", tr("OpenCL kernel build failed:\n%s", "сборка ядра OpenCL не удалась:\n%s"), log);
     }
     gpu.kinit = clCreateKernel(gpu.prog, "pbkdf2_init", &e); CK(e);
     gpu.kiter = clCreateKernel(gpu.prog, "pbkdf2_iter", &e); CK(e);

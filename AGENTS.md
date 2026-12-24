@@ -25,6 +25,7 @@ Before changing anything, read:
 - `README.md` — user-facing behavior and the CLI;
 - `docs/architecture.md` — modules, ownership of shared state and lock discipline;
 - for `opencl/` — `opencl/README.md`, `opencl/AGENTS.md` and `Makefile`;
+- for `ui/` — `ui/AGENTS.md` (mandatory UI/UX invariants and anti-regression rules) and `docs/ui.md`;
 - the sources and tests that the task touches. Do not guess the project structure.
 
 ## 2. Documentation and localization
@@ -171,8 +172,8 @@ Minimum after changes to C/OpenCL:
 .\\opencl\\gramvanity.exe --selftest-det
 ```
 
-`--selftest-det` needs no GPU (~70 deterministic assertions), but it does not replace a check of the
-GPU path.
+`--selftest-det` needs no GPU (246 deterministic assertions in the current build), but it does not
+replace a check of the GPU path.
 
 After changes to the Go verifier:
 
@@ -195,7 +196,8 @@ GPU checks, when the task touches them:
 sh opencl/tests/test_det.sh
 ```
 
-`test_det.sh` is the GPU integration suite (20 scenarios, 166 checks, about 7 minutes). Run it from
+`test_det.sh` is the GPU integration suite (26 named sections including T14 plus the trailing T13 checks; the
+assertion count grows with the suite, and the run takes about 7 minutes). Run it from
 the root or from `opencl/`: the script changes to the right directory itself and uses temporary
 folders. Without a GPU this suite cannot run — state that explicitly in the final report.
 
