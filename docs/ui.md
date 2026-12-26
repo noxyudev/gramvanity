@@ -329,7 +329,6 @@ The UI suite must cover at least:
 | `job.checkpoint` | C | **yes** (search key) | Resumable deterministic state; existing format, unchanged |
 | `hit-*.txt` | C | **yes** (phrase in random mode, search key in deterministic mode) | Hit report; existing format, unchanged |
 | `stop-*.txt` | C | **yes** in deterministic mode (search key) | Stop report; existing format, unchanged |
-| `results/verify-<pid>.tmp` | C, transient | no | Scratch file for one verifier call (its JSON answer); created before the verifier runs and deleted right after it is read. It lives in `<root>/results/`, so that folder can appear even when every target `out` lives elsewhere |
 | `status.json` | C | no | Live machine-readable state for the UI; best effort, not a safety mechanism |
 | `control-<unique>.txt` | Go | no | One word, `stop`; unique per UI launch; created after C creates the job folder |
 | `run.lock` | C | no | Best-effort diagnostic snapshot of a real search: pid, process token, run, device, job, control |
@@ -903,7 +902,7 @@ the listing must not do. The UI learns busy from the spawn error. An empty list 
   they are 64-bit values.
 - `net` is always `mainnet` or `testnet`; for non-tg modes it is `mainnet` unless the checkpoint
   explicitly stores testnet (which the current parser rejects for those modes).
-- `form` is `uq` or `eq`. `job_dir` and target `out` are `null` when the checkpoint does not store
+- `form` is `uq`, `eq`, or `both`. `job_dir` and target `out` are `null` when the checkpoint does not store
   them. `count` is `null` for an unlimited target.
 - `prefix` and `suffix` are separate arrays in checkpoint order. Each entry has the saved pattern
   string and its per-pattern hit counter, or `hits: null` when per-pattern counters were not stored.

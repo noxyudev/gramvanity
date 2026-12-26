@@ -17,14 +17,24 @@ verify-go/w5addr(.exe)       Go: независимый верификатор (
 
 ```text
 +--------------------------- opencl/src/ ---------------------------+
-| main.c        разбор/проверка CLI, служебные режимы, цикл поиска  |
+| main.c        разбор/проверка CLI, утилиты, многоустройственный   |
 | platform      переносимость ОС: die/time/CSPRNG/fs/threads/signals |
+| ocl_loader    динамический загрузчик OpenCL 1.2 (без -lOpenCL)    |
+| cuda_loader   динамический загрузчик CUDA Driver API              |
+| backend.h     таблица ComputeBackend (CUDA, OpenCL, CPU SIMD)     |
+| backend_opencl контекст OpenCL 1.2, конвейер Job, подбор chunk    |
+| backend_cuda  контекст CUDA Driver API, пул буферов/событий, PTX  |
+| backend_cpu   нативный CPU-бэкенд (AVX-512/AVX2/NEON/scalar)      |
+| sha512_simd   многопоточные SIMD-ядра PBKDF2-HMAC-SHA512 + XGETBV |
+| device        изолированный --probe-backend, дедуп, скоринг       |
+| hwprobe       --probe-env: PCI GPU / ICD / SIMD / w5addr          |
+| scheduler     RangeScheduler (GV_LOCK_SCHED): отметки и хиты      |
+| worker_pool   постоянный HostPool + бюджет ядер GPU/CPU           |
 | options       структура opt, папка задания, usage()               |
 | pattern       цели, шаблоны, UTF-8/транслит, сопоставление, шансы  |
 | crypto        PBKDF2/SLIP-10/BIP39/TON (Monocypher, sha256.c)     |
 | addresses     id W5 v5r1 / WalletTg, friendly(), derive_candidate |
 | detsearch     состояние детерминированного поиска (index -> энтропия) |
-| gpu           контекст OpenCL, конвейер Job, подбор chunk          |
 | gpulock       OS-блокировка GPU + ключ идентичности + JSON-список  |
 | json          растущий сборщик JSON-текста (только экранирование) |
 | status        писатель status.json v1, кольцо хитов, fatal-хук    |
@@ -34,7 +44,7 @@ verify-go/w5addr(.exe)       Go: независимый верификатор (
 | stats         счётчики + hit_lock/stat_lock                       |
 | checkpoint    текстовый формат checkpoint, восстановление resume  |
 | hits          пересчёт, запуск верификатора, hit-файлы, stop-файл |
-| search        конвейеры BIP39/TON, учёт диапазонов                |
+| search        конвейеры BIP39/TON, сбор хитов, учёт диапазонов    |
 | selftest      стартовые векторы + unit-тесты --selftest-det       |
 | i18n          --lang/GRAMVANITY_LANG, выбор сообщений tr()        |
 +-------------------------------------------------------------------+
@@ -56,9 +66,11 @@ detsearch, options}`, `hits -> {checkpoint, stats, pattern, crypto, addresses, g
 бывший цикл монолита `checkpoint <-> hits` разорван выделенным модулем `stats`. `i18n` — листовой
 модуль: он зависит только от libc, поэтому его может подключать любой модуль. `json` — второй
 листовой модуль (только libc): `gpulock`, `status`, `runlock`, `main` и `selftest` используют его для
-JSON-вывода и тестов. `gpulock` зависит
-от `platform` (помощники для файлов и каталогов), `sha256.h`, libc и OpenCL API; он не подключает
-`gpu`, поэтому блокировку можно взять до появления любого контекста OpenCL.
+JSON-вывода и тестов. `ocl_loader` зависит только от `platform` (`dynlib_*`) и заголовков OpenCL
+(только типы времени компиляции; `OpenCL.dll` / `libOpenCL.so.1` загружается динамически в
+рантайме). `gpulock` зависит от `platform` (помощники для файлов и каталогов), `ocl_loader`,
+`sha256.h` и libc; он не подключает `gpu`, поэтому блокировку можно взять до появления любого
+контекста OpenCL.
 
 Работа PR 1 для Control Center добавляет `json.c`, `status.c`, `control.c`, `runlock.c`,
 `gpulock.c` и debug-only `lockdbg.h` — все они реализованы и интегрированы в текущей сборке.
@@ -97,13 +109,14 @@ JSON-вывода и тестов. `gpulock` зависит
   стадия 1 (проверка basic-seed, оставляет 1/256) и стадия 2 (`ton_flush`) для выживших. Главный
   цикл напрямую вызывает экспортируемые колбэки потоков
   (`bip_prep_fn`/`bip_post_fn`/`ton_prep_fn`/`ton_post_fn`) для двойной буферизации.
-- **gpu** — контекст OpenCL и конвейер `Job` submit/wait/release плюс адаптивный подбор chunk
-  (каждый запуск остаётся ~0,25 с, чтобы пережить Windows TDR). Компрессор SHA-512 на CPU (`K512C`)
-  живёт здесь как одноразовый помощник для состояний master-key SLIP-10; согласие GPU/CPU
-  охраняется стартовым self-test.
+- **backend / backend_opencl** — таблица методов `ComputeBackend` (`backend.h`) и её реализация
+  OpenCL 1.2 (`backend_opencl.c`): дескрипторы OpenCL, постоянные буферы, конвейер `ComputeJob`
+  submit/wait/release и адаптивный подбор chunk (каждый запуск остаётся ~0,25 с, чтобы пережить
+  Windows TDR) без глобальных переменных на устройство. Компрессор SHA-512 на CPU (`K512C`) живёт
+  здесь как одноразовый помощник для состояний master-key SLIP-10; согласие бэкенда/CPU охраняется
+  стартовым self-test.
 - **gpulock** — обязательная OS-эксклюзивность на устройство для каждого GPU-режима.
-  `gpu_enumerate()` (или эквивалентное разделение в `gpu.c`) перечисляет устройства без создания
-  контекста; `gpulock_acquire()` превращает выбранное устройство в стабильный ключ, открывает
+  `gpu_enumerate()` перечисляет устройства без создания контекста; `gpulock_acquire()` превращает выбранное устройство в стабильный ключ, открывает
   `<root_dir>/data/locks/gpu-<32 hex>.lock` и берёт неблокирующую эксклюзивную OS-блокировку на байт 0
   (`LockFileEx` на Windows, `flock` на Linux). Тот же модуль владеет выводом ключа
   (`CL_DEVICE_UUID_KHR`, затем `CL_DEVICE_PCI_BUS_INFO_KHR`, затем
@@ -125,12 +138,10 @@ JSON-вывода и тестов. `gpulock` зависит
   статуса, поэтому `main` может взять блокировку до создания любого из них.
 - **selftest** — `self_test()` (опубликованные векторы: SHA-256, BIP39 PBKDF2, адреса
   W5/WalletTg, перекрёстные проверки GPU-против-CPU) выполняется перед каждым поиском;
-  `--selftest-det` запускает детерминированные проверки поиска без GPU (246 проверок в текущей
-  сборке; именно это запускает CI). Число проверок по построению зависит от платформы и CWD:
-  канонический запуск из корня репозитория на Windows печатает 246, запуск из `opencl/` - 245,
-  а деградированное окружение (непроходимый каталог задания, существующий объект-фикстура)
-  пропускает проверки блоков 12b–14, ограниченные фикстурами, - каждый пропуск печатается
-  в выводе.
+  `--selftest-det` запускает детерминированные проверки поиска без GPU (400+ проверок в текущей
+  сборке; CI запускает их на Linux x64, Linux arm64 и Windows, включая `DEBUG_LOCKS=1`). Точное
+  число растёт вместе с набором и немного зависит от платформы и CWD (блоки 12b–14 печатают
+  каждый пропуск).
 - **i18n** — язык сообщений: `--lang en|ru` и `GRAMVANITY_LANG`, по умолчанию английский, без
   автоопределения локали. `tr("english", "русский")` выбирает вариант; в обоих вариантах должны
   совпадать спецификаторы формата printf. Машиночитаемый вывод (теги, ключи, JSON, имена файлов,
@@ -145,13 +156,15 @@ JSON-вывода и тестов. `gpulock` зависит
 |---|---|---|
 | `opt`, `root_dir`, `job_dir` | options.h | — (только чтение после старта) |
 | `targets[]`, `n_targets`, `cur_target`, `g_prefix/g_suffix` | pattern.h | — (финально после старта) |
-| `det` (курсоры, ключ поиска, `last_save`) | detsearch.h | курсоры (`next`, `s1_next`, `cursor`): пишет только главный поток поискового цикла — блокировки со стороны записи нет (F2, правило 10); `last_save`: `stat_lock` с обеих сторон, писатель держит её вложенной в `checkpoint_lock`; ключ: формат checkpoint |
-| `gpu`, `chunk_iters`, `iter_cost`, `last_iter_time` | gpu.h | — (однопоточная настройка, поток цикла) |
+| `det` (курсоры, ключ поиска, `last_save`) | detsearch.h | курсоры (`next`, `s1_next`, `cursor`, `backfill_base`, `backfill_end`) и `last_save`: `stat_lock` с обеих сторон — чтения и записи (F2 закрыта; `checkpoint_save` держит `stat_lock` вложенной в `checkpoint_lock`); ключ, `start`, `end`, `has_end`: неизменны после старта |
+| `ComputeBackend` / `ComputeContext` (дескрипторы, `chunk_iters`, `iter_cost`, `last_iter_time`) | backend.h / backend_opencl.c | — (без глобальных переменных на устройство; однопоточная настройка, поток цикла) |
 | счётчики, `hit_files[]`, `hit_lock`, `stat_lock` | stats.h | `stat_lock` |
 | кольцо `recent_hits` (`StatusHit ring[8]`, `ring_n`; каждая запись несёт `files_truncated` и `files_path_truncated`) | status.c | `stat_lock` (публикуется `handle_hit` внутри его существующих секций, только детерминированный режим; выносится `snap_fill`) |
 | состояние control (нормализованный локальный путь + флаг инициализации) | control.c | без блокировок: пишет `control_init()` до поиска, читает `control_poll()` только из главного поискового цикла (врезка Stage 8) |
 | состояние snapshot `run.lock` (cleanup-путь + флаг written) | runlock.c | без блокировок: `runlock_init()` пишет snapshot из `main.c` до поиска (только реальные поиски, после GPU-блокировки и папки задания); `save_all_and_report()` удаляет его внутри тел, сериализованных `finish_lock` + `g_finished`, включая callback-контекст закрытия консоли Windows |
-| `g_stop`, `g_finished` | platform.h | семантика обработчика сигналов |
+| `g_stop`, `g_ctrl_stop`, `g_finished` | platform.h | семантика обработчика сигналов / управления |
+| `g_sched` (кольца, `ton_fifo`, `stop_alloc`, `exhausted`) | scheduler.h / main.c | `sched_lock` (`GV_LOCK_SCHED`); `sched_lock -> stat_lock` |
+| `g_feeder_pool`, `g_workers[]` | worker_pool.h / main.c | внутренний мьютекс пула / `stat_lock` для ошибок и `phrases` |
 | `checkpoint_lock`, буферы checkpoint | checkpoint.h | `checkpoint_lock` |
 | `finish_lock`, `g_stop_path` | hits.h | `finish_lock` |
 | `survivors[]`, `n_surv` | search.h | только главный цикл |
@@ -175,7 +188,7 @@ GPU-блокировка не входит во внутрипроцессный
 идентичности устройства) — единственная OpenCL-работа до блокировки. Её нужно взять после
 перечисления и выбора `--device`, но до любого из следующего: создание папки задания,
 `<job>/run.lock`, начальный `status.json`, создание контекста OpenCL, сборка ядер или любой
-использующий устройство вызов GPU. Поэтому `gpulock.c` не должен зависеть от `gpu.c`, `hits.c`,
+использующий устройство вызов GPU. Поэтому `gpulock.c` не должен зависеть от `backend_opencl.c`, `hits.c`,
 `checkpoint.c` или `status.c`. На Windows каждый путь, который открывает C, должен быть ASCII;
 `gpulock` отвергает не-ASCII корень или путь блокировки до открытия файла, а остальные модули
 применяют то же правило в своих точках открытия/создания (полная матрица — в `docs/ui.md`, раздел
@@ -223,6 +236,7 @@ GPU-блокировка не входит во внутрипроцессный
 ```text
 hit_lock        -> stat_lock
 checkpoint_lock -> stat_lock
+sched_lock      -> stat_lock
 finish_lock     -> checkpoint_lock -> stat_lock
 status_lock     (отдельная; только после отпускания stat_lock)
 ```
@@ -231,7 +245,7 @@ status_lock     (отдельная; только после отпускани�
 существующий путь `save_all_and_report()`. Никакая другая блокировка в эту цепочку не добавляется.
 
 1. `stat_lock` — самая внутренняя блокировка. Никогда не берите `hit_lock`, `checkpoint_lock`,
-   `finish_lock` или `status_lock`, держа её.
+   `finish_lock`, `sched_lock` или `status_lock`, держа её.
 2. Под `stat_lock` можно только читать/писать поля и делать `memcpy` структур без указателей
    (кольцо последних хитов). Нельзя форматировать JSON, вызывать `printf`/`snprintf`, выделять
    память (`malloc`/`realloc`), обращаться к диску или сети, вызывать `checkpoint_save()`.
@@ -259,18 +273,17 @@ status_lock     (отдельная; только после отпускани�
    новый код; изменение этих мест требует полного GPU-набора.
 9. GPU-блокировка файла вне этих правил: она берётся один раз до появления задания, удерживается
    весь процесс, никогда не берётся, пока удерживается `hit_lock`, `stat_lock`, `checkpoint_lock`,
-   `finish_lock` или `status_lock`, и освобождается только закрытием хэндла. `GV_LOCK_DEBUG` её не
+   `finish_lock`, `sched_lock` или `status_lock`, и освобождается только закрытием хэндла. `GV_LOCK_DEBUG` её не
    отслеживает. Процесс удерживает GPU-блокировку, пока запускает верификатор; ребёнок не должен
    наследовать хэндл блокировки (не наследуемый на Windows, `O_CLOEXEC` на Linux).
-10. Известная существовавшая ранее гонка (F2, открытое обязательство, **не исправлена**): поток
-    обработчика закрытия консоли Windows выполняет `save_all_and_report()` -> `checkpoint_save()` ->
-    `capture_view()` и читает `det.next`/`det.s1_next` из своего потока, пока главный цикл их пишет;
-    согласно модели памяти C этот доступ из потока обработчика не синхронизирован, и у курсоров нет
-    блокировки со стороны записи. Разграничение: `status_finalize()` строит терминальную запись из
-    retained-снимка и не перечитывает живые курсоры из потока обработчика; `checkpoint_save()` ->
-    `capture_view()` по-прежнему читает курсоры из другого потока. Stage 3 не устранил F2 в целом.
-    `save_all_and_report_status()` пропускает `status_refresh_snapshot()` при `in_handler != 0`,
-    поэтому путь обработчика не читает живые курсоры для статуса; никогда не считать F2 исправленной.
+10. Ранее известная гонка F2 (**исправлена в PR 0.3**): `det.next`, `det.s1_next`, `det.cursor`,
+    `det.backfill_base` и `det.backfill_end` теперь читаются и пишутся под `stat_lock`
+    (`det_alloc`, `det_commit`, `det_commit_s1`, `checkpoint.c:capture_view`, `status.c:snap_fill`,
+    `hits.c:write_stop_file`, а также чтения цикла и прогресса в `main.c`), оставляя `stat_lock`
+    строго самой внутренней (`checkpoint_lock -> stat_lock`). `det_commit`/`det_commit_s1`
+    отпускают `stat_lock` до вызова `checkpoint_save()`. `save_all_and_report_status()` по-прежнему
+    пропускает `status_refresh_snapshot()` при `in_handler != 0`, чтобы путь обработчика строил
+    терминальный статус из retained-снимка.
 
 ## Владение состоянием Control Center (PR 2)
 
@@ -293,8 +306,10 @@ OS-блокировка, а не метаданные блокировки. Уп
 
 ## Контракты
 
-**search <-> verifier (поток процесса).** Поиск запускает `<root>/verify-go/w5addr` (MSYS2 bash на
-Windows) и подаёт JSON-строки в stdin:
+**search <-> verifier (поток процесса).** Поиск запускает `<root>/verify-go/w5addr` напрямую
+(`CreateProcessA` с `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` на Windows — без bash MSYS2 и без shell;
+`posix_spawn()` с `FD_CLOEXEC` на POSIX — без `fork()` и без shell), подаёт JSON-строки в stdin
+и читает JSON-ответ напрямую из stdout без создания временного файла:
 
 ```text
 in:  {"words": "<phrase>", "mode"?: "w5"|"tg", "net"?: "mainnet"|"testnet"}
@@ -317,7 +332,7 @@ out: {"uq","eq","pub","as","tonValid","bip39Valid"}          (w5)
 
 **Формат checkpoint "gramvanity-checkpoint" v1** (обычный UTF-8-текст, по одному
 `ключ = значение` на строку, секции `[target]`, перечисления значений в комментариях в конце строк):
-глобальные скаляры (`format`, `version`, `mode`, `bounceable`, `net`, `job_dir`,
+глобальные скаляры (`format`, `version`, `mode`, `bounceable` или `form = both` при поиске сразу по UQ/EQ или 0Q/kQ, `net`, `job_dir`,
 `start`/`next`/`s1_next`/`end`, `done`/`unique_hits`/`verified`, `key`), затем для каждой цели
 `{name, label, out, count, hits, ignore_case, match, all_patterns, пары suffix/suffix_hits и
 prefix/prefix_hits}`. Последняя значащая строка — `checksum = <hex>`: SHA-256 над всеми остальными
@@ -353,7 +368,7 @@ prefix/prefix_hits}`. Последняя значащая строка — `chec
    остаётся ограниченным сквозными enum и константами.
 4. **`die()` имеет `__attribute__((noreturn))`** — при разделении он стал межмодульным вызовом, и
    аннотация сохраняет и взгляд оптимизатора, и паритет предупреждений со сборкой монолита.
-5. Буферы фиксированного размера (`cmd[4400]`, `hit_files[64][300]`, 4 KB буферы путей) намеренно
+5. Буферы фиксированного размера (`exe[4400]`, `hit_files[64][300]`, 4 KB буферы путей) намеренно
    оставлены как есть: изменение их размера меняет поведение при ошибках; здесь они
    задокументированы как известные ограничения (`hit_files` ограничивает список файлов
    stop-отчёта 64 на сессию).
@@ -361,8 +376,8 @@ prefix/prefix_hits}`. Последняя значащая строка — `chec
 ## Проверка
 
 - `make -C opencl` — чистая сборка, без новых предупреждений (gcc -Wall -Wextra).
-- `opencl/gramvanity --selftest-det` — все детерминированные проверки проходят (246 проверок в
-  текущей сборке; также в CI, GPU не нужен).
+- `opencl/gramvanity --selftest-det` — все детерминированные проверки проходят (400+ проверок в
+  текущей сборке; запускается в CI на Linux x64/arm64 и Windows, включая `DEBUG_LOCKS=1`, GPU не нужен).
 - `sh opencl/tests/test_det.sh` — набор сквозных проверок на GPU (26 именованных секций включая
   T14 плюс завершающие проверки T13; число проверок растёт вместе с набором и здесь не фиксируется). Он
   фиксирует `GRAMVANITY_LANG=en`, потому что проверки сравнивают английский вывод.

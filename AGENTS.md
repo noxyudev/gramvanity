@@ -172,7 +172,7 @@ Minimum after changes to C/OpenCL:
 .\\opencl\\gramvanity.exe --selftest-det
 ```
 
-`--selftest-det` needs no GPU (246 deterministic assertions in the current build), but it does not
+`--selftest-det` needs no GPU (400+ deterministic assertions in the current build), but it does not
 replace a check of the GPU path.
 
 After changes to the Go verifier:
@@ -201,9 +201,9 @@ assertion count grows with the suite, and the run takes about 7 minutes). Run it
 the root or from `opencl/`: the script changes to the right directory itself and uses temporary
 folders. Without a GPU this suite cannot run — state that explicitly in the final report.
 
-CI (`.github/workflows/ci.yml`) builds Linux and Windows, runs `--selftest-det` on Linux,
-`go vet`/`go test`, and the bilingual pair check. The GPU suite stays a local check. Do not break this
-contract.
+CI (`.github/workflows/ci.yml`) builds Linux (x64 & arm64) and Windows, runs `--selftest-det`
+(including `DEBUG_LOCKS=1`), a CPU+`w5addr` smoke test, `go vet`/`go test -race`, and the bilingual
+pair check. The GPU suite stays a local check. Do not break this contract.
 
 If the self-test reports `SELF-TEST FAILED`, do not search on that device until the cause is clear. A
 successful build does not prove that the computation is correct.
@@ -219,5 +219,10 @@ successful build does not prove that the computation is correct.
 - Do not start a long search for verification; use `--bench`, bounded `--tries` and
   `--selftest-det`.
 - For changes in `opencl/`, also follow `opencl/AGENTS.md`.
+- After implementing a task or PR, invoke an independent subagent for a code audit: give it the
+  original task text without sharing your own opinion or conclusions, and ask it to inspect the
+  changed code together with all interacting or potentially affected modules. Reach a shared
+  decision with the auditor on the findings before applying fixes, and then implement and verify
+  the agreed edits.
 - In the final message, list the changed files, the commands you ran, the test results and any
   remaining problems.
