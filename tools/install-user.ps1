@@ -39,6 +39,8 @@ param(
     [string]$Version = "",
     [string]$InstallDir = "",
     [string]$Lang = "",
+    [switch]$AutoDeps,
+    [switch]$NoDeps,
     [switch]$DryRun
 )
 
@@ -104,6 +106,12 @@ function Resolve-InstallDir([string]$Raw) {
              "Нельзя устанавливать в корень диска ('$full'). Выберите вложенную папку."
     }
     if ($full.Length -gt 3 -and $full.EndsWith('\')) { $full = $full.TrimEnd('\') }
+    # EN: Fail-closed printable-ASCII check (matches opencl/gramvanity path policy).
+    # RU: Fail-closed проверка печатного ASCII (совпадает с политикой путей opencl/gramvanity).
+    if ($full -match '[^\x20-\x7E]') {
+        fail "The install folder must contain only ASCII characters: '$full'. Choose an ASCII path such as C:\gramvanity." `
+             "Папка установки должна содержать только ASCII-символы: '$full'. Выберите ASCII-путь, например C:\gramvanity."
+    }
     return $full
 }
 
@@ -158,6 +166,10 @@ if ($OsArch -ne 'X64') {
 # RU: 2. Куда устанавливать: -InstallDir <путь> или интерактивный запрос. Молчаливого значения по
 # RU:    умолчанию больше нет: папка всегда выбирается явно, и до её определения ничего не
 # RU:    скачивается. В dry run запроса нет - в плане сказано, что папка будет запрошена.
+if ($AutoDeps -and $NoDeps) {
+    fail "-AutoDeps and -NoDeps are mutually exclusive." "-AutoDeps и -NoDeps нельзя указывать одновременно."
+}
+
 $target = ''
 if ($InstallDir) {
     $target = Resolve-InstallDir $InstallDir
@@ -280,6 +292,13 @@ try {
                  "Архив неполный: '$f' отсутствует или пуст."
         }
     }
+    $unpackUi = Join-Path $unpack 'ui\gramvanity-ui.exe'
+    if (Test-Path $unpackUi) {
+        if ((Get-Item $unpackUi).Length -eq 0) {
+            fail "The archive is incomplete: 'ui/gramvanity-ui.exe' is empty." `
+                 "Архив неполный: 'ui/gramvanity-ui.exe' пуст."
+        }
+    }
     say ("Archive structure verified.") ("Структура архива проверена.")
 
     # EN: 7. Install into the target directory. Only program files are copied; an existing
@@ -383,27 +402,49 @@ if ($st.ExitCode -ne 0) {
     say ('Self-test: OK') ('Самотест: OK')
 }
 
-# EN: 8b. List the OpenCL devices; the program exits 0 even without a GPU and prints a note.
-# RU: 8b. Список устройств OpenCL; программа выходит с кодом 0 даже без GPU и печатает пометку.
-# EN: --lang en pins the message language so the readiness check below matches the wording even
-# RU: --lang en фиксирует язык сообщений, чтобы проверка готовности ниже совпадала с формулировкой
-# EN:    when the user's environment sets GRAMVANITY_LANG=ru.
-# RU:    даже если в окружении пользователя задан GRAMVANITY_LANG=ru.
+# EN: 8b. List compute devices; parse --list-devices --json so the Host CPU entry never makes
+# EN:     a GPU-less machine falsely report "GPU: ready".
+# RU: 8b. Список вычислительных устройств; разбираем --list-devices --json, чтобы Host CPU не
+# RU:     давал ложный вердикт "GPU: готов" на машине без видеокарты.
 say ''
 say ('-- list-devices --') ('-- list-devices --')
 $ld = Run-Tool $exe @('--list-devices', '--lang', 'en')
 if ($ld.Out) { Write-Host $ld.Out.TrimEnd() }
 if ($ld.Err) { Write-Host $ld.Err.TrimEnd() }
-$gpuOk = ($ld.ExitCode -eq 0) -and ($ld.Out -notmatch 'no OpenCL GPU found')
+$ldj = Run-Tool $exe @('--list-devices', '--json')
+$gpuOk = $false
+if ($ldj.ExitCode -eq 0 -and $ldj.Out) {
+    try {
+        $parsed = $ldj.Out | ConvertFrom-Json
+        foreach ($d in $parsed.devices) {
+            if (@('dgpu', 'igpu') -contains $d.type) { $gpuOk = $true; break }
+        }
+    } catch {
+        $gpuOk = $false
+    }
+}
 
 if (-not $gpuOk) {
-    # EN: 9. GPU not ready: the driver is the user's job, we only explain what to install.
-    # RU: 9. GPU не готов: драйвер ставит пользователь сам, мы лишь объясняем, что установить.
-    warn "No OpenCL GPU was found. The program is installed, but the search needs a GPU driver with OpenCL support:" `
-         "GPU с OpenCL не найден. Программа установлена, но поиску нужен драйвер GPU с поддержкой OpenCL:"
-    say '  NVIDIA: install or update the driver from https://www.nvidia.com/drivers (OpenCL is included).'
-    say '  AMD:    install the driver from https://www.amd.com/support (Adrenalin includes OpenCL).'
-    say '  Intel:  install the graphics driver for your iGPU/dGPU from https://www.intel.com/download-center.'
+    # EN: 9. GPU not ready: run read-only advisor if bundled, never trigger hidden UAC/driver installs.
+    # RU: 9. GPU не готов: запускаем советник только на чтение (без скрытого UAC/установки драйверов).
+    warn "No GPU (CUDA/OpenCL) was found. The program is installed and CPU search works, but GPU search needs a GPU driver:" `
+         "GPU (CUDA/OpenCL) не найден. Программа установлена и поиск на CPU работает, но для GPU нужен драйвер видеокарты:"
+    $depsScript = Join-Path $target 'tools\install-deps.ps1'
+    if (Test-Path $depsScript) {
+        try {
+            $depParams = @{ ExePath = $exe; Lang = $Lang }
+            if ($AutoDeps) { $depParams.AutoDeps = $true }
+            if ($NoDeps) { $depParams.NoDeps = $true }
+            & $depsScript @depParams
+        } catch {
+            warn "install-deps.ps1 failed: $($_.Exception.Message)" `
+                 "Ошибка при запуске install-deps.ps1: $($_.Exception.Message)"
+        }
+    } else {
+        say '  NVIDIA: install or update the driver from https://www.nvidia.com/drivers (OpenCL is included).'
+        say '  AMD:    install the driver from https://www.amd.com/support (Adrenalin includes OpenCL).'
+        say '  Intel:  install the graphics driver for your iGPU/dGPU from https://www.intel.com/download-center.'
+    }
     say ("  After installing the driver, run: & '$exe' --list-devices") `
         ("  После установки драйвера выполните: & '$exe' --list-devices")
 }

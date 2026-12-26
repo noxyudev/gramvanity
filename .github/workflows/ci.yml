@@ -21,6 +21,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
           - os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
@@ -47,9 +48,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ocl-icd-opencl-dev
 
-      - name: Build the search (Linux)
+      - name: Build and test with DEBUG_LOCKS=1 (Linux)
         if: runner.os == 'Linux'
-        run: make -C opencl
+        run: |
+          make -C opencl clean
+          make -C opencl DEBUG_LOCKS=1
+          opencl/gramvanity --selftest-det
+          make -C opencl clean
+          make -C opencl
 
       - uses: msys2/setup-msys2@v2
         if: runner.os == 'Windows'
@@ -61,43 +67,67 @@ jobs:
             make
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-opencl-headers
-            mingw-w64-ucrt-x86_64-opencl-icd
 
-      - name: Build the search (Windows)
+      - name: Build and test with DEBUG_LOCKS=1 (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
-        run: cd opencl && make
+        run: |
+          cd opencl
+          make clean
+          make DEBUG_LOCKS=1
+          ./gramvanity.exe --selftest-det
+          make clean
+          make
 
-      - name: Deterministic-search unit tests (no GPU needed)
+      - name: Deterministic-search unit tests (Linux)
         if: runner.os == 'Linux'
         run: opencl/gramvanity --selftest-det
 
+      - name: Deterministic-search unit tests (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: ./opencl/gramvanity.exe --selftest-det
+
       # ---------------------------------------------------------------- Go verifier & UI sidecar
 
-      - name: Vet and test the verifier and UI sidecar (Linux)
+      - name: Vet, test and build verifier + UI sidecar (Linux)
         if: runner.os == 'Linux'
         run: |
           go vet ./verify-go ./ui/...
           go test -count=1 ./verify-go
           go test -race -count=1 ./ui/...
+          CGO_ENABLED=0 go build -trimpath -o verify-go/w5addr ./verify-go
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ui/gramvanity-ui ./ui/cmd/gramvanity-ui
+          ./ui/gramvanity-ui --version
 
-      - name: Vet and test the verifier and UI sidecar (Windows)
+      - name: Vet, test and build verifier + UI sidecar (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
           go vet ./verify-go ./ui/...
           go test -count=1 ./verify-go
           CGO_ENABLED=1 go test -race -count=1 ./ui/...
-
-      - name: Build the UI sidecar (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ui/gramvanity-ui ./ui/cmd/gramvanity-ui
-          ./ui/gramvanity-ui --version
-
-      - name: Build the UI sidecar (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
+          CGO_ENABLED=0 go build -trimpath -o verify-go/w5addr.exe ./verify-go
           CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ui/gramvanity-ui.exe ./ui/cmd/gramvanity-ui
           ./ui/gramvanity-ui.exe --version
+
+      - name: CPU search + w5addr verifier smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          smoke_dir="$(mktemp -d)"
+          smoke_out="$(./opencl/gramvanity --backend cpu --mode bip39-12 --tries 1024 --suffix A,B --verify --out "$smoke_dir" 2>&1)"
+          printf '%s\n' "$smoke_out"
+          rm -rf "$smoke_dir"
+          printf '%s\n' "$smoke_out" | grep -q 'tonutils-go OK'
+          ! printf '%s\n' "$smoke_out" | grep -q 'UNVERIFIED'
+
+      - name: CPU search + w5addr verifier smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          smoke_dir="$(mktemp -d)"
+          smoke_out="$(./opencl/gramvanity.exe --backend cpu --mode bip39-12 --tries 1024 --suffix A,B --verify --out "$smoke_dir" 2>&1)"
+          printf '%s\n' "$smoke_out"
+          rm -rf "$smoke_dir"
+          printf '%s\n' "$smoke_out" | grep -q 'tonutils-go OK'
+          ! printf '%s\n' "$smoke_out" | grep -q 'UNVERIFIED'

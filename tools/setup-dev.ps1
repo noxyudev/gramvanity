@@ -233,7 +233,29 @@ if (-not $goSessionExe) {
         try {
             New-Item -ItemType Directory -Path $tmp | Out-Null
             $zipPath = Join-Path $tmp 'go.zip'
-            Invoke-WebRequest -Uri "https://go.dev/dl/$goZipVersion.windows-amd64.zip" -OutFile $zipPath -UseBasicParsing
+            $goFileName = "$goZipVersion.windows-amd64.zip"
+            Invoke-WebRequest -Uri "https://go.dev/dl/$goFileName" -OutFile $zipPath -UseBasicParsing
+            # EN: Verify SHA-256 against official go.dev metadata before unpacking.
+            # RU: Проверяем SHA-256 по официальным метаданным go.dev до распаковки.
+            $dlMeta = Invoke-RestMethod -Uri 'https://go.dev/dl/?mode=json&include=all' -UseBasicParsing
+            $expectedSha = ''
+            foreach ($rel in $dlMeta) {
+                foreach ($f in $rel.files) {
+                    if ($f.filename -eq $goFileName -and $f.sha256) {
+                        $expectedSha = ([string]$f.sha256).ToLower()
+                        break
+                    }
+                }
+                if ($expectedSha) { break }
+            }
+            if ($expectedSha -notmatch '^[0-9a-f]{64}$') {
+                throw "Could not find SHA-256 for $goFileName in go.dev metadata"
+            }
+            $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+            if ($actualSha -ne $expectedSha) {
+                throw "SHA-256 mismatch for ${goFileName}: expected $expectedSha, got $actualSha"
+            }
+            say ("go: SHA-256 verified ($actualSha).") ("go: SHA-256 проверен ($actualSha).")
             say ("go: unpacking into $goPortableDir ...") ("go: распаковываем в $goPortableDir ...")
             New-Item -ItemType Directory -Force -Path $goPortableDir | Out-Null
             Expand-Archive -Path $zipPath -DestinationPath $goPortableDir -Force

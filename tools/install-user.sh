@@ -11,7 +11,7 @@
 # RU: (обновление заменяет только программные файлы).
 #
 # Usage / Использование:
-#   install-user.sh [--install-dir PATH] [--version vX.Y.Z] [--lang en|ru] [--dry-run] [--help]
+#   install-user.sh [--install-dir PATH] [--version vX.Y.Z] [--lang en|ru] [--auto-deps] [--no-deps] [--dry-run] [--help]
 #
 # EN: Quick variant (installs the latest release):
 # RU: Быстрый вариант (ставит последний релиз):
@@ -46,11 +46,13 @@ usage() {
     if [ "$LANG_CODE" = "ru" ]; then
         cat <<'EOF'
 Использование:
-  install-user.sh [--install-dir ПУТЬ] [--version vX.Y.Z] [--lang en|ru] [--dry-run] [--help]
+  install-user.sh [--install-dir ПУТЬ] [--version vX.Y.Z] [--lang en|ru] [--auto-deps] [--no-deps] [--dry-run] [--help]
 
   --install-dir ПУТЬ  папка установки (иначе установщик запросит её у вас)
   --version vX.Y.Z    установить конкретный релиз (по умолчанию - последний стабильный)
   --lang en|ru        язык сообщений (по умолчанию: GRAMVANITY_LANG, затем en)
+  --auto-deps         установить недостающие user-space пакеты OpenCL без запроса
+  --no-deps           пропустить шаг установки user-space пакетов OpenCL
   --dry-run           показать план действий, ничего не скачивая и не устанавливая
   --help              показать эту справку
 
@@ -60,11 +62,13 @@ EOF
     else
         cat <<'EOF'
 Usage:
-  install-user.sh [--install-dir PATH] [--version vX.Y.Z] [--lang en|ru] [--dry-run] [--help]
+  install-user.sh [--install-dir PATH] [--version vX.Y.Z] [--lang en|ru] [--auto-deps] [--no-deps] [--dry-run] [--help]
 
   --install-dir PATH  the installation folder (otherwise the installer asks for it)
   --version vX.Y.Z    install a specific release (default: the latest stable one)
   --lang en|ru        message language (default: GRAMVANITY_LANG, then en)
+  --auto-deps         install missing user-space OpenCL packages without prompting
+  --no-deps           skip the user-space OpenCL package step
   --dry-run           print the plan without downloading or installing anything
   --help              show this help
 
@@ -79,6 +83,9 @@ EOF
 
 VERSION_TAG=''
 INSTALL_DIR=''
+AUTO_DEPS=0
+NO_DEPS=0
+DRY_RUN=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --install-dir)
@@ -94,12 +101,18 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || fail "Option --lang requires a value (en or ru)." "Опция --lang требует значение (en или ru)."
             LANG_CODE="$2"; shift ;;
         --lang=*) LANG_CODE="${1#*=}" ;;
+        --auto-deps) AUTO_DEPS=1 ;;
+        --no-deps) NO_DEPS=1 ;;
         --dry-run) DRY_RUN=1 ;;
         -h|--help) usage; exit 0 ;;
         *) fail "Unknown argument: $1 (see --help)" "Неизвестный аргумент: $1 (см. --help)" ;;
     esac
     shift
 done
+
+if [ "$AUTO_DEPS" -eq 1 ] && [ "$NO_DEPS" -eq 1 ]; then
+    fail "--auto-deps and --no-deps are mutually exclusive." "--auto-deps и --no-deps нельзя указывать одновременно."
+fi
 
 case "$LANG_CODE" in
     en|ru) ;;
@@ -108,22 +121,18 @@ esac
 
 # ---------------------------------------------------------------- checks
 
-# EN: 1. OS and architecture. Only x86_64 archives are published on GitHub Releases for now;
-# RU: 1. ОС и архитектура. На GitHub Releases публикуются только архивы x86_64; arm64 ещё
-# EN:    arm64 has no archive yet, so it gets an explicit message instead of a broken install.
-# RU:    нет, поэтому вместо сломанной установки - понятное сообщение.
+# EN: 1. OS and architecture. Release archives are built for Linux x86_64 and arm64.
+# RU: 1. ОС и архитектура. Архивы релизов собираются для Linux x86_64 и arm64.
 case "$(uname -s)" in
     Linux) ;;
     *) fail "This installer is for Linux; this shell reports $(uname -s). On Windows use tools/install-user.ps1." \
             "Этот установщик - для Linux; оболочка сообщает $(uname -s). В Windows используйте tools/install-user.ps1." ;;
 esac
 case "$(uname -m)" in
-    x86_64) ;;
-    aarch64|arm64)
-        fail "Linux arm64 is supported by the program, but no arm64 release archive is published yet. Build from source (see the README) or use an x86_64 machine." \
-             "Linux arm64 программой поддерживается, но архив релиза для arm64 пока не публикуется. Соберите из исходников (см. README) или используйте машину x86_64." ;;
-    *) fail "Unsupported architecture: $(uname -m). The release archives are built for x86_64." \
-           "Неподдерживаемая архитектура: $(uname -m). Архивы релизов собираются для x86_64." ;;
+    x86_64) ARCH_ASSET='linux-x64' ;;
+    aarch64|arm64) ARCH_ASSET='linux-arm64' ;;
+    *) fail "Unsupported architecture: $(uname -m). The release archives are built for x86_64 and arm64." \
+           "Неподдерживаемая архитектура: $(uname -m). Архивы релизов собираются для x86_64 и arm64." ;;
 esac
 
 # EN: a downloader: curl (preferred, matches the documented command) or wget.
@@ -168,6 +177,12 @@ resolve_install_dir() {
         "$HOME") fail "Refusing to install into the home directory itself ($HOME). Choose a subfolder, for example $HOME/gramvanity." \
                       "Нельзя устанавливать в сам домашний каталог ($HOME). Выберите вложенную папку, например $HOME/gramvanity." ;;
     esac
+    # EN: Fail-closed ASCII check (matches opencl/gramvanity and install-user.ps1 path policy).
+    # RU: Fail-closed проверка ASCII (совпадает с политикой путей opencl/gramvanity и install-user.ps1).
+    if printf '%s' "$p" | LC_ALL=C grep -q '[^ -~]'; then
+        fail "The install folder must contain only ASCII characters: '$p'. Choose an ASCII path such as $HOME/gramvanity." \
+             "Папка установки должна содержать только ASCII-символы: '$p'. Выберите ASCII-путь, например $HOME/gramvanity."
+    fi
     printf '%s' "$p"
 }
 
@@ -261,7 +276,7 @@ else
     say "Latest release: $VERSION_TAG" "Последний релиз: $VERSION_TAG"
 fi
 
-ASSET="gramvanity-$VERSION_TAG-linux-x64"
+ASSET="gramvanity-$VERSION_TAG-$ARCH_ASSET"
 ARCHIVE_URL="$RELEASE_BASE/$VERSION_TAG/$ASSET.tar.gz"
 
 if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -298,11 +313,10 @@ fetch "$ARCHIVE_URL.sha256" "$TMPDIR_INSTALL/$ASSET.tar.gz.sha256" \
 
 # EN: 5. Verify SHA-256 before unpacking.
 # RU: 5. Проверяем SHA-256 до распаковки.
-EXPECTED=$(awk 'NR==1 {print $1}' "$TMPDIR_INSTALL/$ASSET.tar.gz.sha256")
-case "$EXPECTED" in
-    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
-    *) fail "The checksum file is malformed; refusing to install." "Файл контрольной суммы повреждён; установка прервана." ;;
-esac
+EXPECTED=$(awk 'NR==1 {print $1}' "$TMPDIR_INSTALL/$ASSET.tar.gz.sha256" | tr 'A-F' 'a-f')
+if ! printf '%s\n' "$EXPECTED" | grep -qE '^[0-9a-f]{64}$'; then
+    fail "The checksum file is malformed; refusing to install." "Файл контрольной суммы повреждён; установка прервана."
+fi
 ACTUAL=$(sha256sum "$TMPDIR_INSTALL/$ASSET.tar.gz" | awk '{print $1}')
 if [ "$ACTUAL" != "$EXPECTED" ]; then
     fail "SHA-256 mismatch: expected $EXPECTED, got $ACTUAL. The download is corrupt - retry; if it repeats, report it in the project channel." \
@@ -322,6 +336,11 @@ for f in opencl/gramvanity verify-go/w5addr docs/tg-wallet.md tools/uninstall.sh
 done
 [ -x "$TMPDIR_INSTALL/unpack/opencl/gramvanity" ] || fail "opencl/gramvanity is not executable." "opencl/gramvanity не является исполняемым."
 [ -x "$TMPDIR_INSTALL/unpack/verify-go/w5addr" ] || fail "verify-go/w5addr is not executable." "verify-go/w5addr не является исполняемым."
+if [ -e "$TMPDIR_INSTALL/unpack/ui/gramvanity-ui" ]; then
+    [ -s "$TMPDIR_INSTALL/unpack/ui/gramvanity-ui" ] && [ -x "$TMPDIR_INSTALL/unpack/ui/gramvanity-ui" ] \
+        || fail "ui/gramvanity-ui in the archive is empty or not executable." \
+                "ui/gramvanity-ui в архиве пуст или не является исполняемым."
+fi
 say "Archive structure verified." "Структура архива проверена."
 
 # EN: 7. Install into the target directory. Only program files are copied; an existing results/
@@ -394,14 +413,10 @@ else
     fi
 fi
 
-# EN: 8b. List the OpenCL devices; the program exits 0 even without a GPU and prints a note.
-# EN: --lang en pins the message language so the readiness check below matches the wording even
-# EN:    when the user's environment sets GRAMVANITY_LANG=ru. The exit code is part of the verdict:
-# EN:    a binary that cannot even start (missing libOpenCL.so.1) is never "ready".
-# RU: 8b. Список устройств OpenCL; программа выходит с кодом 0 даже без GPU и печатает пометку.
-# RU: --lang en фиксирует язык сообщений, чтобы проверка готовности ниже совпадала с формулировкой
-# RU:    даже если в окружении пользователя задан GRAMVANITY_LANG=ru. Код возврата - часть вердикта:
-# RU:    бинарник, который вообще не стартует (нет libOpenCL.so.1), никогда не считается "готовым".
+# EN: 8b. List compute devices; parse --list-devices --json so the Host CPU entry never makes
+# EN:     a GPU-less machine falsely report "GPU: ready".
+# RU: 8b. Список вычислительных устройств; разбираем --list-devices --json, чтобы Host CPU не
+# RU:     давал ложный вердикт "GPU: готов" на машине без видеокарты.
 say ''
 say '-- list-devices --' '-- list-devices --'
 LIST_RC=0
@@ -410,37 +425,56 @@ if [ -n "$LIST_OUT" ]; then
     printf '%s\n' "$LIST_OUT"
 fi
 GPU_OK=0
-if [ "$LIST_RC" -eq 0 ]; then
-    printf '%s\n' "$LIST_OUT" | grep -qi 'no OpenCL GPU found' || GPU_OK=1
+JSON_RC=0
+LIST_JSON=$("$EXE" --list-devices --json 2>/dev/null) || JSON_RC=$?
+if [ "$JSON_RC" -eq 0 ] && [ -n "$LIST_JSON" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        if printf '%s' "$LIST_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(x.get("type") in ("dgpu","igpu") for x in d.get("devices",[])) else 1)' 2>/dev/null; then
+            GPU_OK=1
+        fi
+    elif printf '%s' "$LIST_JSON" | grep -qE '"type"[[:space:]]*:[[:space:]]*"(dgpu|igpu)"'; then
+        GPU_OK=1
+    fi
 fi
 
 if [ "$GPU_OK" -eq 0 ]; then
-    # EN: 9. GPU not ready: the driver is the user's job, we only explain what to install.
-    # RU: 9. GPU не готов: драйвер ставит пользователь сам, мы лишь объясняем, что установить.
-    warn "No OpenCL GPU was found. The program is installed, but the search needs a GPU driver with OpenCL support:" \
-         "GPU с OpenCL не найден. Программа установлена, но поиску нужен драйвер GPU с поддержкой OpenCL:"
-    if [ "$LIST_RC" -ne 0 ] && printf '%s\n' "$LIST_OUT" | grep -qi 'error while loading shared libraries'; then
-        say '  The binary could not even start: the OpenCL ICD loader library is missing (that is the' \
-            '  Бинарник вообще не стартует: отсутствует библиотека-загрузчик OpenCL (это и есть'
-        say '  "error while loading shared libraries: libOpenCL.so.1" printed above).' \
-            '  ошибка "error while loading shared libraries: libOpenCL.so.1" выше).'
-        say '  On Ubuntu/Debian: sudo apt install ocl-icd-libopencl1. The GPU ICD itself comes with the vendor driver.' \
-            '  В Ubuntu/Debian: sudo apt install ocl-icd-libopencl1. Сам ICD для GPU ставится с драйвером производителя.'
+    # EN: 9. GPU not ready: offer safe user-space OpenCL packages via install-deps.sh when present,
+    # EN:    never auto-installing kernel GPU drivers.
+    # RU: 9. GPU не готов: предлагаем безопасные user-space пакеты OpenCL через install-deps.sh,
+    # RU:    не устанавливая ядерные драйверы GPU автоматически.
+    warn "No GPU (CUDA/OpenCL) was found. The program is installed and CPU search works, but GPU search needs a GPU driver:" \
+         "GPU (CUDA/OpenCL) не найден. Программа установлена и поиск на CPU работает, но для GPU нужен драйвер видеокарты:"
+    if [ -f "$TARGET/tools/install-deps.sh" ]; then
+        set -- --exe "$EXE" --lang "$LANG_CODE"
+        [ "$AUTO_DEPS" -eq 1 ] && set -- "$@" --auto-deps
+        [ "$NO_DEPS" -eq 1 ] && set -- "$@" --no-deps
+        sh "$TARGET/tools/install-deps.sh" "$@" || true
+        # Re-check GPU availability after optional user-space ICD install.
+        LIST_JSON=$("$EXE" --list-devices --json 2>/dev/null) || LIST_JSON=''
+        if [ -n "$LIST_JSON" ]; then
+            if command -v python3 >/dev/null 2>&1; then
+                if printf '%s' "$LIST_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(x.get("type") in ("dgpu","igpu") for x in d.get("devices",[])) else 1)' 2>/dev/null; then
+                    GPU_OK=1
+                fi
+            elif printf '%s' "$LIST_JSON" | grep -qE '"type"[[:space:]]*:[[:space:]]*"(dgpu|igpu)"'; then
+                GPU_OK=1
+            fi
+        fi
     fi
-    say '  NVIDIA: the proprietary driver already includes OpenCL (https://www.nvidia.com/drivers).'
-    say '  AMD:    ROCm OpenCL or the Mesa stack (https://rocm.docs.amd.com).'
-    say '  Intel:  the intel-opencl-icd package (https://github.com/intel/compute-runtime).'
-    if command -v apt-get >/dev/null 2>&1; then
+    if [ "$GPU_OK" -eq 0 ]; then
+        if [ "$LIST_RC" -ne 0 ] && printf '%s\n' "$LIST_OUT" | grep -qi 'error while loading shared libraries'; then
+            say '  The binary could not even start: the OpenCL ICD loader library is missing.' \
+                '  Бинарник не смог стартовать: отсутствует библиотека-загрузчик OpenCL.'
+            say '  On Ubuntu/Debian: sudo apt install ocl-icd-libopencl1.' \
+                '  В Ubuntu/Debian: sudo apt install ocl-icd-libopencl1.'
+        fi
+        say '  NVIDIA: the proprietary driver already includes OpenCL (https://www.nvidia.com/drivers).'
+        say '  AMD:    ROCm OpenCL or the Mesa stack (https://rocm.docs.amd.com).'
+        say '  Intel:  the intel-opencl-icd package (https://github.com/intel/compute-runtime).'
         say ''
-        say '  On Ubuntu/Debian the OpenCL loader for CPU/llvmpipe can be installed by hand (this script does not run it):' \
-            '  В Ubuntu/Debian загрузчик OpenCL можно поставить вручную (этот скрипт этого не делает):'
-        say '    sudo apt install ocl-icd-libopencl1 clinfo'
-        say '  The GPU ICD itself comes with the vendor driver, not with apt.' \
-            '  Сам ICD для GPU ставится вместе с драйвером производителя, а не через apt.'
+        say "  After installing the driver, run: '$EXE' --list-devices" \
+            "  После установки драйвера выполните: '$EXE' --list-devices"
     fi
-    say ''
-    say "  After installing the driver, run: '$EXE' --list-devices" \
-        "  После установки драйвера выполните: '$EXE' --list-devices"
 fi
 
 # ---------------------------------------------------------------- summary

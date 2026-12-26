@@ -22,6 +22,9 @@ jobs:
           - os: ubuntu-latest
             platform: linux-x64
             exe: ""
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+            exe: ""
           - os: windows-latest
             platform: windows-x64
             exe: ".exe"
@@ -55,7 +58,6 @@ jobs:
             make
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-opencl-headers
-            mingw-w64-ucrt-x86_64-opencl-icd
 
       - name: Build the search (Windows)
         if: runner.os == 'Windows'
@@ -87,7 +89,8 @@ jobs:
           cp README.md CHANGELOG.md LICENSE NOTICE dist/
           cp docs/tg-wallet.md docs/ui.md dist/docs/
           cp tools/uninstall.sh dist/tools/uninstall.sh
-          chmod +x dist/opencl/gramvanity dist/verify-go/w5addr dist/ui/gramvanity-ui
+          cp tools/install-deps.sh dist/tools/install-deps.sh
+          chmod +x dist/opencl/gramvanity dist/verify-go/w5addr dist/ui/gramvanity-ui dist/tools/uninstall.sh dist/tools/install-deps.sh
           name="gramvanity-${{ github.ref_name }}-${{ matrix.platform }}"
           tar -czf "$name.tar.gz" -C dist .
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -104,6 +107,7 @@ jobs:
           Copy-Item docs/tg-wallet.md, docs/ui.md dist/docs/
           New-Item -ItemType Directory -Force dist/tools | Out-Null
           Copy-Item tools/uninstall.ps1 dist/tools/uninstall.ps1
+          Copy-Item tools/install-deps.ps1 dist/tools/install-deps.ps1
           $name = "gramvanity-${{ github.ref_name }}-${{ matrix.platform }}"
           Compress-Archive -Path dist/* -DestinationPath "$name.zip"
           (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" |
@@ -122,11 +126,12 @@ jobs:
           mkdir -p unpack
           tar -xzf "$name.tar.gz" -C unpack
           for f in opencl/gramvanity verify-go/w5addr ui/gramvanity-ui docs/tg-wallet.md docs/ui.md \
-                   tools/uninstall.sh \
+                   tools/uninstall.sh tools/install-deps.sh \
                    README.md CHANGELOG.md LICENSE NOTICE; do
             test -s "unpack/$f" || { echo "missing in archive: $f"; exit 1; }
           done
           sh -n unpack/tools/uninstall.sh
+          sh -n unpack/tools/install-deps.sh
           test -x unpack/opencl/gramvanity
           test -x unpack/verify-go/w5addr
           test -x unpack/ui/gramvanity-ui
@@ -134,6 +139,13 @@ jobs:
           ./unpack/ui/gramvanity-ui --version
           ./unpack/ui/gramvanity-ui --help >/dev/null 2>&1
           ./unpack/opencl/gramvanity --selftest-det
+          ./unpack/opencl/gramvanity --probe-env --json | python3 -m json.tool >/dev/null
+          smoke_dir="$(mktemp -d)"
+          smoke_out="$(./unpack/opencl/gramvanity --backend cpu --mode bip39-12 --tries 1024 --suffix A,B --verify --out "$smoke_dir" 2>&1)"
+          printf '%s\n' "$smoke_out"
+          rm -rf "$smoke_dir"
+          printf '%s\n' "$smoke_out" | grep -q 'tonutils-go OK'
+          ! printf '%s\n' "$smoke_out" | grep -q 'UNVERIFIED'
 
       - name: Verify the archive (Windows)
         if: runner.os == 'Windows'
@@ -143,11 +155,16 @@ jobs:
           New-Item -ItemType Directory -Force unpack | Out-Null
           Expand-Archive -Path "$name.zip" -DestinationPath unpack
           foreach ($f in 'opencl/gramvanity.exe','verify-go/w5addr.exe','ui/gramvanity-ui.exe',
-                         'docs/tg-wallet.md','docs/ui.md','tools/uninstall.ps1',
+                         'docs/tg-wallet.md','docs/ui.md','tools/uninstall.ps1','tools/install-deps.ps1',
                          'README.md','CHANGELOG.md','LICENSE','NOTICE') {
             if (-not (Test-Path "unpack/$f") -or (Get-Item "unpack/$f").Length -eq 0) {
               throw "missing or empty in archive: $f"
             }
+          }
+          foreach ($ps in 'unpack/tools/uninstall.ps1','unpack/tools/install-deps.ps1') {
+            $toks = $null; $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $ps).Path, [ref]$toks, [ref]$errs)
+            if ($errs -and $errs.Count -gt 0) { throw "PowerShell syntax error in ${ps}: $($errs[0].Message)" }
           }
           & unpack/verify-go/w5addr.exe activate --help *> $null
           if ($LASTEXITCODE -ne 0) { throw "w5addr activate --help failed with exit code $LASTEXITCODE" }
@@ -155,6 +172,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "gramvanity-ui --version failed with exit code $LASTEXITCODE" }
           & unpack/ui/gramvanity-ui.exe --help *> $null
           if ($LASTEXITCODE -ne 0) { throw "gramvanity-ui --help failed with exit code $LASTEXITCODE" }
+          & unpack/opencl/gramvanity.exe --selftest-det
+          if ($LASTEXITCODE -ne 0) { throw "gramvanity --selftest-det failed with exit code $LASTEXITCODE" }
+          & unpack/opencl/gramvanity.exe --probe-env --json | ConvertFrom-Json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "gramvanity --probe-env --json failed with exit code $LASTEXITCODE" }
+          $smokeDir = Join-Path $env:RUNNER_TEMP "gv-rel-smoke"
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          $smokeOut = (& unpack/opencl/gramvanity.exe --backend cpu --mode bip39-12 --tries 1024 --suffix A,B --verify --out $smokeDir 2>&1 | Out-String)
+          $smokeRc = $LASTEXITCODE
+          Write-Host $smokeOut
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          if ($smokeRc -ne 0) { throw "gramvanity CPU+w5addr smoke test failed with exit code $smokeRc" }
+          if ($smokeOut -notmatch 'tonutils-go OK' -or $smokeOut -match 'UNVERIFIED') {
+            throw "gramvanity CPU+w5addr smoke test did not produce a verified hit"
+          }
 
       - uses: actions/upload-artifact@v4
         with:

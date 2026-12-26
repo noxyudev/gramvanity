@@ -383,30 +383,32 @@ report_line() {
 }
 
 capture_environment() {
-    local gpu_text gpu_error=0
+    local gpu_text gpu_json gpu_error=0 has_gpu=0
     if gpu_text=$(GRAMVANITY_LANG=en LC_ALL=C "$BIN" --list-devices 2>&1); then
         gpu_text=$(printf '%s' "$gpu_text" | tr -d '\r')
-        case "$gpu_text" in
-            *"no OpenCL GPU found"*)
-                if [ "$DRY_RUN" = 0 ]; then
-                    fail "no OpenCL GPU found; a baseline needs a GPU" \
-                         "GPU с OpenCL не найден; для baseline нужен GPU"
-                fi
-                gpu_error=1
-                ;;
-        esac
     else
         if [ "$DRY_RUN" = 0 ]; then
-            fail "cannot list OpenCL devices: $gpu_text" "не удалось получить список устройств OpenCL: $gpu_text"
+            fail "cannot list compute devices: $gpu_text" "не удалось получить список вычислительных устройств: $gpu_text"
         fi
         gpu_error=1
     fi
-    if [ "$gpu_error" = 0 ] && ! printf '%s\n' "$gpu_text" | grep -q '^\[[0-9][0-9]*\]'; then
-        if [ "$DRY_RUN" = 0 ]; then
-            fail "no OpenCL GPU found; a baseline needs a GPU" \
-                 "GPU с OpenCL не найден; для baseline нужен GPU"
+    if [ "$gpu_error" = 0 ]; then
+        if gpu_json=$(GRAMVANITY_LANG=en LC_ALL=C "$BIN" --list-devices --json 2>/dev/null); then
+            if command -v python3 >/dev/null 2>&1; then
+                if printf '%s' "$gpu_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(x.get("type") in ("dgpu","igpu") for x in d.get("devices",[])) else 1)' 2>/dev/null; then
+                    has_gpu=1
+                fi
+            elif printf '%s' "$gpu_json" | grep -qE '"type"[[:space:]]*:[[:space:]]*"(dgpu|igpu)"'; then
+                has_gpu=1
+            fi
         fi
-        gpu_error=1
+        if [ "$has_gpu" = 0 ]; then
+            if [ "$DRY_RUN" = 0 ]; then
+                fail "no GPU (CUDA/OpenCL) found; a GPU baseline needs a GPU" \
+                     "GPU (CUDA/OpenCL) не найден; для baseline нужен GPU"
+            fi
+            gpu_error=1
+        fi
     fi
     if [ "$gpu_error" = 1 ]; then
         gpu_text='(not available in dry-run)'
