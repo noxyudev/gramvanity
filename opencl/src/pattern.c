@@ -619,6 +619,10 @@ void targets_match_build(void) {
     }
 }
 
+int targets_have_suffix(void) {
+    return m_npat ? (m_suf_maxlen > 0) : 1;
+}
+
 int targets_match_all(const char addr[49], uint8_t *matched) {
     if (!m_npat) { // EN: not built (or no targets): exact but slow per-target scan | RU: не построено (или целей нет): точный, но медленный перебор целей
         int any = 0;
@@ -721,10 +725,42 @@ static double expected_pattern(const Pattern *p) {
     return e;
 }
 
-double target_probability(const Target *t) {
+// EN: Exact probability that a random suffix matches pattern p in both UQ and EQ simultaneously.
+// EN: Flipping the tag byte by 0x40 (UQ<->EQ, 0Q<->kQ) XORs the 16-bit CRC16-CCITT by the constant
+// EN: 0x5dc5, which shifts the last three base64url chars (indices 45, 46, 47) by 6-bit masks 0x05,
+// EN: 0x37 and 0x05 while leaving indices 1..44 identical.
+// RU: Точная вероятность одновременного совпадения случайного суффикса с шаблоном p в обеих формах
+// RU: UQ и EQ. Переключение тега на 0x40 (UQ<->EQ, 0Q<->kQ) даёт постоянный XOR 0x5dc5 на CRC16-CCITT,
+// RU: что сдвигает последние три символа base64url (индексы 45, 46, 47) на 6-битные маски 0x05, 0x37
+// RU: и 0x05, не затрагивая индексы 1..44.
+static double pattern_overlap_both(const Pattern *p) {
+    static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    double ov = 1.0;
+    for (int k = 0; k < p->len; k++) {
+        int pos = 48 - p->len + k;
+        int mask = pos == 45 ? 0x05 : pos == 46 ? 0x37 : pos == 47 ? 0x05 : 0;
+        int c_both = 0;
+        for (int i = 0; i < 64; i++) {
+            unsigned char c1 = (unsigned char)B64[i];
+            unsigned char c2 = (unsigned char)B64[i ^ mask];
+            if (p->set[k][c1] && p->set[k][c2]) c_both++;
+        }
+        if (!c_both) return 0.0;
+        ov *= (double)c_both / 64.0;
+    }
+    return ov;
+}
+
+double target_probability_ex(const Target *t, int both) {
     double p_pre = 0, p_suf = 0;
     for (int k = 0; k < t->n_pre; k++) p_pre += 1 / expected_pattern(&t->pre[k]);
-    for (int k = 0; k < t->n_suf; k++) p_suf += 1 / expected_pattern(&t->suf[k]);
+    for (int k = 0; k < t->n_suf; k++) {
+        double p1 = 1 / expected_pattern(&t->suf[k]);
+        if (both) p1 = 2.0 * p1 - pattern_overlap_both(&t->suf[k]);
+        p_suf += p1;
+    }
+    if (p_pre > 1.0) p_pre = 1.0;
+    if (p_suf > 1.0) p_suf = 1.0;
     if (t->match_or) { // EN: one of the two groups suffices | RU: достаточно одной из двух групп
         if (t->n_pre && t->n_suf) return p_pre + p_suf - p_pre * p_suf;
         return p_pre + p_suf;
@@ -735,6 +771,10 @@ double target_probability(const Target *t) {
     }
     if (t->n_suf) return p_suf;
     return 0;
+}
+
+double target_probability(const Target *t) {
+    return target_probability_ex(t, opt.form == FORM_BOTH);
 }
 
 double target_expected(const Target *t) {

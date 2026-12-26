@@ -32,6 +32,7 @@
 #include "platform.h"
 #include "i18n.h"
 #include "options.h"
+#include "addresses.h"
 #include "gpulock.h" // EN: gpulock_path_ascii (docs/ui.md section 7.1) | RU: gpulock_path_ascii (docs/ui.md раздел 7.1)
 #include "status.h" // EN: status_run() - ONLY for the run id | RU: status_run() - ТОЛЬКО для run-id
 #include "json.h"
@@ -55,6 +56,22 @@
 // RU: remove выполняется внутри save_all_and_report() под finish_lock до g_finished = 1.
 static char rl_path[4096];
 static int rl_written;
+static char rl_backend[32];
+static char rl_runtime[128];
+static RunLockDevice rl_devs[RUNLOCK_DEVICES_MAX];
+static int rl_n_devs;
+
+void runlock_set_backend(const char *backend_name, const char *runtime_ver) {
+    snprintf(rl_backend, sizeof rl_backend, "%s", backend_name ? backend_name : "");
+    snprintf(rl_runtime, sizeof rl_runtime, "%s", runtime_ver ? runtime_ver : "");
+}
+
+void runlock_set_devices(const RunLockDevice *devs, int n) {
+    if (!devs || n <= 0) { rl_n_devs = 0; return; }
+    if (n > RUNLOCK_DEVICES_MAX) n = RUNLOCK_DEVICES_MAX;
+    memcpy(rl_devs, devs, (size_t)n * sizeof(RunLockDevice));
+    rl_n_devs = n;
+}
 
 #ifdef _WIN32
 #define RL_UNLINK(p) _unlink(p)
@@ -130,10 +147,36 @@ int runlock_init(const char *job_dir, const char *gpu_name, const char *device_k
     jb_printf(&jb, ",\"mode\":");
     jb_string(&jb, MODE_NAME[opt.mode]);
     jb_printf(&jb, ",\"form\":\"%s\",\"net\":\"%s\",\"device\":%d,\"device_key\":",
-              opt.bounceable ? "eq" : "uq", opt.testnet ? "testnet" : "mainnet", opt.device);
+              form_id(), opt.testnet ? "testnet" : "mainnet", opt.device);
     jb_string(&jb, device_key);
     jb_printf(&jb, ",\"gpu\":");
     jb_string(&jb, gpu_name);
+    if (rl_backend[0]) {
+        jb_printf(&jb, ",\"backend\":");
+        jb_string(&jb, rl_backend);
+    }
+    if (rl_runtime[0]) {
+        jb_printf(&jb, ",\"runtime\":");
+        jb_string(&jb, rl_runtime);
+    }
+    if (rl_n_devs > 0) {
+        jb_printf(&jb, ",\"devices\":[");
+        for (int i = 0; i < rl_n_devs; i++) {
+            const RunLockDevice *d = &rl_devs[i];
+            jb_printf(&jb, "%s{\"index\":%d,\"device_key\":", i ? "," : "", d->index);
+            jb_string(&jb, d->device_key);
+            jb_printf(&jb, ",\"type\":");
+            jb_string(&jb, d->type);
+            jb_printf(&jb, ",\"backend\":");
+            jb_string(&jb, d->backend);
+            jb_printf(&jb, ",\"name\":");
+            jb_string(&jb, d->name);
+            jb_printf(&jb, ",\"runtime\":");
+            jb_string(&jb, d->runtime);
+            jb_printf(&jb, "}");
+        }
+        jb_printf(&jb, "]");
+    }
     jb_printf(&jb, ",\"job_dir\":");
     jb_string(&jb, job_dir);
     jb_printf(&jb, ",\"control\":");

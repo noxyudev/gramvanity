@@ -47,6 +47,13 @@ void target_count_pattern_hits_locked(Target *t, const char addr[49]) {
         if (pattern_matches(&t->suf[k], addr)) t->suf_hits[k]++;
 }
 
+void target_count_pattern_hits_locked_both(Target *t, const char uq[49], const char eq[49]) {
+    for (int k = 0; k < t->n_pre; k++)
+        if (pattern_matches(&t->pre[k], uq) || pattern_matches(&t->pre[k], eq)) t->pre_hits[k]++;
+    for (int k = 0; k < t->n_suf; k++)
+        if (pattern_matches(&t->suf[k], uq) || pattern_matches(&t->suf[k], eq)) t->suf_hits[k]++;
+}
+
 int all_targets_done(void) {
     int done = 1;
     mutex_lock(&stat_lock);

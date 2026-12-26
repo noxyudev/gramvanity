@@ -7,7 +7,19 @@
 
 #include <stdint.h>
 
-#include "gpu.h" // Job
+#include "backend.h"
+
+// EN: Sets the active compute backend and context used by the search pipelines.
+// RU: Задаёт активный вычислительный бэкенд и контекст для конвейеров поиска.
+void search_set_context(const ComputeBackend *be, ComputeContext *ctx);
+
+typedef struct {
+    uint64_t index;
+    int      nw;
+    int      idx[24];
+    uint8_t  priv[32];
+    uint8_t  pub[32];
+} PendingHit;
 
 typedef struct {
     uint32_t n;
@@ -21,7 +33,7 @@ typedef struct {
     uint64_t *priv;
     // EN: n * 32 (GPU Ed25519 public keys) | RU: n * 32 (публичные ключи Ed25519 с GPU)
     uint8_t *pub;
-    Job job;
+    ComputeJob *job;
 } BipBatch;
 
 typedef struct {
@@ -51,14 +63,28 @@ extern uint32_t n_surv, cap_surv;
 // RU: Собирает один пакет BIP39: энтропия (детерминированная или случайная), фразы, блоки ключей
 // RU: PBKDF2, задание GPU.
 BipBatch *bip_new(uint32_t n, uint64_t base);
+BipBatch *bip_new_ex(const ComputeBackend *be, ComputeContext *ctx, uint32_t n, uint64_t base,
+                     char *err_out, size_t err_cap);
 void bip_free(BipBatch *b);
+void bip_free_ex(const ComputeBackend *be, ComputeContext *ctx, BipBatch *b);
 
 // EN: Thread callbacks of the pipelines; the main loop drives them stage by stage for double buffering.
 // RU: Потоковые колбэки конвейеров; главный цикл ведёт их по стадиям для двойной буферизации.
 void bip_prep_fn(void *p, int tid, int nt);
 void bip_post_fn(void *p, int tid, int nt);
+void bip_process_hits(BipBatch *b, int threads);
+// EN: Scans a completed BIP39 batch and returns all matching candidates in ascending index order
+// EN: without calling finish() yet (for ordered head-commit in RangeScheduler). In --dump or
+// EN: --random mode, processes hits directly and returns *out_hits = NULL, *out_n = 0.
+// EN: Returns 0 on success, -1 on OOM.
+// RU: Сканирует пакет BIP39 и возвращает все совпадения в порядке возрастания индекса без
+// RU: вызова finish() (для упорядоченного коммита в RangeScheduler). В режимах --dump и --random
+// RU: обрабатывает хиты сразу и возвращает *out_hits = NULL, *out_n = 0. 0 при успехе, -1 при OOM.
+int bip_collect_hits(BipBatch *b, int threads, PendingHit **out_hits, uint32_t *out_n);
 void ton_prep_fn(void *p, int tid, int nt);
 void ton_post_fn(void *p, int tid, int nt);
+void ton_process_hits(TonBatch *b, int threads);
+int ton_collect_hits(TonBatch *b, int threads, PendingHit **out_hits, uint32_t *out_n);
 
 // EN: Stage 2 for the first min(n_survivors, maxn) survivors (FIFO index order): key derivation and
 // EN: the address check. Commits those indices as fully processed.

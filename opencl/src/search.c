@@ -10,16 +10,25 @@
 #include "options.h"
 #include "crypto.h"
 #include "detsearch.h"
-#include "gpu.h"
+#include "backend.h"
 #include "stats.h"
 #include "checkpoint.h"
 #include "hits.h"
+#include "worker_pool.h"
 #include "search.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 #include "third_party/monocypher/monocypher.h"
+
+static const ComputeBackend *s_be;
+static ComputeContext *s_ctx;
+
+void search_set_context(const ComputeBackend *be, ComputeContext *ctx) {
+    s_be = be;
+    s_ctx = ctx;
+}
 
 // ---------------------------------------------------------------- BIP39 pipeline
 
@@ -33,12 +42,27 @@ void bip_prep_fn(void *p, int tid, int nt) {
         size_t l = phrase_bytes(idx, b->nw, phrase);
         key_block((const uint8_t *)phrase, l, b->keys + (size_t)i * 16);
         crypto_wipe(phrase, sizeof phrase);
+        crypto_wipe(idx, sizeof idx);
     }
 }
 
 void words_to_bytes(const uint64_t *w, int nwords, uint8_t *out) {
     for (int j = 0; j < nwords; j++)
         for (int k = 0; k < 8; k++) out[j * 8 + k] = (uint8_t)(w[j] >> (56 - 8 * k));
+}
+
+typedef struct {
+    const uint8_t *pub;
+    uint32_t n;
+    uint8_t *flags;
+} MatchScanCtx;
+
+static void match_scan_fn(void *p, int tid, int nt) {
+    MatchScanCtx *m = (MatchScanCtx *)p;
+    for (uint32_t i = (uint32_t)tid; i < m->n; i += (uint32_t)nt) {
+        if (candidate_matches_pub(m->pub + (size_t)i * 32))
+            m->flags[i] = 1;
+    }
 }
 
 void bip_post_fn(void *p, int tid, int nt) {
@@ -52,8 +76,93 @@ void bip_post_fn(void *p, int tid, int nt) {
     }
 }
 
-BipBatch *bip_new(uint32_t n, uint64_t base) {
+// EN: Checks a completed BIP39 batch in parallel, then processes hits strictly in ascending
+// EN: index order so deterministic runs pick the lowest matching index regardless of thread timing.
+// RU: Проверяет готовый пакет BIP39 параллельно, а совпадения обрабатывает строго по возрастанию
+// RU: индекса, чтобы детерминированный запуск всегда выбирал наименьший подходящий индекс.
+void bip_process_hits(BipBatch *b, int threads) {
+    int idx[24];
+    uint8_t priv[32];
+    if (opt.dump) {
+        for (uint32_t i = 0; i < b->n; i++) {
+            mutex_lock(&stat_lock);
+            int full = (dumped >= opt.dump);
+            mutex_unlock(&stat_lock);
+            if (full) break;
+            bip39_indices(b->ent + (size_t)i * b->entlen, b->entlen, idx);
+            words_to_bytes(b->priv + (size_t)i * 4, 4, priv);
+            finish(idx, b->nw, priv, b->pub + (size_t)i * 32, b->base + i);
+        }
+        crypto_wipe(priv, sizeof priv);
+        crypto_wipe(idx, sizeof idx);
+        return;
+    }
+    if (!n_targets || !b->n) return;
+    uint8_t *flags = calloc(b->n, 1);
+    if (!flags) die(tr("out of memory", "не хватает памяти"));
+    MatchScanCtx ms = { b->pub, b->n, flags };
+    hostpool_run_default(threads, match_scan_fn, &ms);
+    for (uint32_t i = 0; i < b->n; i++) {
+        if (!flags[i]) continue;
+        if (all_targets_done()) break;
+        bip39_indices(b->ent + (size_t)i * b->entlen, b->entlen, idx);
+        words_to_bytes(b->priv + (size_t)i * 4, 4, priv);
+        finish(idx, b->nw, priv, b->pub + (size_t)i * 32, b->base + i);
+    }
+    crypto_wipe(priv, sizeof priv);
+    crypto_wipe(idx, sizeof idx);
+    free(flags);
+}
+
+int bip_collect_hits(BipBatch *b, int threads, PendingHit **out_hits, uint32_t *out_n) {
+    *out_hits = NULL;
+    *out_n = 0;
+    if (!b || !b->n) return 0;
+    if (opt.dump || !det.enabled) {
+        bip_process_hits(b, threads);
+        return 0;
+    }
+    if (!n_targets) return 0;
+    uint8_t *flags = calloc(b->n, 1);
+    if (!flags) return -1;
+    MatchScanCtx ms = { b->pub, b->n, flags };
+    hostpool_run_default(threads, match_scan_fn, &ms);
+    uint32_t nh = 0;
+    for (uint32_t i = 0; i < b->n; i++)
+        if (flags[i]) nh++;
+    if (nh == 0) {
+        free(flags);
+        return 0;
+    }
+    PendingHit *hits = calloc(nh, sizeof *hits);
+    if (!hits) {
+        free(flags);
+        return -1;
+    }
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < b->n; i++) {
+        if (!flags[i]) continue;
+        PendingHit *h = &hits[k++];
+        h->index = b->base + i;
+        h->nw = b->nw;
+        bip39_indices(b->ent + (size_t)i * b->entlen, b->entlen, h->idx);
+        words_to_bytes(b->priv + (size_t)i * 4, 4, h->priv);
+        memcpy(h->pub, b->pub + (size_t)i * 32, 32);
+    }
+    free(flags);
+    *out_hits = hits;
+    *out_n = nh;
+    return 0;
+}
+
+BipBatch *bip_new_ex(const ComputeBackend *be, ComputeContext *ctx, uint32_t n, uint64_t base,
+                     char *err_out, size_t err_cap) {
+    if (err_out && err_cap) err_out[0] = 0;
     BipBatch *b = calloc(1, sizeof *b);
+    if (!b) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "%s", tr("out of memory", "не хватает памяти"));
+        return NULL;
+    }
     b->n = n;
     b->base = base;
     b->entlen = (opt.mode == BIP12 || opt.mode == TG) ? 16 : 32;
@@ -62,17 +171,41 @@ BipBatch *bip_new(uint32_t n, uint64_t base) {
     b->keys = malloc((size_t)n * 128);
     b->priv = malloc((size_t)n * 32);
     b->pub = malloc((size_t)n * 32);
-    if (!b->ent || !b->keys || !b->priv || !b->pub) die(tr("out of memory", "не хватает памяти"));
+    if (!b->ent || !b->keys || !b->priv || !b->pub) {
+        bip_free_ex(be, ctx, b);
+        if (err_out && err_cap) snprintf(err_out, err_cap, "%s", tr("out of memory", "не хватает памяти"));
+        return NULL;
+    }
     if (!det.enabled) random_bytes(b->ent, (size_t)n * b->entlen);
-    parallel(opt.threads, bip_prep_fn, b);
-    job_submit(&b->job, b->keys, n, gpu.salt_mnemonic, 2048, 1, 0, b->priv, b->pub);
+    hostpool_run_default(opt.threads, bip_prep_fn, b);
+    if (be->job_submit(ctx, &b->job, b->keys, n, SALT_KIND_MNEMONIC, 2048, 1, 0, b->priv, b->pub) != 0) {
+        bip_free_ex(be, ctx, b);
+        if (err_out && err_cap)
+            snprintf(err_out, err_cap, "%s", tr("compute job submission failed", "не удалось отправить вычислительное задание"));
+        return NULL;
+    }
     return b;
 }
 
+BipBatch *bip_new(uint32_t n, uint64_t base) {
+    char err[256] = "";
+    BipBatch *b = bip_new_ex(s_be, s_ctx, n, base, err, sizeof err);
+    if (!b) die_reason("gpu_error", "%s", err[0] ? err : tr("compute job submission failed", "не удалось отправить вычислительное задание"));
+    return b;
+}
+
+void bip_free_ex(const ComputeBackend *be, ComputeContext *ctx, BipBatch *b) {
+    if (!b) return;
+    if (b->job && be && ctx) be->job_release(ctx, b->job);
+    if (b->ent)  { crypto_wipe(b->ent,  (size_t)b->n * b->entlen); free(b->ent); }
+    if (b->keys) { crypto_wipe(b->keys, (size_t)b->n * 128);       free(b->keys); }
+    if (b->priv) { crypto_wipe(b->priv, (size_t)b->n * 32);        free(b->priv); }
+    free(b->pub);
+    free(b);
+}
+
 void bip_free(BipBatch *b) {
-    job_release(&b->job);
-    crypto_wipe(b->ent, (size_t)b->n * b->entlen);
-    free(b->ent); free(b->keys); free(b->priv); free(b->pub); free(b);
+    bip_free_ex(s_be, s_ctx, b);
 }
 
 // ---------------------------------------------------------------- TON pipeline
@@ -107,6 +240,76 @@ void ton_post_fn(void *p, int tid, int nt) {
     }
 }
 
+void ton_process_hits(TonBatch *b, int threads) {
+    uint8_t priv[32];
+    if (opt.dump) {
+        for (uint32_t i = 0; i < b->n; i++) {
+            mutex_lock(&stat_lock);
+            int full = (dumped >= opt.dump);
+            mutex_unlock(&stat_lock);
+            if (full) break;
+            words_to_bytes(b->out + (size_t)i * 4, 4, priv);
+            finish(b->cand[i].idx, 24, priv, b->pub + (size_t)i * 32, b->cand[i].index);
+        }
+        crypto_wipe(priv, sizeof priv);
+        return;
+    }
+    if (!n_targets || !b->n) return;
+    uint8_t *flags = calloc(b->n, 1);
+    if (!flags) die(tr("out of memory", "не хватает памяти"));
+    MatchScanCtx ms = { b->pub, b->n, flags };
+    hostpool_run_default(threads, match_scan_fn, &ms);
+    for (uint32_t i = 0; i < b->n; i++) {
+        if (!flags[i]) continue;
+        if (all_targets_done()) break;
+        words_to_bytes(b->out + (size_t)i * 4, 4, priv);
+        finish(b->cand[i].idx, 24, priv, b->pub + (size_t)i * 32, b->cand[i].index);
+    }
+    crypto_wipe(priv, sizeof priv);
+    free(flags);
+}
+
+int ton_collect_hits(TonBatch *b, int threads, PendingHit **out_hits, uint32_t *out_n) {
+    *out_hits = NULL;
+    *out_n = 0;
+    if (!b || !b->n) return 0;
+    if (opt.dump || !det.enabled) {
+        ton_process_hits(b, threads);
+        return 0;
+    }
+    if (!n_targets) return 0;
+    uint8_t *flags = calloc(b->n, 1);
+    if (!flags) return -1;
+    MatchScanCtx ms = { b->pub, b->n, flags };
+    hostpool_run_default(threads, match_scan_fn, &ms);
+    uint32_t nh = 0;
+    for (uint32_t i = 0; i < b->n; i++)
+        if (flags[i]) nh++;
+    if (nh == 0) {
+        free(flags);
+        return 0;
+    }
+    PendingHit *hits = calloc(nh, sizeof *hits);
+    if (!hits) {
+        free(flags);
+        return -1;
+    }
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < b->n; i++) {
+        if (!flags[i]) continue;
+        PendingHit *h = &hits[k++];
+        h->index = b->cand[i].index;
+        h->nw = 24;
+        memcpy(h->idx, b->cand[i].idx, sizeof h->idx);
+        words_to_bytes(b->out + (size_t)i * 4, 4, h->priv);
+        memcpy(h->pub, b->pub + (size_t)i * 32, 32);
+    }
+    free(flags);
+    *out_hits = hits;
+    *out_n = nh;
+    return 0;
+}
+
 void det_commit(uint64_t upto); // range bookkeeping, defined below
 
 void ton_flush(uint32_t maxn) {
@@ -120,11 +323,20 @@ void ton_flush(uint32_t maxn) {
     s2.pub = malloc((size_t)s2n * 32);
     if (!s2.keys || !s2.out || !s2.pub) die(tr("out of memory", "не хватает памяти"));
     for (uint32_t i = 0; i < s2n; i++) key_block(survivors[i].ent, 64, s2.keys + (size_t)i * 16);
-    Job j;
-    job_submit(&j, s2.keys, s2n, gpu.salt_ton_default, TON_ITERS, 0, 4, s2.out, s2.pub);
-    job_wait(&j);
-    job_release(&j);
-    parallel(opt.threads, ton_post_fn, &s2);
+    ComputeJob *j = NULL;
+    if (s_be->job_submit(s_ctx, &j, s2.keys, s2n, SALT_KIND_TON_DEFAULT, TON_ITERS, 0, 4, s2.out, s2.pub) != 0)
+        die_reason("gpu_error", tr("compute job submission failed", "не удалось отправить вычислительное задание"));
+    int wrc = s_be->job_wait(s_ctx, j, NULL);
+    s_be->job_release(s_ctx, j);
+    if (wrc == GV_JOB_CANCELLED) {
+        crypto_wipe(s2.keys, (size_t)s2n * 128);
+        crypto_wipe(s2.out, (size_t)s2n * 32);
+        free(s2.keys); free(s2.out); free(s2.pub);
+        return;
+    }
+    if (wrc != 0)
+        die_reason("gpu_error", tr("compute job wait failed", "ошибка ожидания вычислительного задания"));
+    ton_process_hits(&s2, opt.threads);
     mutex_lock(&stat_lock);
     total_done += s2.n;
     mutex_unlock(&stat_lock);
@@ -132,6 +344,8 @@ void ton_flush(uint32_t maxn) {
     crypto_wipe(survivors, (size_t)s2n * sizeof(TonCand));
     memmove(survivors, survivors + s2n, (size_t)(n_surv - s2n) * sizeof(TonCand));
     n_surv -= s2n;
+    crypto_wipe(s2.keys, (size_t)s2n * 128);
+    crypto_wipe(s2.out, (size_t)s2n * 32);
     free(s2.keys); free(s2.out); free(s2.pub);
 }
 
@@ -140,25 +354,33 @@ void ton_flush(uint32_t maxn) {
 uint64_t det_alloc(uint32_t want, uint32_t *got) {
     *got = want;
     if (!det.enabled) return 0;
-    uint64_t rem;
+    uint64_t rem, base;
+    mutex_lock(&stat_lock);
     if (det.has_end) rem = det.end > det.cursor ? det.end - det.cursor : 0;
     else rem = UINT64_MAX - det.cursor; // EN: unlimited: covers every index except the very last one
                                         // RU: без ограничения: покрывает все индексы, кроме самого последнего
-    if (rem == 0) { *got = 0; return 0; }
+    if (rem == 0) {
+        mutex_unlock(&stat_lock);
+        *got = 0;
+        return 0;
+    }
     if ((uint64_t)want > rem) *got = (uint32_t)rem;
-    uint64_t base = det.cursor;
+    base = det.cursor;
     det.cursor += *got;
+    mutex_unlock(&stat_lock);
     return base;
 }
 
 void det_commit_s1(uint64_t upto) {
     if (!det.enabled || opt.dump || opt.bench > 0) return;
-    if (upto > det.s1_next) det.s1_next = upto;
-    // EN: det.last_save is written by checkpoint_save under stat_lock nested in checkpoint_lock:
-    // EN: copy it under stat_lock and release before the interval check and checkpoint_save()
-    // RU: det.last_save пишется checkpoint_save под stat_lock, вложенным в checkpoint_lock:
-    // RU: копируем под stat_lock и освобождаем её до проверки интервала и checkpoint_save()
+    // EN: Update det.s1_next and read det.last_save under stat_lock (closing F2: the Windows
+    // EN: console-close handler reads det.s1_next in capture_view() under stat_lock), then
+    // EN: release stat_lock before calling checkpoint_save() (checkpoint_lock -> stat_lock).
+    // RU: Обновляем det.s1_next и читаем det.last_save под stat_lock (закрываем F2: обработчик
+    // RU: закрытия консоли Windows читает det.s1_next в capture_view() под stat_lock), затем
+    // RU: отпускаем stat_lock до вызова checkpoint_save() (checkpoint_lock -> stat_lock).
     mutex_lock(&stat_lock);
+    if (upto > det.s1_next) det.s1_next = upto;
     double saved_at = det.last_save;
     mutex_unlock(&stat_lock);
     if (now_sec() - saved_at >= (double)opt.checkpoint_interval) {
@@ -168,13 +390,11 @@ void det_commit_s1(uint64_t upto) {
 
 void det_commit(uint64_t upto) {
     if (!det.enabled || opt.dump || opt.bench > 0) return;
+    // EN: Same F2 synchronization as det_commit_s1: release stat_lock before checkpoint_save().
+    // RU: Та же синхронизация F2, что в det_commit_s1: отпускаем stat_lock до checkpoint_save().
+    mutex_lock(&stat_lock);
     if (upto > det.next) det.next = upto;
     if (opt.mode != TON24 && upto > det.s1_next) det.s1_next = upto;
-    // EN: det.last_save is written by checkpoint_save under stat_lock nested in checkpoint_lock:
-    // EN: copy it under stat_lock and release before the interval check and checkpoint_save()
-    // RU: det.last_save пишется checkpoint_save под stat_lock, вложенным в checkpoint_lock:
-    // RU: копируем под stat_lock и освобождаем её до проверки интервала и checkpoint_save()
-    mutex_lock(&stat_lock);
     double saved_at = det.last_save;
     mutex_unlock(&stat_lock);
     if (now_sec() - saved_at >= (double)opt.checkpoint_interval) {

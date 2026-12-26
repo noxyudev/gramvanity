@@ -51,6 +51,7 @@ int target_fills_pattern_locked(const Target *t, const char addr[49]);
 // RU: которому отвечает адрес. Адрес, подходящий под несколько вариантов, засчитывается всем, поэтому
 // RU: пересекающиеся шаблоны (например одинаковые при --ignore-case) завершаются вместе.
 void target_count_pattern_hits_locked(Target *t, const char addr[49]);
+void target_count_pattern_hits_locked_both(Target *t, const char uq[49], const char eq[49]);
 
 int all_targets_done(void);
 

@@ -253,7 +253,7 @@ say "=== Building Go verifier ===" "=== Сборка Go-верификатора
 
 (
     cd "$ROOT_DIR"
-    go build -trimpath -o "$VERIFY_DIR/w5addr.exe" ./verify-go
+    CGO_ENABLED=0 go build -trimpath -o "$VERIFY_DIR/w5addr.exe" ./verify-go
 )
 
 [[ -s "$VERIFY_DIR/w5addr.exe" ]] ||
@@ -291,7 +291,7 @@ elif grep -Eqi 'undefined reference to.*BCryptGenRandom' "$BUILD_LOG"; then
 
     make -C "$OPENCL_DIR" clean
 
-    if make -C "$OPENCL_DIR" LIBS="-lOpenCL -lbcrypt -ladvapi32 -static-libgcc" 2>&1 | tee "$BUILD_LOG"; then
+    if make -C "$OPENCL_DIR" LIBS="-lbcrypt -ladvapi32 -static-libgcc" 2>&1 | tee "$BUILD_LOG"; then
         say "OpenCL build with bcrypt: OK" "Сборка OpenCL с bcrypt: OK"
     else
         fail "The second OpenCL build failed." "Повторная сборка OpenCL завершилась ошибкой."

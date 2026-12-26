@@ -49,8 +49,8 @@ typedef struct {
 
 struct Checkpoint {
     uint32_t mode; // EN: BIP12/BIP24/TON24/TG | RU: BIP12/BIP24/TON24/TG
-    // EN: bit0 bounceable (EQ/kQ form), bit1 testnet (only defined for tg-wallet)
-    // RU: bit0 bounceable (форма EQ/kQ), bit1 testnet (определён только для tg-wallet)
+    // EN: bit0 bounceable (EQ/kQ form), bit1 testnet (only defined for tg-wallet), bit2 both (UQ/EQ or 0Q/kQ)
+    // RU: bit0 bounceable (форма EQ/kQ), bit1 testnet (определён только для tg-wallet), bit2 both (UQ/EQ или 0Q/kQ)
     uint32_t flags;
     char job_dir[4096];
     CheckpointTarget *targets;

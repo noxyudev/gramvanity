@@ -4,6 +4,7 @@
 // EN: Enforced lock hierarchy:
 // EN:   hit_lock        -> stat_lock
 // EN:   checkpoint_lock -> stat_lock
+// EN:   sched_lock      -> stat_lock
 // EN:   finish_lock     -> checkpoint_lock -> stat_lock
 // EN:   status_lock     (standalone leaf; never overlaps another lock on normal paths;
 // EN:                    fatal-hook path may acquire status_lock beneath another lock
@@ -14,6 +15,7 @@
 // RU: Проверяемая иерархия блокировок:
 // RU:   hit_lock        -> stat_lock
 // RU:   checkpoint_lock -> stat_lock
+// RU:   sched_lock      -> stat_lock
 // RU:   finish_lock     -> checkpoint_lock -> stat_lock
 // RU:   status_lock     (автономный лист; в обычных путях не пересекается с другими блокировками;
 // RU:                    путь фатального хука может взять status_lock под другой блокировкой,
@@ -27,7 +29,8 @@ typedef enum {
     GV_LOCK_HIT        = 1,
     GV_LOCK_CHECKPOINT = 2,
     GV_LOCK_STAT       = 3,
-    GV_LOCK_STATUS     = 4
+    GV_LOCK_STATUS     = 4,
+    GV_LOCK_SCHED      = 5
 } GvLockId;
 
 // EN: Pure lock-order predicate shared by runtime enforcement (under GV_LOCK_DEBUG) and the
@@ -37,7 +40,7 @@ typedef enum {
 // RU: детерминированных unit-тестов. Возвращает 1, если захват `id` при маске `held` допустим,
 // RU: и 0 при нарушении порядка или повторном захвате той же блокировки.
 static inline int gv_lock_order_ok(unsigned held, int id, int in_fatal) {
-    if (id < 0 || id > GV_LOCK_STATUS) return 1;
+    if (id < 0 || id > GV_LOCK_SCHED) return 1;
     unsigned bit = 1u << (unsigned)id;
     if (held & bit) return 0; // EN: recursive lock forbidden | RU: повторный захват запрещён
     // EN: while status_lock is held, no other lock may ever be acquired
@@ -45,18 +48,18 @@ static inline int gv_lock_order_ok(unsigned held, int id, int in_fatal) {
     if (held & (1u << GV_LOCK_STATUS)) return 0;
     switch (id) {
         case GV_LOCK_FINISH:
-            return held == 0;
         case GV_LOCK_HIT:
+        case GV_LOCK_SCHED:
             return held == 0;
         case GV_LOCK_CHECKPOINT:
             // EN: standalone or nested inside finish_lock only
             // RU: автономно либо только внутри finish_lock
             return (held & ~(1u << GV_LOCK_FINISH)) == 0;
         case GV_LOCK_STAT:
-            // EN: innermost: allowed beneath finish_lock, hit_lock, checkpoint_lock
-            // RU: самая внутренняя: допустима под finish_lock, hit_lock, checkpoint_lock
+            // EN: innermost: allowed beneath finish_lock, hit_lock, checkpoint_lock, sched_lock
+            // RU: самая внутренняя: допустима под finish_lock, hit_lock, checkpoint_lock, sched_lock
             return (held & ~((1u << GV_LOCK_FINISH) | (1u << GV_LOCK_HIT) |
-                             (1u << GV_LOCK_CHECKPOINT))) == 0;
+                             (1u << GV_LOCK_CHECKPOINT) | (1u << GV_LOCK_SCHED))) == 0;
         case GV_LOCK_STATUS:
             // EN: standalone on normal paths; fatal-hook leaf acquisition allowed beneath other locks
             // RU: автономна в обычных путях; на пути фатального хука допустим захват под другими
@@ -73,6 +76,7 @@ static inline const char *gv_lock_name(int id) {
         case GV_LOCK_CHECKPOINT: return "checkpoint_lock";
         case GV_LOCK_STAT:       return "stat_lock";
         case GV_LOCK_STATUS:     return "status_lock";
+        case GV_LOCK_SCHED:      return "sched_lock";
         default:                 return "anon_lock";
     }
 }

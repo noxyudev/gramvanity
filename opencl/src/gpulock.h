@@ -83,6 +83,32 @@ typedef struct {
     long long handle; // EN: Windows: HANDLE; POSIX: fd | RU: Windows: HANDLE; POSIX: fd
 } GpuLock;
 
+// EN: One target device passed to gpulock_acquire_many().
+// RU: Одно целевое устройство для gpulock_acquire_many().
+typedef struct {
+    const char *device_key;
+    int device_index;
+    const char *device_name;
+} GpuLockTarget;
+
+// EN: Computes the lexicographical acquisition order over targets[] by device_key (prevents
+// EN: AB-BA deadlocks between concurrent processes requesting [0,1] and [1,0]). Returns 0 on
+// EN: success, -1 on invalid arguments or duplicate device_key. Exported for --selftest-det.
+// RU: Вычисляет лексикографический порядок захвата targets[] по device_key (исключает deadlock
+// RU: между параллельными процессами [0,1] и [1,0]). 0 при успехе, -1 при дубликате или ошибке.
+int gpulock_order_targets(const GpuLockTarget *targets, int count, int *order_out);
+
+// EN: Acquires non-blocking exclusive OS locks for all targets atomically (all-or-nothing) in
+// EN: sorted device_key order. Rejects duplicate keys upfront. On ANY failure releases every
+// EN: lock acquired in this call, sets all locks[i].handle = -1 and returns -1. On success
+// EN: locks[i] and lock_paths[i] correspond to targets[i] (the caller's original order).
+// RU: Атомарно (всё или ничего) берёт неблокирующие исключительные OS-блокировки для всех целей
+// RU: в отсортированном порядке device_key. Отклоняет дубликаты ключей заранее. При ЛЮБОМ сбое
+// RU: освобождает все уже взятые блокировки, ставит locks[i].handle = -1 и возвращает -1. При
+// RU: успехе locks[i] и lock_paths[i] соответствуют исходному порядку targets[i].
+int gpulock_acquire_many(const char *root_dir, const GpuLockTarget *targets, int count,
+                         GpuLock *locks, char (*lock_paths)[4096]);
+
 // EN: Takes the non-blocking exclusive GPU lock: validates the root and lock path as ASCII
 // EN: (fail-closed), creates data/locks/ if needed, opens gpu-<hash>.lock, takes the OS lock
 // EN: on byte 0 and writes the owner metadata line. On success returns 0 and fills lock and

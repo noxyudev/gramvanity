@@ -53,6 +53,27 @@
 // RU: СТАРЫЙ файл НЕ удаляется автоматически - удалить его - ответственность вызывающего.
 // RU: Идентификатор запуска берётся из status_run() (единственное санкционированное
 // RU: использование здесь): один и тот же run-id должен быть в run.lock и status.json.
+// EN: Records the active backend name and runtime string for the additive "backend"/"runtime"
+// EN: fields in <job>/run.lock v1. Call before runlock_init().
+// RU: Запоминает имя бэкенда и строку рантайма для аддитивных полей "backend"/"runtime" в
+// RU: <job>/run.lock v1. Вызывать до runlock_init().
+void runlock_set_backend(const char *backend_name, const char *runtime_ver);
+
+enum { RUNLOCK_DEVICES_MAX = 32 };
+
+typedef struct {
+    int  index;
+    char device_key[512];
+    char type[16];
+    char backend[16];
+    char name[256];
+    char runtime[128];
+} RunLockDevice;
+
+// EN: Registers active devices for the additive "devices" array in <job>/run.lock v1.
+// RU: Регистрирует активные устройства для аддитивного массива "devices" в <job>/run.lock v1.
+void runlock_set_devices(const RunLockDevice *devs, int n);
+
 int runlock_init(const char *job_dir, const char *gpu_name, const char *device_key);
 
 // EN: Removes the snapshot written by the last successful runlock_init. A no-op while written

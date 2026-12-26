@@ -30,9 +30,15 @@ void account_id_for_mode(const uint8_t pub[32], uint8_t id[32]);
 // EN: Description of the searched wallet for the console and the stop file.
 // RU: Описание искомого кошелька для консоли и stop-файла.
 const char *wallet_desc(void);
-// EN: Address form letter: UQ/EQ on mainnet, 0Q/kQ on testnet.
-// RU: Буква формы адреса: UQ/EQ в mainnet, 0Q/kQ в testnet.
+// EN: Address form label: UQ, EQ or UQ/EQ on mainnet; 0Q, kQ or 0Q/kQ on testnet.
+// RU: Метка формы адреса: UQ, EQ или UQ/EQ в mainnet; 0Q, kQ или 0Q/kQ в testnet.
 const char *form_name(void);
+const char *form_name_from_flags(uint32_t flags);
+// EN: Machine-readable address form id: "uq" | "eq" | "both".
+// RU: Машиночитаемый идентификатор формы адреса: "uq" | "eq" | "both".
+const char *form_id(void);
+const char *form_id_from_flags(uint32_t flags);
+int form_from_flags(uint32_t flags);
 // EN: User-facing base64url address (48 chars + NUL) from an account id.
 // RU: Адрес base64url для пользователя (48 символов + NUL) из идентификатора аккаунта.
 void friendly(const uint8_t id[32], int bounceable, char out[49]);

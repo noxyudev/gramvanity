@@ -38,6 +38,10 @@ void cpu_pbkdf2(const uint8_t *pw, size_t pwlen, const uint8_t *salt, size_t sle
         crypto_sha512_hmac_final(&c, u);
         for (int j = 0; j < 64; j++) out[j] ^= u[j];
     }
+    crypto_wipe(&base, sizeof base);
+    crypto_wipe(&c, sizeof c);
+    crypto_wipe(u, sizeof u);
+    crypto_wipe(blk, sizeof blk);
 }
 
 void cpu_slip10(const uint8_t seed[64], uint8_t out[32]) {
@@ -52,8 +56,11 @@ void cpu_slip10(const uint8_t seed[64], uint8_t out[32]) {
         uint8_t c[32];
         memcpy(c, I + 32, 32);
         hmac512(c, 32, data, 37, I);
+        crypto_wipe(c, sizeof c);
     }
     memcpy(out, I, 32);
+    crypto_wipe(I, sizeof I);
+    crypto_wipe(data, sizeof data);
 }
 
 void ed25519_public(const uint8_t priv[32], uint8_t pub[32]) {
@@ -84,6 +91,8 @@ void bip39_indices(const uint8_t *ent, int entlen, int *out) {
     sha256(ent, (size_t)entlen, h);
     buf[entlen] = h[0];
     indices11(buf, entlen * 3 / 4, out);
+    crypto_wipe(buf, sizeof buf);
+    crypto_wipe(h, sizeof h);
 }
 
 int bip39_valid(const int *idx, int nw) {
@@ -96,11 +105,14 @@ int bip39_valid(const int *idx, int nw) {
     int entbits = nw * 11 * 32 / 33, csbits = nw * 11 - entbits;
     uint8_t h[32];
     sha256(bits, (size_t)entbits / 8, h);
+    int ok = 1;
     for (int k = 0; k < csbits; k++) {
         int got = (bits[(entbits + k) / 8] >> (7 - (entbits + k) % 8)) & 1;
-        if (got != ((h[0] >> (7 - k)) & 1)) return 0;
+        if (got != ((h[0] >> (7 - k)) & 1)) { ok = 0; break; }
     }
-    return 1;
+    crypto_wipe(bits, sizeof bits);
+    crypto_wipe(h, sizeof h);
+    return ok;
 }
 
 size_t phrase_bytes(const int *idx, int nw, char *out) {
@@ -123,7 +135,10 @@ int ton_valid(const char *phrase, size_t len) {
     uint8_t e[64], s[64];
     ton_entropy(phrase, len, e);
     cpu_pbkdf2(e, 64, SALT_TON_VERSION, 16, TON_BASIC_ITERS, s);
-    return s[0] == 0;
+    int ok = (s[0] == 0);
+    crypto_wipe(e, sizeof e);
+    crypto_wipe(s, sizeof s);
+    return ok;
 }
 
 void key_block(const uint8_t *pw, size_t len, uint64_t *w) {
@@ -134,6 +149,7 @@ void key_block(const uint8_t *pw, size_t len, uint64_t *w) {
         for (int b = 0; b < 8; b++) v = (v << 8) | k[j * 8 + b];
         w[j] = v;
     }
+    crypto_wipe(k, sizeof k);
 }
 
 void salt_block(const uint8_t *salt, size_t slen, uint64_t *w) {

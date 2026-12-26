@@ -8,8 +8,24 @@
 // EN: --checkpoint-merge input limit | RU: ограничение числа входов --checkpoint-merge
 enum { CHECKPOINT_MERGE_MAX_IN = 64 };
 
+// EN: Address form selector (zero = default UQ/0Q).
+// RU: Выбор формы адреса (ноль = UQ/0Q по умолчанию).
+enum { FORM_UQ = 0, FORM_EQ = 1, FORM_BOTH = 2 };
+
 typedef struct {
-    int mode, bounceable, ignore_case, threads, verify, device, list_devices;
+    int mode, form, ignore_case, threads, verify, device, list_devices;
+    // EN: compute backend selector: 0 = auto (BACKEND_NONE), or BACKEND_CUDA/OPENCL/CPU
+    // RU: выбор вычислительного бэкенда: 0 = auto (BACKEND_NONE), или BACKEND_CUDA/OPENCL/CPU
+    int backend;
+    int set_device, set_backend;
+    char devices_spec[256];
+    int set_devices;
+    int cpu_threads;
+    int set_cpu_threads;
+    int no_cpu_fallback;
+    int probe_backend;
+    char probe_backend_name[32];
+    int probe_env;
     // EN: performance limit, percent of the wall time the GPU and the CPU stay busy
     // RU: предел нагрузки, процент времени, в течение которого GPU и CPU заняты
     int power;

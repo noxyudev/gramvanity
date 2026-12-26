@@ -54,7 +54,9 @@ OpenCL; для Intel установите `sudo apt install intel-opencl-icd`.
 Установите [MSYS2](https://www.msys2.org/), откройте оболочку **MSYS2 UCRT64** и выполните:
 
 ```sh
-pacman -S --needed make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-opencl-icd mingw-w64-ucrt-x86_64-opencl-headers
+pacman -S --needed make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-opencl-headers
+# Нужно только в рантайме для GPU-поиска (OpenCL загружается динамически, без линковки):
+pacman -S --needed mingw-w64-ucrt-x86_64-opencl-icd
 cd /c/path/to/gramvanity/opencl
 make
 ```
@@ -64,7 +66,7 @@ make
 обычным образом). Передайте библиотеки Windows явно:
 
 ```sh
-make LIBS="-lOpenCL -lbcrypt -static-libgcc"
+make LIBS="-lbcrypt -ladvapi32 -static-libgcc"
 ```
 
 С этого момента `gramvanity.exe` запускается из MSYS2, CMD и PowerShell; в примерах ниже
@@ -126,7 +128,7 @@ tg-wallet, учёт индексов/диапазонов (без пропуск
 
 ```text
 --mode bip39-12|bip39-24|ton-24|tg-wallet    --net mainnet|testnet (tg-wallet)
---form uq|eq          --ignore-case          --lang en|ru
+--form uq|eq|both     --ignore-case          --lang en|ru
 --target [NAME]                   (начинает блок цели; можно повторять)
 --prefix PATTERN                  (на цель/по умолчанию; можно повторять / через запятую)
 --suffix PATTERN                  (на цель/по умолчанию; можно повторять / через запятую)
@@ -247,7 +249,7 @@ CPU (PBKDF2 HMAC-SHA512 Monocypher и SLIP-10, Ed25519 ed25519-donna), долж�
 тестовых фраз против эталонных векторов, изначально созданных с @ton/ton (обе сети); контрольные
 суммы BIP39.
 
-**Файлы.** Host-программа живёт в `src/` как сосредоточенные модули (`platform`, `options`,
+**Файлы.** Host-программа живёт в `src/` как сосредоточенные модули (`platform`, `ocl_loader`, `options`,
 `pattern`, `crypto`, `addresses`, `detsearch`, `gpu`, `gpulock`, `json`, `status`, `control`,
 `runlock`, `lockdbg.h`, `stats`, `checkpoint`, `hits`, `search`, `selftest`, `i18n`, `main`); карта
 модулей, владение общим состоянием и дисциплина блокировок описаны в

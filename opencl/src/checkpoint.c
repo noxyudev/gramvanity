@@ -260,7 +260,8 @@ static size_t checkpoint_serialize(const struct Checkpoint *cp) {
     put_line("format", CHECKPOINT_FORMAT_ID, NULL);
     put_line("version", "1", "only 1");
     put_line("mode", MODE_NAME[cp->mode], "bip39-12 | bip39-24 | ton-24 | tg-wallet");
-    put_line("bounceable", (cp->flags & 1) ? "yes" : "no", "yes | no");
+    if (cp->flags & 4u) put_line("form", "both", "uq | eq | both");
+    else put_line("bounceable", (cp->flags & 1u) ? "yes" : "no", "yes | no");
     put_line("net", (cp->flags & 2) ? "testnet" : "mainnet", "mainnet | testnet");
     // EN: an empty job_dir is omitted: without the line the file's own folder becomes the job
     // EN: folder on resume (the hand-written file rule), which is what --checkpoint-merge writes
@@ -327,7 +328,9 @@ static size_t checkpoint_serialize(const struct Checkpoint *cp) {
 static int capture_view(struct Checkpoint *cp) {
     memset(cp, 0, sizeof *cp);
     cp->mode = (uint32_t)opt.mode;
-    cp->flags = (uint32_t)((opt.bounceable ? 1 : 0) | (opt.testnet ? 2 : 0));
+    cp->flags = (uint32_t)((opt.form == FORM_EQ ? 1u : 0u) |
+                           (opt.testnet ? 2u : 0u) |
+                           (opt.form == FORM_BOTH ? 4u : 0u));
     snprintf(cp->job_dir, sizeof cp->job_dir, "%s", job_dir);
     mutex_lock(&stat_lock);
     int nt = n_targets;
@@ -390,13 +393,15 @@ static int capture_view(struct Checkpoint *cp) {
         }
         poff += (size_t)t->n_pre;
     }
-    mutex_unlock(&stat_lock);
-    cp->targets = snap_targets;
-    cp->n_targets = (uint32_t)nt;
+    // EN: Snapshot det cursors inside stat_lock (closes F2 with the Windows console-close handler).
+    // RU: Снимаем курсоры det внутри stat_lock (закрывает F2 с обработчиком закрытия консоли Windows).
     cp->start = det.start;
     cp->next = det.next;
     cp->s1_next = det.s1_next > det.next ? det.s1_next : det.next;
     cp->end = det.has_end ? det.end : 0;
+    mutex_unlock(&stat_lock);
+    cp->targets = snap_targets;
+    cp->n_targets = (uint32_t)nt;
     memcpy(cp->key, det.key, 32);
     return 0;
 oom:
@@ -494,7 +499,7 @@ enum {
     SEEN_FORMAT = 1u << 0, SEEN_VERSION = 1u << 1, SEEN_MODE = 1u << 2, SEEN_BOUNCE = 1u << 3,
     SEEN_NET = 1u << 4, SEEN_JOB = 1u << 5, SEEN_START = 1u << 6, SEEN_NEXT = 1u << 7,
     SEEN_S1 = 1u << 8, SEEN_END = 1u << 9, SEEN_DONE = 1u << 10, SEEN_UNIQ = 1u << 11,
-    SEEN_VER = 1u << 12, SEEN_KEY = 1u << 13
+    SEEN_VER = 1u << 12, SEEN_KEY = 1u << 13, SEEN_FORM = 1u << 14
 };
 
 static int perr(char *err, size_t errn, const char *en, const char *ru, ...) {
@@ -776,12 +781,29 @@ static int apply_key(PState *ps, const char *key, const char *val, size_t vlen, 
         }
         if (!strcmp(key, "bounceable")) {
             if (ps->seen_mask & SEEN_BOUNCE) return dup_key_err(err, errn, lineno, key);
+            if (ps->seen_mask & SEEN_FORM)
+                return perr(err, errn, "line %u: cannot specify both \"bounceable\" and \"form\"",
+                            "строка %u: нельзя одновременно указывать \"bounceable\" и \"form\"", lineno);
             int yn = parse_yes_no(val);
             if (yn < 0)
                 return perr(err, errn, "line %u: bad yes/no value for \"%s\"",
                             "строка %u: ожидалось yes или no для \"%s\"", lineno, key);
-            if (yn) in->flags |= 1;
+            if (yn) in->flags |= 1u;
             ps->seen_mask |= SEEN_BOUNCE;
+            return 0;
+        }
+        if (!strcmp(key, "form")) {
+            if (ps->seen_mask & SEEN_FORM) return dup_key_err(err, errn, lineno, key);
+            if (ps->seen_mask & SEEN_BOUNCE)
+                return perr(err, errn, "line %u: cannot specify both \"bounceable\" and \"form\"",
+                            "строка %u: нельзя одновременно указывать \"bounceable\" и \"form\"", lineno);
+            if (!strcmp(val, "uq")) in->flags &= ~(1u | 4u);
+            else if (!strcmp(val, "eq")) in->flags = (in->flags & ~4u) | 1u;
+            else if (!strcmp(val, "both")) in->flags = (in->flags & ~1u) | 4u;
+            else
+                return perr(err, errn, "line %u: form: uq | eq | both",
+                            "строка %u: форма: uq | eq | both", lineno);
+            ps->seen_mask |= SEEN_FORM;
             return 0;
         }
         if (!strcmp(key, "net")) {
@@ -990,7 +1012,7 @@ static int apply_key(PState *ps, const char *key, const char *val, size_t vlen, 
         return 0;
     }
     if (!strcmp(key, "format") || !strcmp(key, "version") || !strcmp(key, "mode") ||
-        !strcmp(key, "bounceable") || !strcmp(key, "net") || !strcmp(key, "job_dir") ||
+        !strcmp(key, "bounceable") || !strcmp(key, "form") || !strcmp(key, "net") || !strcmp(key, "job_dir") ||
         !strcmp(key, "start") || !strcmp(key, "next") || !strcmp(key, "s1_next") ||
         !strcmp(key, "end") || !strcmp(key, "done") || !strcmp(key, "unique_hits") ||
         !strcmp(key, "verified") || !strcmp(key, "key"))
@@ -1130,6 +1152,9 @@ static int parse_text(PState *ps, const char *data, size_t len, int relaxed, cha
     if ((in->flags & 2) && in->mode != TG)
         return perr(err, errn, "bad flags: testnet is only defined for tg-wallet",
                     "неверные флаги: testnet определён только для tg-wallet");
+    if ((in->flags & 1u) && (in->flags & 4u))
+        return perr(err, errn, "bad flags: bounceable and both form bits cannot both be set",
+                    "неверные флаги: биты bounceable и формы both не могут быть установлены одновременно");
     return 0;
 }
 

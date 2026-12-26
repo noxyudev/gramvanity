@@ -6,6 +6,13 @@
 #ifndef SV_PLATFORM_H
 #define SV_PLATFORM_H
 
+#ifdef _WIN32
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#endif
+
 #include <signal.h> // sig_atomic_t
 #include <stddef.h> // size_t
 #include <stdint.h> // uint8_t, uint64_t
@@ -72,6 +79,9 @@ int process_id(void);
 // RU: Только диагностика (метаданные lock-файла, run.lock): сама по себе живость не доказывает.
 void proc_start_token(char *out, size_t n);
 int cpu_count(void);
+// EN: Path to the running executable (normalized to '/' separators) and its containing directory.
+// RU: Путь к текущему исполняемому файлу (нормализованный к разделителю '/') и его каталог.
+int exe_path(char *out, size_t n);
 // EN: Directory that contains the executable (the tool lives in <root>/opencl/).
 // RU: Каталог, содержащий исполняемый файл (инструмент лежит в <root>/opencl/).
 void exe_dir(char *out, size_t n);
@@ -112,6 +122,7 @@ int parse_u64(const char *s, uint64_t *out);
 int add_ovf_u64(uint64_t a, uint64_t b, uint64_t *r);
 
 void mutex_init(mutex_t *m);
+void mutex_destroy(mutex_t *m);
 #ifdef GV_LOCK_DEBUG
 void mutex_tag(mutex_t *m, int lock_id);
 #else
@@ -119,13 +130,63 @@ void mutex_tag(mutex_t *m, int lock_id);
 #endif
 void mutex_lock(mutex_t *m);
 void mutex_unlock(mutex_t *m);
+
+// EN: Portable condition variable and joinable thread helpers (keep #ifdef _WIN32 inside platform.c).
+// RU: Переносимые условная переменная и joinable-поток (#ifdef _WIN32 только в platform.c).
+#ifdef _WIN32
+typedef CONDITION_VARIABLE cond_t;
+typedef struct { HANDLE h; } thread_t;
+#else
+typedef struct { pthread_cond_t cv; int monotonic; } cond_t;
+typedef struct { pthread_t h; int active; } thread_t;
+#endif
+void cond_init(cond_t *c);
+void cond_destroy(cond_t *c);
+void cond_wait(cond_t *c, mutex_t *m);
+void cond_wait_ms(cond_t *c, mutex_t *m, int ms);
+void cond_signal(cond_t *c);
+void cond_broadcast(cond_t *c);
+int thread_start(thread_t *t, void (*fn)(void *), void *arg, int low_priority);
+void thread_join(thread_t *t);
+
 // EN: Runs fn(ctx, tid, nt) on nt threads and waits for all of them.
 // RU: Запускает fn(ctx, tid, nt) в nt потоках и ждёт их все.
 void parallel(int nt, void (*fn)(void *, int, int), void *ctx);
 
+// EN: Spawns an executable directly (no shell, no MSYS2 bash, no fork() on POSIX): optionally
+// EN: feeds stdin_data (must fit within the OS pipe buffer, <= 4096 bytes), reads stdout into
+// EN: out_buf (up to out_cap - 1 bytes, NUL-terminated; excess stdout is drained), redirects
+// EN: stderr to NUL / /dev/null, and waits for exit (timeout_ms <= 0 waits indefinitely; > 0
+// EN: terminates the child on timeout). Only the three stdio handles/fds reach the child
+// EN: (PROC_THREAD_ATTRIBUTE_HANDLE_LIST on Windows, posix_spawn + FD_CLOEXEC on POSIX), so
+// EN: OS GPU locks are never inherited. Returns 0 on normal completion (*exit_code set if
+// EN: non-NULL), -1 on spawn/I/O error, -2 on timeout.
+// RU: Запускает исполняемый файл напрямую (без shell, без bash MSYS2, без fork() на POSIX):
+// RU: при наличии stdin_data подаёт его в stdin (должно помещаться в буфер канала ОС, <= 4096 байт),
+// RU: читает stdout в out_buf (до out_cap - 1 байт с NUL; избыток дочитывается), направляет
+// RU: stderr в NUL / /dev/null и ждёт завершения (timeout_ms <= 0 — без ограничения; > 0
+// RU: завершает дочерний процесс по таймауту). Дочерний процесс получает только три stdio-хэндла/fd
+// RU: (PROC_THREAD_ATTRIBUTE_HANDLE_LIST на Windows, posix_spawn + FD_CLOEXEC на POSIX), поэтому
+// RU: OS-блокировки GPU никогда не наследуются. Возвращает 0 при обычном завершении (*exit_code
+// RU: заполняется, если не NULL), -1 при ошибке запуска/ввода-вывода, -2 при таймауте.
+int run_child_io(const char *prog_path, const char *const *argv,
+                 const void *stdin_data, size_t stdin_len,
+                 char *out_buf, size_t out_cap, size_t *out_len,
+                 int timeout_ms, int *exit_code);
+
+// EN: Dynamic library loading (LoadLibraryA/GetProcAddress on Windows; dlopen/dlsym on POSIX).
+// RU: Динамическая загрузка библиотек (LoadLibraryA/GetProcAddress на Windows; dlopen/dlsym на POSIX).
+typedef void *dynlib_t;
+dynlib_t dynlib_open(const char *name);
+void *dynlib_sym(dynlib_t lib, const char *symbol);
+void dynlib_close(dynlib_t lib);
+
 // EN: Stop flags. g_stop: 1 = Ctrl+C-ish (graceful), 2 = console close / shutdown.
 // RU: Флаги остановки. g_stop: 1 = подобие Ctrl+C (мягко), 2 = закрытие консоли / выключение.
 extern volatile sig_atomic_t g_stop;
+// EN: Stop requested through the --control file (set by main/monitor, polled by long CPU batches).
+// RU: Запрос остановки через файл --control (ставится main/монитором, проверяется длинными CPU-пакетами).
+extern volatile sig_atomic_t g_ctrl_stop;
 // EN: stop files written (guarded by finish_lock); volatile: the Windows console-close handler
 // EN: polls it from its own thread while the main thread writes it.
 // RU: stop-файлы записаны (под finish_lock); volatile: обработчик закрытия консоли Windows

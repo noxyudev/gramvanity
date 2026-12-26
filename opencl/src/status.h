@@ -42,11 +42,29 @@ typedef enum {
 // RU: вместе с NUL, пропускается, а не усекается; files_truncated - предел числа записанных файлов,
 // RU: независимый от того, сколько путей сохранено.
 enum {
-    STATUS_RECENT_HITS    = 8,
-    STATUS_HIT_FILES_MAX  = 8,
-    STATUS_HIT_PATH_MAX   = 300,
-    STATUS_HIT_TARGETS_MAX = 64
+    STATUS_RECENT_HITS     = 8,
+    STATUS_HIT_FILES_MAX   = 8,
+    STATUS_HIT_PATH_MAX    = 300,
+    STATUS_HIT_TARGETS_MAX = 64,
+    STATUS_DEVICES_MAX     = 32
 };
+
+// EN: Static + dynamic descriptor for one active compute device in status.json devices[].
+// EN: Never contains phrases or keys.
+// RU: Описание одного активного вычислительного устройства для devices[] в status.json.
+// RU: Никогда не содержит фраз или ключей.
+typedef struct {
+    int      index;
+    char     device_key[512];
+    char     type[16];     // "dgpu" | "igpu" | "cpu"
+    char     backend[16];  // "cuda" | "opencl" | "cpu"
+    char     name[256];
+    char     runtime[128];
+    int      power;
+    uint64_t phrases;
+    uint32_t batch_n;
+    char     state[16];    // "starting" | "searching" | "stopping" | "stopped" | "failed"
+} StatusDevice;
 
 // EN: One pointer-free, phrase-free hit summary for the recent_hits ring (docs/ui.md section 3).
 // EN: It is a plain value structure on purpose: the future publication from handle_hit copies it
@@ -85,6 +103,23 @@ typedef struct {
     char ts[32];         // EN: ISO 8601 UTC, filled by the caller | RU: ISO 8601 UTC, заполняет вызывающий
 } StatusHit;
 
+// EN: Records the active compute device name and runtime version string for the status.json
+// EN: "gpu" and "opencl" fields. Call before status_init() once the device is selected.
+// RU: Запоминает имя активного вычислительного устройства и строку версии рантайма для полей
+// RU: "gpu" и "opencl" в status.json. Вызывать до status_init() после выбора устройства.
+void status_set_device_info(const char *name, const char *runtime_ver);
+// EN: Records the active backend name ("cuda", "opencl", "cpu") for the additive "backend"
+// EN: field in status.json v1.
+// RU: Запоминает имя активного бэкенда ("cuda", "opencl", "cpu") для аддитивного поля
+// RU: "backend" в status.json v1.
+void status_set_backend(const char *backend_name);
+// EN: Registers active compute devices for the additive "devices" array in status.json v1.
+// RU: Регистрирует активные устройства для аддитивного массива "devices" в status.json v1.
+void status_set_devices(const StatusDevice *devs, int n);
+// EN: Updates per-device live counters/state under stat_lock (safe from worker threads).
+// RU: Обновляет счётчики и состояние устройства под stat_lock (безопасно из потоков воркеров).
+void status_update_device(int slot, uint64_t phrases, uint32_t batch_n, const char *state);
+
 // EN: Initializes the status file and writes the initial `starting` record. Call once per process,
 // EN: after the GPU lock, the job folder and the run.lock attempt (docs/ui.md section 1.3 step 9);
 // EN: it initializes the module mutex, so never mutex_init it elsewhere. interval_ms is clamped to
@@ -122,30 +157,24 @@ int status_init(const char *path, int interval_ms);
 void status_set_state(StatusState st, const char *reason, const char *message);
 
 // EN: Periodic write: writes the current state only when interval_ms has elapsed since the previous
-// EN: write. Call it from the main search loop thread ONLY: the record reads the det.next /
-// EN: det.s1_next cursors, which the main loop thread alone writes (det_commit / det_commit_s1 and
-// EN: the ton-24 flush paths) and which stat_lock does NOT protect on the write side, so a
-// EN: snapshot taken by another thread would race those cursor writes. No-op while the status is
-// EN: disabled or finalized.
+// EN: write. det.next / det.s1_next are read under stat_lock (F2 closed), though the status module
+// EN: itself still intends periodic updates to be driven from the main search loop thread. No-op
+// EN: while the status is disabled or finalized.
 // RU: Периодическая запись: пишет текущее состояние, только если с предыдущей записи истёк
-// RU: interval_ms. Вызывать ТОЛЬКО из главного потока поискового цикла: запись читает курсоры
-// RU: det.next / det.s1_next, которые пишет исключительно главный поток (det_commit /
-// RU: det_commit_s1 и пути flush ton-24) и которые stat_lock со стороны записи НЕ защищает,
-// RU: поэтому снимок, взятый другим потоком, гонился бы с их записью. При отключённом или
-// RU: финализированном статусе - no-op.
+// RU: interval_ms. det.next / det.s1_next читаются под stat_lock (F2 закрыта), хотя сам модуль
+// RU: статуса по-прежнему вызывает периодические обновления из главного потока цикла. При
+// RU: отключённом или финализированном статусе - no-op.
 void status_tick(void);
 
 // EN: Forced write: same record as status_tick(), but ignoring the interval - the stop path calls
 // EN: it right after status_set_state(ST_STOPPING, ...) so the UI sees `stopping` before the
-// EN: checkpoint save finishes, and a terminal write may be preceded by one last refresh. Same
-// EN: thread contract as status_tick(): main search loop thread only, because the record reads the
-// EN: det.next / det.s1_next cursors that stat_lock does not protect on the write side.
+// EN: checkpoint save finishes, and a terminal write may be preceded by one last refresh.
+// EN: det.next / det.s1_next are synchronized under stat_lock (F2 closed).
 // RU: Принудительная запись: та же запись, что у status_tick(), но без учета интервала - путь
 // RU: остановки вызывает её сразу после status_set_state(ST_STOPPING, ...), чтобы UI увидел
 // RU: `stopping` до конца сохранения checkpoint, а терминальной записи может предшествовать
-// RU: последнее обновление данных. Тот же контракт потока, что у status_tick(): только главный
-// RU: поток поискового цикла, потому что запись читает курсоры det.next / det.s1_next, которые
-// RU: stat_lock со стороны записи не защищает.
+// RU: последнее обновление данных. det.next / det.s1_next синхронизированы под stat_lock
+// RU: (F2 закрыта).
 void status_force(void);
 
 // EN: Refreshes the retained snapshot from live state without writing the file (main search
@@ -171,12 +200,9 @@ void status_refresh_snapshot(void);
 // EN: state, reason, message and the timestamps come from the arguments and the current clock.
 // EN: The status_finalized flag is set even when the write fails, and the status is disabled
 // EN: afterwards: no later writer may overwrite the file, and a second call is a no-op.
-// EN: Stage 7/8 wiring contract: the emergency Windows console-close path must NOT call
-// EN: status_set_state() or status_force() - they read the det.next/det.s1_next cursors that only
-// EN: the main search loop thread writes and stat_lock does not protect on the write side, so a
-// EN: cursor read from the handler thread would race the loop. The handler uses only this
-// EN: thread-agnostic function: it touches no cursors itself and builds the record from the
-// EN: retained snapshot, which stays fully defined between writes.
+// EN: Stage 7/8 wiring contract: the emergency Windows console-close path still uses only this
+// EN: thread-agnostic function (which takes only status_lock and builds the record from the
+// EN: retained snapshot) to avoid taking stat_lock or performing extra work in the handler.
 // RU: Единственная терминальная запись (docs/ui.md раздел 3): нормальное завершение, --tries,
 // RU: --stop-after, остановка через control, сигналы и хук die() приходят сюда. st должен быть
 // RU: терминальным (stopped, completed, failed); прочее игнорируется. Берётся только status_lock -
@@ -190,13 +216,9 @@ void status_refresh_snapshot(void);
 // RU: определена, никогда не частичная); state, reason, message и отметки времени берутся из
 // RU: аргументов и текущих часов. Флаг status_finalized ставится даже при неудачной записи,
 // RU: затем статус отключается: ни один последующий писатель не перезапишет файл, а повторный
-// RU: вызов - no-op. Контракт интеграции Stage 7/8: аварийный путь обработчика закрытия консоли
-// RU: Windows НЕ вызывает status_set_state() или status_force() - они читают курсоры
-// RU: det.next/det.s1_next, которые пишет только главный поток поискового цикла и которые
-// RU: stat_lock со стороны записи не защищает, поэтому чтение курсоров из потока обработчика
-// RU: гонилось бы с циклом. Обработчик использует только эту потоконезависимую функцию: сама она
-// RU: курсоры не трогает и строит запись из retained-снимка, который между записями остаётся
-// RU: полностью определённым.
+// RU: вызов - no-op. Контракт интеграции Stage 7/8: аварийный путь обработчика закрытия консоли Windows
+// RU: по-прежнему использует только эту потоконезависимую функцию (берёт только status_lock и
+// RU: строит запись из retained-снимка), чтобы не брать stat_lock и не делать лишнюю работу.
 void status_finalize(StatusState st, const char *reason, const char *message);
 
 // EN: Adapter for platform.c's set_fatal_hook(): writes the terminal failed record via

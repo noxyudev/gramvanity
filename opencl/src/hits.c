@@ -22,7 +22,6 @@
 #include "crypto.h"
 #include "addresses.h"
 #include "checkpoint.h"
-#include "gpu.h"
 #include "status.h" // EN: STATUS_HIT_FILES_MAX / STATUS_HIT_PATH_MAX of the hit summary
                     // RU: STATUS_HIT_FILES_MAX / STATUS_HIT_PATH_MAX сводки хита
 #include "runlock.h"
@@ -34,6 +33,22 @@
 #include <string.h>
 
 #include "third_party/monocypher/monocypher.h"
+
+static char hits_dev_name[256];
+static char hits_backend_name[32] = "opencl";
+static char hits_dev_summary[16384];
+
+void hits_set_device_name(const char *name) {
+    snprintf(hits_dev_name, sizeof hits_dev_name, "%s", name ? name : "");
+}
+
+void hits_set_backend_name(const char *name) {
+    snprintf(hits_backend_name, sizeof hits_backend_name, "%s", (name && name[0]) ? name : "opencl");
+}
+
+void hits_set_devices_summary(const char *summary) {
+    snprintf(hits_dev_summary, sizeof hits_dev_summary, "%s", summary ? summary : "");
+}
 
 mutex_t finish_lock;
 char g_stop_path[4096];
@@ -49,187 +64,33 @@ static size_t sapp(char *buf, size_t cap, size_t o, const char *fmt, ...) {
     return o + (size_t)w >= cap ? cap - 1 : o + (size_t)w;
 }
 
-#ifdef _WIN32
-// EN: WSL ships bash.exe as an app-execution alias in these two places. It is not MSYS2 and cannot
-// EN: run the native Windows paths given to the verifiers, so PATH scanning skips it.
-// RU: WSL поставляет bash.exe как alias запуска приложений в этих двух местах. Это не MSYS2, и он не
-// RU: может работать с нативными путями Windows, которые получают верификаторы, поэтому сканирование
-// RU: PATH его пропускает.
-static int is_wsl_bash(const char *cand) {
-    char win[MAX_PATH], local[MAX_PATH], probe[MAX_PATH * 2];
-    DWORD n = GetWindowsDirectoryA(win, sizeof win);
-    if (n > 0 && n < sizeof win) {
-        snprintf(probe, sizeof probe, "%s\\System32\\bash.exe", win);
-        if (!_stricmp(cand, probe)) return 1;
-        snprintf(probe, sizeof probe, "%s\\SysWOW64\\bash.exe", win);
-        if (!_stricmp(cand, probe)) return 1;
-    }
-    n = GetEnvironmentVariableA("LOCALAPPDATA", local, sizeof local);
-    if (n > 0 && n < sizeof local) {
-        snprintf(probe, sizeof probe, "%s\\Microsoft\\WindowsApps\\bash.exe", local);
-        if (!_stricmp(cand, probe)) return 1;
-    }
-    return 0;
-}
-
-// EN: Finds an MSYS2/Cygwin bash: PATH first, then the usual MSYS2 install locations.
-// RU: Ищет bash из MSYS2/Cygwin: сначала PATH, затем обычные места установки MSYS2.
-static int find_bash(char *out, size_t cap) {
-    const char *path = getenv("PATH");
-    while (path && *path) {
-        const char *end = strchr(path, ';');
-        size_t len = end ? (size_t)(end - path) : strlen(path);
-        while (len && path[0] == ' ') { path++; len--; }
-        while (len && path[len - 1] == ' ') len--;
-        if (len >= 2 && path[0] == '"' && path[len - 1] == '"') { path++; len -= 2; }
-        if (len) {
-            char cand[MAX_PATH * 2];
-            int m = snprintf(cand, sizeof cand, "%.*s\\bash.exe", (int)len, path);
-            if (m > 0 && (size_t)m < sizeof cand && GetFileAttributesA(cand) != INVALID_FILE_ATTRIBUTES &&
-                !is_wsl_bash(cand)) {
-                snprintf(out, cap, "%s", cand);
-                return 1;
-            }
-        }
-        if (!end) break;
-        path = end + 1;
-    }
-    static const char *fallback[] = {"C:\\msys64\\usr\\bin\\bash.exe", "C:\\msys32\\usr\\bin\\bash.exe"};
-    for (size_t i = 0; i < sizeof fallback / sizeof fallback[0]; i++) {
-        if (GetFileAttributesA(fallback[i]) != INVALID_FILE_ATTRIBUTES) {
-            snprintf(out, cap, "%s", fallback[i]);
-            return 1;
-        }
-    }
-    return 0;
-}
-
-// EN: Quotes one argument for the Windows command-line parser used by CreateProcessA. The result
-// EN: wraps the argument in quotes and escapes what the parser treats as special, so bash receives
-// EN: exactly the original command string (including the quotes around the verifier path).
-// RU: Экранирует один аргумент для разборщика командной строки Windows, который использует
-// RU: CreateProcessA. Результат оборачивает аргумент в кавычки и экранирует то, что разборщик считает
-// RU: специальным, поэтому bash получает ровно исходную строку команды (включая кавычки вокруг пути
-// RU: верификатора).
-static int win_quote_arg(const char *arg, char *out, size_t cap) {
-    size_t o = 0;
-    if (cap < 3) return 0;
-    out[o++] = '"';
-    for (size_t i = 0; arg[i];) {
-        if (arg[i] == '\\') {
-            size_t run = 0;
-            while (arg[i + run] == '\\') run++;
-            int quote_next = arg[i + run] == '"' || arg[i + run] == 0;
-            size_t need = run * (quote_next ? 2 : 1);
-            if (o + need + 2 > cap) return 0;
-            for (size_t k = 0; k < need; k++) out[o++] = '\\';
-            i += run;
-        } else if (arg[i] == '"') {
-            if (o + 3 > cap) return 0;
-            out[o++] = '\\';
-            out[o++] = '"';
-            i++;
-        } else {
-            if (o + 2 > cap) return 0;
-            out[o++] = arg[i++];
-        }
-    }
-    out[o++] = '"';
-    out[o] = 0;
-    return 1;
-}
-#endif
-
-// EN: Runs one verifier: sends {"words": phrase, [mode, net]} on stdin, reads its JSON answer from a
-// EN: temp file. Fills uq / pub / as and, in tg-wallet mode, signpub (signpub must then be non-NULL).
-// EN: On Windows the verifier runs under MSYS2 bash (CreateProcessA, stdin pipe, stdout temp file,
-// EN: stderr NUL) instead of popen, which would go through cmd.exe. Returns 0 if it could not run.
-// RU: Запускает один верификатор: отправляет {"words": phrase, [mode, net]} в stdin, читает его
-// RU: JSON-ответ из временного файла. Заполняет uq / pub / as и, в режиме tg-wallet, signpub (тогда
-// RU: signpub должен быть не NULL). На Windows верификатор запускается через bash MSYS2
-// RU: (CreateProcessA, канал stdin, stdout во временный файл, stderr в NUL), а не через popen,
-// RU: который пошёл бы через cmd.exe. Возвращает 0, если запустить не удалось.
-static int run_verifier(const char *cmd_prefix, const char *phrase, char *uq, char *pub, char *as, char *signpub) {
-    char tmp[4200];
-    snprintf(tmp, sizeof tmp, "%s%cresults", root_dir, PATH_SEP);
-    mkdir_p(tmp);
-    // EN: the pid keeps the name unique across concurrent runs and leftover files of a crash
-    // RU: pid делает имя уникальным для параллельных запусков и не пересекается с файлами после сбоя
-    snprintf(tmp, sizeof tmp, "%s%cresults%cverify-%d.tmp", root_dir, PATH_SEP, PATH_SEP, process_id());
-#ifdef _WIN32
-    char bash[MAX_PATH];
-    if (!find_bash(bash, sizeof bash)) return 0;
-
-    char quoted[10000], line[11000];
-    if (!win_quote_arg(cmd_prefix, quoted, sizeof quoted)) return 0;
-    int ll = snprintf(line, sizeof line, "\"%s\" -c %s", bash, quoted);
-    if (ll <= 0 || (size_t)ll >= sizeof line) return 0;
-
-    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
-    HANDLE in_rd = NULL, in_wr = NULL, out_h = INVALID_HANDLE_VALUE, nul_h = INVALID_HANDLE_VALUE;
-    PROCESS_INFORMATION pi;
-    memset(&pi, 0, sizeof pi);
-    int started = 0;
-
-    if (!CreatePipe(&in_rd, &in_wr, &sa, 0)) return 0;
-    SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
-    out_h = CreateFileA(tmp, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    nul_h = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
-    if (out_h != INVALID_HANDLE_VALUE && nul_h != INVALID_HANDLE_VALUE) {
-        STARTUPINFOA si;
-        memset(&si, 0, sizeof si);
-        si.cb = sizeof si;
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = in_rd;
-        si.hStdOutput = out_h;
-        si.hStdError = nul_h;
-        started = CreateProcessA(bash, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
-    }
-    CloseHandle(in_rd);
-    if (out_h != INVALID_HANDLE_VALUE) CloseHandle(out_h);
-    if (nul_h != INVALID_HANDLE_VALUE) CloseHandle(nul_h);
-    if (!started) {
-        CloseHandle(in_wr);
-        remove(tmp);
-        return 0;
-    }
-    CloseHandle(pi.hThread);
-
+// EN: Runs one verifier directly via run_child_io() (no MSYS2 bash, no shell, no fork(), no
+// EN: scratch file): sends {"words": phrase, [mode, net]} on stdin and reads its JSON answer
+// EN: from stdout. Fills uq / pub / as and, in tg-wallet mode, signpub (non-NULL). Returns 0
+// EN: if the verifier could not run or returned a non-zero exit / invalid answer.
+// RU: Запускает верификатор напрямую через run_child_io() (без bash MSYS2, без shell, без fork()
+// RU: и без временного файла): отправляет {"words": phrase, [mode, net]} в stdin и читает
+// RU: JSON-ответ из stdout. Заполняет uq / pub / as и, в режиме tg-wallet, signpub (не NULL).
+// RU: Возвращает 0, если верификатор не запустился или вернул ошибку / некорректный ответ.
+static int run_verifier(const char *verifier_exe, const char *phrase, char *uq, char *pub, char *as, char *signpub) {
     char input[4400];
     int ilen = opt.mode == TG
                    ? snprintf(input, sizeof input, "{\"words\":\"%s\",\"mode\":\"tg\",\"net\":\"%s\"}\n", phrase,
                               opt.testnet ? "testnet" : "mainnet")
                    : snprintf(input, sizeof input, "{\"words\":\"%s\"}\n", phrase);
-    int sent = 0;
-    if (ilen > 0 && (size_t)ilen < sizeof input) {
-        DWORD written = 0;
-        sent = WriteFile(in_wr, input, (DWORD)ilen, &written, NULL) && written == (DWORD)ilen;
-    }
-    CloseHandle(in_wr); // EOF for bash
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    CloseHandle(pi.hProcess);
-    if (!sent) {
-        remove(tmp);
+    if (ilen <= 0 || (size_t)ilen >= sizeof input) {
+        crypto_wipe(input, sizeof input);
         return 0;
     }
-#else
-    char cmd[9000];
-    snprintf(cmd, sizeof cmd, "%s > \"%s\" 2>/dev/null", cmd_prefix, tmp);
-    FILE *p = popen(cmd, "w");
-    if (!p) return 0;
-    if (opt.mode == TG)
-        fprintf(p, "{\"words\":\"%s\",\"mode\":\"tg\",\"net\":\"%s\"}\n", phrase, opt.testnet ? "testnet" : "mainnet");
-    else
-        fprintf(p, "{\"words\":\"%s\"}\n", phrase);
-    pclose(p);
-#endif
-    FILE *f = fopen(tmp, "rb");
-    if (!f) return 0;
-    char buf[2048] = {0};
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    remove(tmp);
-    buf[n] = 0;
+    const char *argv[2] = {verifier_exe, NULL};
+    char buf[4096] = {0};
+    size_t n = 0;
+    int rc = -1;
+    // EN: Bounded 30 s timeout prevents a stalled verifier child from holding hit_lock forever.
+    // RU: Ограничение 30 с не даёт зависшему верификатору навечно удерживать hit_lock.
+    int sp = run_child_io(verifier_exe, argv, input, (size_t)ilen, buf, sizeof buf, &n, 30000, &rc);
+    crypto_wipe(input, sizeof input);
+    if (sp != 0 || rc != 0 || n == 0) return 0;
     const char *keys[4] = {"\"uq\":\"", "\"pub\":\"", "\"as\":\"", "\"signpub\":\""};
     char *outs[4] = {uq, pub, as, signpub};
     for (int k = 0; k < (signpub ? 4 : 3); k++) {
@@ -327,7 +188,7 @@ static const char *shorten(const char *path) {
 static int write_hit_files(const uint8_t *matched, int ok, uint64_t cand_index, int nw,
                            const char *phrase, const char *sign_phrase, const char *pubhex,
                            const char *signhex, const char *uq, const char *eq, const char *checks,
-                           const char *shown, HitFilesOut *out) {
+                           const char *shown, const char *matched_form, HitFilesOut *out) {
     char names[2048] = "";
     char display_names[4096] = "";
     char matched_text[16384] = "";
@@ -362,6 +223,8 @@ static int write_hit_files(const uint8_t *matched, int ok, uint64_t cand_index, 
     size_t o = 0;
     o = sapp(text, sizeof text, o, "=== %s %s\n", ok ? "HIT (verified)" : "UNVERIFIED HIT, DO NOT USE", stamp);
     o = sapp(text, sizeof text, o, "%s", matched_text);
+    if (matched_form && matched_form[0])
+        o = sapp(text, sizeof text, o, "matched form: %s\n", matched_form);
     if (det.enabled) {
         o = sapp(text, sizeof text, o, "candidate index: %llu\n", (unsigned long long)cand_index);
         o = sapp(text, sizeof text, o, "search key (SECRET, also opens every other candidate of this job): %s\n", keyhex);
@@ -482,6 +345,7 @@ static int write_hit_files(const uint8_t *matched, int ok, uint64_t cand_index, 
         }
     }
     crypto_wipe(text, sizeof text);
+    crypto_wipe(keyhex, sizeof keyhex);
     free(outs);
     printf(tr("%s %s  [%s]  %s \"%s\" index %llu  %s %s\n",
               "%s %s  [%s]  %s \"%s\" индекс %llu  %s %s\n"),
@@ -494,7 +358,10 @@ static int write_hit_files(const uint8_t *matched, int ok, uint64_t cand_index, 
 }
 
 static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const uint8_t pub_gpu[32],
-                       const uint8_t *matched, uint64_t cand_index, const char *addr_shown) {
+                       const uint8_t *matched, uint64_t cand_index, const char *addr_uq,
+                       const char *addr_eq) {
+    int both = (opt.form == FORM_BOTH);
+    const char *addr_shown = (opt.form == FORM_EQ) ? addr_eq : addr_uq;
     mutex_lock(&hit_lock);
     uint8_t *active = calloc((size_t)(n_targets ? n_targets : 1), 1);
     if (!active) die(tr("out of memory", "не хватает памяти"));
@@ -504,8 +371,23 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
     mutex_lock(&stat_lock);
     for (int i = 0; i < n_targets; i++) {
         if (!matched[i]) continue;
-        active[i] = (uint8_t)(!target_done_locked(&targets[i]) &&
-                              target_fills_pattern_locked(&targets[i], addr_shown));
+        if (both) {
+            // EN: bit 0 = UQ matched and fills a needed pattern; bit 1 = EQ matched and fills one.
+            // EN: Keeping per-form bits avoids reporting UQ+EQ when one form only hit an already-full
+            // EN: --all-patterns variant.
+            // RU: бит 0 = UQ совпал и закрывает нужный шаблон; бит 1 = EQ совпал и закрывает его.
+            // RU: Поформовые биты не дают вывести UQ+EQ, если одна форма совпала лишь с уже полным
+            // RU: вариантом --all-patterns.
+            int mu_need = target_matches(&targets[i], addr_uq) &&
+                          target_fills_pattern_locked(&targets[i], addr_uq);
+            int me_need = target_matches(&targets[i], addr_eq) &&
+                          target_fills_pattern_locked(&targets[i], addr_eq);
+            active[i] = target_done_locked(&targets[i]) ? 0
+                      : (uint8_t)((mu_need ? 1 : 0) | (me_need ? 2 : 0));
+        } else {
+            active[i] = (uint8_t)(!target_done_locked(&targets[i]) &&
+                                  target_fills_pattern_locked(&targets[i], addr_shown));
+        }
         if (active[i]) {
             any_active = 1;
         } else if (targets[i].all_patterns) {
@@ -516,6 +398,15 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
     }
     mutex_unlock(&stat_lock);
     if (!any_active) {
+        if (both) {
+            int dm_u = 0, dm_e = 0;
+            for (int i = 0; i < n_targets; i++) {
+                if (!matched[i]) continue;
+                if (target_matches(&targets[i], addr_uq)) dm_u = 1;
+                if (target_matches(&targets[i], addr_eq)) dm_e = 1;
+            }
+            if (dm_e && !dm_u) addr_shown = addr_eq;
+        }
         mutex_unlock(&hit_lock);
         if (full_names[0])
             printf(tr("hit %s matches %s %s but every pattern it fits already has its --count (--all-patterns); not saved\n",
@@ -537,6 +428,7 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
         bip39_key(sign_phrase, sign_len, spriv);
         ed25519_public(spriv, sign_pub);
         crypto_wipe(spriv, sizeof spriv);
+        crypto_wipe(sidx, sizeof sidx);
     }
     char vphrase[400]; // what the verifiers get: the complete phrase
     if (opt.mode == TG) snprintf(vphrase, sizeof vphrase, "%s %s", phrase, sign_phrase);
@@ -560,10 +452,26 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
     friendly(id, 1, eq);
     hexs(pub, 32, pubhex);
     if (opt.mode == TG) hexs(sign_pub, 32, signhex);
-    const char *shown = opt.bounceable ? eq : uq;
     int ok = memcmp(priv, priv_gpu, 32) == 0 && memcmp(pub, pub_gpu, 32) == 0;
-    for (int i = 0; i < n_targets && ok; i++)
-        if (active[i] && !target_matches(&targets[i], shown)) ok = 0;
+    int match_uq = 0, match_eq = 0;
+    for (int i = 0; i < n_targets; i++) {
+        if (!active[i]) continue;
+        int mu = both ? ((active[i] & 1) && target_matches(&targets[i], uq))
+                      : (opt.form == FORM_UQ && target_matches(&targets[i], uq));
+        int me = both ? ((active[i] & 2) && target_matches(&targets[i], eq))
+                      : (opt.form == FORM_EQ && target_matches(&targets[i], eq));
+        if (mu) match_uq = 1;
+        if (me) match_eq = 1;
+        if (!(mu || me)) ok = 0;
+    }
+    const char *shown = (both ? (match_eq && !match_uq) : (opt.form == FORM_EQ)) ? eq : uq;
+    const char *matched_form = NULL;
+    if (both) {
+        if (match_uq && match_eq) matched_form = opt.testnet ? "0Q+kQ" : "UQ+EQ";
+        else if (match_eq) matched_form = opt.testnet ? "kQ" : "EQ";
+        else if (match_uq) matched_form = opt.testnet ? "0Q" : "UQ";
+        else matched_form = "none";
+    }
     char checks[512];
     snprintf(checks, sizeof checks, "%s", ok ? "CPU re-derivation OK" : "CPU re-derivation MISMATCH");
     // EN: 2. a phrase that is valid in both formats would be read differently by wallets: skip it.
@@ -588,6 +496,7 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
         crypto_wipe(phrase, sizeof phrase);
         crypto_wipe(sign_phrase, sizeof sign_phrase);
         crypto_wipe(vphrase, sizeof vphrase);
+        crypto_wipe(priv, sizeof priv);
         free(active);
         mutex_unlock(&hit_lock);
         return;
@@ -596,14 +505,14 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
     // RU: 3. независимый верификатор (tonutils-go)
     const char *want = opt.mode == TON24 ? "ton" : opt.mode == TG ? "tg" : "bip39";
     if (opt.verify) {
-        char cmd[4400];
+        char exe[4400];
 #ifdef _WIN32
-        snprintf(cmd, sizeof cmd, "\"%s%cverify-go%cw5addr.exe\"", root_dir, PATH_SEP, PATH_SEP);
+        snprintf(exe, sizeof exe, "%s%cverify-go%cw5addr.exe", root_dir, PATH_SEP, PATH_SEP);
 #else
-        snprintf(cmd, sizeof cmd, "\"%s%cverify-go%cw5addr\"", root_dir, PATH_SEP, PATH_SEP);
+        snprintf(exe, sizeof exe, "%s%cverify-go%cw5addr", root_dir, PATH_SEP, PATH_SEP);
 #endif
         char vuq[128], vpub[128], vas[128], vsign[128] = "";
-        int ran = run_verifier(cmd, vphrase, vuq, vpub, vas, opt.mode == TG ? vsign : NULL);
+        int ran = run_verifier(exe, vphrase, vuq, vpub, vas, opt.mode == TG ? vsign : NULL);
         size_t l = strlen(checks);
         if (ran && !strcmp(vuq, uq) && !strcmp(vpub, pubhex) && !strcmp(vas, want) &&
             (opt.mode != TG || !strcmp(vsign, signhex))) {
@@ -619,7 +528,7 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
     HitFilesOut out = {0}; // EN: zeroed: no field of the summary may stay uninitialized
                            // RU: обнулена: ни одно поле сводки не должно остаться неинициализированным
     int wrote = write_hit_files(active, ok, cand_index, nw, phrase, sign_phrase, pubhex, signhex,
-                                uq, eq, checks, shown, &out);
+                                uq, eq, checks, shown, matched_form, &out);
     // EN: Stage 4: the recent-hits summary of THIS hit only (docs/ui.md section 3). Zero-initialized:
     // EN: files_path_truncated must never stay uninitialized. Strictly no cumulative values here
     // EN: (hit_files[], hits_found, verified, targets[i].hits) and no phrase or key. index is filled
@@ -656,7 +565,8 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
         for (int i = 0; i < n_targets; i++)
             if (active[i]) {
                 targets[i].hits++;
-                target_count_pattern_hits_locked(&targets[i], addr_shown);
+                if (both) target_count_pattern_hits_locked_both(&targets[i], uq, eq);
+                else target_count_pattern_hits_locked(&targets[i], shown);
             }
         hits_found++;
         if (ok) verified++;
@@ -679,6 +589,7 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
     crypto_wipe(phrase, sizeof phrase);
     crypto_wipe(sign_phrase, sizeof sign_phrase);
     crypto_wipe(vphrase, sizeof vphrase);
+    crypto_wipe(priv, sizeof priv);
     if (!ok && wrote && !unverified_hint_printed) {
         printf(tr("note: this hit is saved and counts toward the target counts, but the external verifier did not confirm it.\n"
                   "      run \"go build -o verify-go/w5addr ./verify-go\" (or use the prebuilt binary), or pass --no-verify.\n",
@@ -691,32 +602,77 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
     mutex_unlock(&hit_lock);
 }
 
+int candidate_matches_pub(const uint8_t pub_gpu[32]) {
+    if (!n_targets) return 0;
+    uint8_t id[32];
+    char addr_uq[49] = "", addr_eq[49] = "";
+    account_id_for_mode(pub_gpu, id);
+    if (opt.form == FORM_BOTH) {
+        friendly(id, 0, addr_uq);
+        if (targets_have_suffix()) friendly(id, 1, addr_eq);
+    } else if (opt.form == FORM_EQ) {
+        friendly(id, 1, addr_eq);
+    } else {
+        friendly(id, 0, addr_uq);
+    }
+    uint8_t stack_matched[1024];
+    uint8_t *matched = n_targets <= (int)sizeof stack_matched
+                           ? stack_matched
+                           : malloc((size_t)n_targets);
+    if (!matched) die(tr("out of memory", "не хватает памяти"));
+    memset(matched, 0, (size_t)n_targets);
+    int any;
+    if (opt.form == FORM_BOTH) {
+        any = targets_match_all(addr_uq, matched);
+        if (!any && addr_eq[0]) any = targets_match_all(addr_eq, matched);
+    } else {
+        any = targets_match_all(opt.form == FORM_EQ ? addr_eq : addr_uq, matched);
+    }
+    if (matched != stack_matched) free(matched);
+    return any;
+}
+
 void finish(const int *idx, int nw, const uint8_t priv[32], const uint8_t pub_gpu[32], uint64_t cand_index) {
     const uint8_t *pub = pub_gpu;
     uint8_t id[32];
-    char addr[49];
+    char addr_uq[49] = "", addr_eq[49] = "";
     account_id_for_mode(pub, id);
-    friendly(id, opt.bounceable, addr);
+    if (opt.form == FORM_BOTH) {
+        friendly(id, 0, addr_uq);
+        if (targets_have_suffix()) friendly(id, 1, addr_eq);
+    } else if (opt.form == FORM_EQ) {
+        friendly(id, 1, addr_eq);
+    } else {
+        friendly(id, 0, addr_uq);
+    }
     if (opt.dump) {
+        // EN: Serialize dump_fp writes under hit_lock (stat_lock holds only the scalar counter).
+        // RU: Сериализуем запись в dump_fp под hit_lock (под stat_lock только скалярный счётчик).
+        mutex_lock(&hit_lock);
         mutex_lock(&stat_lock);
-        if (dumped < opt.dump) {
+        int do_dump = (dumped < opt.dump);
+        if (do_dump) dumped++;
+        mutex_unlock(&stat_lock);
+        if (do_dump && dump_fp) {
             char phrase[256], uq[49], ph[65];
             size_t pl = phrase_bytes(idx, nw, phrase);
-            friendly(id, 0, uq);
+            if (addr_uq[0]) memcpy(uq, addr_uq, sizeof uq);
+            else friendly(id, 0, uq);
             hexs(pub, 32, ph);
+            const char *src_name = hits_backend_name[0] ? hits_backend_name : "opencl";
             if (opt.mode == TG) {
                 int sidx[12]; // the dump holds the full 24 words: anchor + signing half
                 tg_signing_indices(cand_index, sidx);
                 phrase[pl] = ' ';
                 phrase_bytes(sidx, 12, phrase + pl + 1);
-                fprintf(dump_fp, "{\"words\":\"%s\",\"uq\":\"%s\",\"pub\":\"%s\",\"mode\":\"tg\",\"net\":\"%s\",\"src\":\"opencl\"}\n",
-                        phrase, uq, ph, opt.testnet ? "testnet" : "mainnet");
+                fprintf(dump_fp, "{\"words\":\"%s\",\"uq\":\"%s\",\"pub\":\"%s\",\"mode\":\"tg\",\"net\":\"%s\",\"src\":\"%s\"}\n",
+                        phrase, uq, ph, opt.testnet ? "testnet" : "mainnet", src_name);
             } else {
-                fprintf(dump_fp, "{\"words\":\"%s\",\"uq\":\"%s\",\"pub\":\"%s\",\"src\":\"opencl\"}\n", phrase, uq, ph);
+                fprintf(dump_fp, "{\"words\":\"%s\",\"uq\":\"%s\",\"pub\":\"%s\",\"src\":\"%s\"}\n", phrase, uq, ph, src_name);
             }
-            dumped++;
+            crypto_wipe(phrase, sizeof phrase);
         }
-        mutex_unlock(&stat_lock);
+        mutex_unlock(&hit_lock);
         return;
     }
     if (n_targets) {
@@ -732,8 +688,19 @@ void finish(const int *idx, int nw, const uint8_t priv[32], const uint8_t pub_gp
                                : malloc((size_t)n_targets);
         if (!matched) die(tr("out of memory", "не хватает памяти"));
         memset(matched, 0, (size_t)n_targets);
-        int any = targets_match_all(addr, matched);
-        if (any) handle_hit(idx, nw, priv, pub, matched, cand_index, addr);
+        int any;
+        if (opt.form == FORM_BOTH) {
+            any = targets_match_all(addr_uq, matched);
+            if (addr_eq[0]) any |= targets_match_all(addr_eq, matched);
+        } else {
+            any = targets_match_all(opt.form == FORM_EQ ? addr_eq : addr_uq, matched);
+        }
+        // EN: when targets_have_suffix() is false, addr_eq is empty and prefixes match identically
+        // EN: on UQ and EQ; handle_hit() re-derives both true addresses before writing hit files.
+        // RU: если targets_have_suffix() == 0, addr_eq пуст и префиксы одинаковы для UQ и EQ;
+        // RU: handle_hit() заново выводит оба настоящих адреса перед записью файлов хита.
+        if (any) handle_hit(idx, nw, priv, pub, matched, cand_index, addr_uq,
+                            addr_eq[0] ? addr_eq : addr_uq);
         if (matched != stack_matched) free(matched);
     }
 }
@@ -747,7 +714,7 @@ void finish(const int *idx, int nw, const uint8_t priv[32], const uint8_t pub_gp
 static char *stop_text;
 static size_t stop_text_cap;
 
-static char *stop_text_reserve(void) {
+static char *stop_text_reserve(int in_handler) {
     size_t need = 32768;
     for (int i = 0; i < n_targets; i++) {
         const Target *t = &targets[i];
@@ -755,7 +722,8 @@ static char *stop_text_reserve(void) {
         for (int k = 0; k < t->n_pre; k++) need += strlen(t->pre[k].str) + 16;
         for (int k = 0; k < t->n_suf; k++) need += strlen(t->suf[k].str) + 16;
     }
-    need += (size_t)n_hit_files * 512;
+    if (!in_handler)
+        need += (size_t)n_hit_files * 512 + strlen(hits_dev_summary);
     if (need > stop_text_cap) {
         char *p = realloc(stop_text, need);
         if (!p) return NULL;
@@ -765,19 +733,9 @@ static char *stop_text_reserve(void) {
     return stop_text;
 }
 
-// EN: Writes stop-<mode>-...txt with everything needed to understand and continue the session, saves
-// EN: the checkpoint, and (outside a signal handler) prints a summary and exits. Idempotent via
-// EN: finish_lock. The report is human-readable prose in the run language; the anchor labels the
-// EN: tests and scripts look for ("deterministic search: indices", "random mode: progress cannot be
-// EN: resumed") stay identical in English.
-// RU: Пишет stop-<режим>-...txt со всем, что нужно для понимания и продолжения сессии, сохраняет
-// RU: checkpoint и (вне обработчика сигнала) печатает сводку и выходит. Идемпотентно через
-// RU: finish_lock. Отчёт — человекочитаемый текст на языке запуска; опорные метки, которые ищут
-// RU: тесты и скрипты ("deterministic search: indices", "random mode: progress cannot be resumed"),
-// RU: в английском варианте остаются неизменными.
-static void write_stop_file(const char *reason) {
+static void write_stop_file(const char *reason, int in_handler) {
     char ts[32], stamp[64], name[512];
-    char *text = stop_text_reserve();
+    char *text = stop_text_reserve(in_handler);
     if (!text) die(tr("out of memory", "не хватает памяти"));
     size_t cap = stop_text_cap;
     ts_name(ts, sizeof ts);
@@ -787,10 +745,12 @@ static void write_stop_file(const char *reason) {
     int hits = verified;
     int found = hits_found;
     int skipped_now = skipped;
+    uint64_t det_next_now = det.enabled ? det.next : 0;
+    uint64_t det_s1_now = det.enabled ? det.s1_next : 0;
     mutex_unlock(&stat_lock);
     double elapsed = now_sec() - session_start_time;
     double rate = elapsed > 0.001 ? (done - session_start_done) / elapsed : 0;
-    uint64_t resume_at = det.enabled ? det.next : 0;
+    uint64_t resume_at = det_next_now;
     if (det.enabled)
         snprintf(name, sizeof name, "stop-%s-idx%llu-%s.txt", MODE_NAME[opt.mode], (unsigned long long)resume_at, ts);
     else
@@ -808,7 +768,9 @@ static void write_stop_file(const char *reason) {
     o = sapp(text, cap, o,
              tr("mode: %s, form: %s, GPU: %s, CPU threads: %d\n",
                 "режим: %s, форма: %s, GPU: %s, потоков CPU: %d\n"),
-             MODE_NAME[opt.mode], form_name(), gpu.name[0] ? gpu.name : "?", opt.threads);
+             MODE_NAME[opt.mode], form_name(), hits_dev_name[0] ? hits_dev_name : "?", opt.threads);
+    if (!in_handler && hits_dev_summary[0])
+        o = sapp(text, cap, o, "%s", hits_dev_summary);
     o = sapp(text, cap, o, tr("wallet: %s\n", "кошелёк: %s\n"), wallet_desc());
     o = sapp(text, cap, o, tr("targets (%d):\n", "цели (%d):\n"), n_targets);
     for (int i = 0; i < n_targets; i++) {
@@ -851,21 +813,27 @@ static void write_stop_file(const char *reason) {
                 "хиты: сохранено уникальных адресов: %d (прошли все включённые проверки: %d, не прошли: %d), "
                 "пропущено (неоднозначных): %d\n"),
              found, hits, found > hits ? found - hits : 0, skipped_now);
-    for (int k = 0; k < n_hit_files; k++)
-        o = sapp(text, cap, o, tr("hit file: %s\n", "hit-файл: %s\n"), hit_files[k]);
+    // EN: In the Windows console-close handler (in_handler != 0) workers may still be inside
+    // EN: handle_hit(); skip hit_files[] to stay data-race-free without taking hit_lock inside finish_lock.
+    // RU: В обработчике закрытия консоли Windows (in_handler != 0) воркеры могут быть внутри
+    // RU: handle_hit(); пропускаем hit_files[], чтобы не брать hit_lock под finish_lock и избежать гонки.
+    if (!in_handler) {
+        for (int k = 0; k < n_hit_files; k++)
+            o = sapp(text, cap, o, tr("hit file: %s\n", "hit-файл: %s\n"), hit_files[k]);
+    }
     if (det.enabled) {
         o = sapp(text, cap, o,
                  tr("deterministic search: indices [%llu, %s), confirmed resume index %llu, stage-1 frontier %llu (%.0f candidates derived in total)\n",
                     "детерминированный поиск: индексы [%llu, %s), подтверждённый индекс продолжения %llu, "
                     "граница стадии 1 %llu (всего выведено кандидатов: %.0f)\n"),
                  (unsigned long long)det.start, det.has_end ? tr("bounded", "ограничен") : tr("unbounded", "без границы"),
-                 (unsigned long long)det.next, (unsigned long long)det.s1_next, done);
+                 (unsigned long long)det_next_now, (unsigned long long)det_s1_now, done);
         if (det.has_end)
             o = sapp(text, cap, o,
                      tr("range end (exclusive): %llu, %.4f%% complete\n",
                         "конец диапазона (не включая): %llu, завершено %.4f%%\n"),
                      (unsigned long long)det.end,
-                     100.0 * (double)(det.s1_next - det.start) / (double)(det.end - det.start));
+                     100.0 * (double)(det_s1_now - det.start) / (double)(det.end - det.start));
         else
             o = sapp(text, cap, o, tr("range end: unlimited\n", "конец диапазона: без ограничения\n"));
         o = sapp(text, cap, o, tr("checkpoint (SECRET, keep private): %s\n",
@@ -875,6 +843,7 @@ static void write_stop_file(const char *reason) {
         char keyhex[65];
         hexs(det.key, 32, keyhex);
         o = sapp(text, cap, o, tr("search key (SECRET): %s\n", "ключ поиска (СЕКРЕТ): %s\n"), keyhex);
+        crypto_wipe(keyhex, sizeof keyhex);
     } else {
         o = sapp(text, cap, o,
                  tr("random mode: progress cannot be resumed; run without --random for a resumable deterministic search\n",
@@ -901,7 +870,7 @@ void save_all_and_report_status(const char *reason, StatusState final_state,
         save_started = 1;
         did_work = 1;
         if (det.enabled && !opt.dump) save_failed = checkpoint_save() != 0;
-        if (!opt.dump && !opt.bench) write_stop_file(reason);
+        if (!opt.dump && !opt.bench) write_stop_file(reason, in_handler);
         // EN: clean exits (completed or stopped) remove the diagnostic run.lock snapshot
         // EN: (docs/ui.md section 3.1) inside finish_lock before g_finished = 1, so the removal
         // EN: runs at most once, finishes before win_ctrl_handler observes g_finished == 1, and

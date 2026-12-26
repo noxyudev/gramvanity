@@ -7,6 +7,7 @@
 #include "i18n.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -22,12 +23,19 @@
 #include <process.h>
 #include <sys/stat.h>
 #else
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+extern char **environ;
 #endif
 #ifdef __linux__
 #include <sys/random.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #endif
 #ifdef _WIN32
 static void restrict_to_current_user(const char *path); // EN: defined below | RU: определена ниже
@@ -284,7 +292,9 @@ int cpu_count(void) {
 #endif
 }
 
-void exe_dir(char *out, size_t n) {
+int exe_path(char *out, size_t n) {
+    if (!out || n == 0) return -1;
+    out[0] = 0;
     char p[4096] = {0};
 #if defined(_WIN32)
     // EN: resolve from the wide executable path and convert to UTF-8: GetModuleFileNameA
@@ -303,22 +313,31 @@ void exe_dir(char *out, size_t n) {
         p[0] = 0; // EN: truncation or failure: stay empty, the ASCII check fails closed
                   // RU: усечение или сбой: оставляем пустым, ASCII-проверка закроет запуск
     }
-    // EN: GetModuleFileNameW returns backslashes while every exe_dir consumer joins with
-    // EN: PATH_SEP ('/'). Normalize, so the trailing-name cut below actually finds the
-    // EN: separator: without it exe_dir returned "." and real_main turned that into "..",
-    // EN: breaking the verifier path and the default results folder for any working
-    // EN: directory other than opencl/.
-    // RU: GetModuleFileNameW возвращает обратные слеши, а все пользователи exe_dir склеивают
-    // RU: пути через PATH_SEP ('/'). Нормализуем, чтобы срез имени ниже вообще нашёл
-    // RU: разделитель: без этого exe_dir возвращал ".", real_main превращал его в "..", и путь
-    // RU: к верификатору и папка results по умолчанию ломались для любого рабочего каталога,
-    // RU: кроме opencl/.
     for (char *t = p; *t; t++)
-        if (*t == (char)92) *t = '/'; /* EN: 92 = backslash, see the comment above | RU: 92 = обратная косая черта, см. комментарий выше */
+        if (*t == (char)92) *t = '/'; /* EN: 92 = backslash | RU: 92 = обратная косая черта */
 #else
     ssize_t r = readlink("/proc/self/exe", p, sizeof p - 1);
-    if (r <= 0) strcpy(p, "./x");
+    if (r <= 0 || (size_t)r >= sizeof p - 1) p[0] = 0;
+    else p[r] = 0;
 #endif
+    if (!p[0]) return -1;
+    int w = snprintf(out, n, "%s", p);
+    if (w <= 0 || (size_t)w >= n) {
+        out[0] = 0;
+        return -1;
+    }
+    return 0;
+}
+
+void exe_dir(char *out, size_t n) {
+    char p[4096] = {0};
+    if (exe_path(p, sizeof p) != 0) {
+#if defined(_WIN32)
+        p[0] = 0;
+#else
+        strcpy(p, "./x");
+#endif
+    }
     char *s = strrchr(p, PATH_SEP);
     if (s) *s = 0; else strcpy(p, ".");
     snprintf(out, n, "%s", p);
@@ -559,7 +578,7 @@ void mutex_lock(mutex_t *m) {
 #else
     pthread_mutex_lock(&m->pm);
 #endif
-    if (m->lock_id >= 0 && m->lock_id <= GV_LOCK_STATUS)
+    if (m->lock_id >= 0 && m->lock_id <= GV_LOCK_SCHED)
         gv_held_locks |= (1u << (unsigned)m->lock_id);
 #else
 #ifdef _WIN32
@@ -572,7 +591,7 @@ void mutex_lock(mutex_t *m) {
 
 void mutex_unlock(mutex_t *m) {
 #ifdef GV_LOCK_DEBUG
-    if (m->lock_id >= 0 && m->lock_id <= GV_LOCK_STATUS) {
+    if (m->lock_id >= 0 && m->lock_id <= GV_LOCK_SCHED) {
         unsigned bit = 1u << (unsigned)m->lock_id;
         if (!(gv_held_locks & bit)) {
             fprintf(stderr, "GV_LOCK_DEBUG: unlocking %s not held by this thread (held=0x%x)\n",
@@ -593,6 +612,197 @@ void mutex_unlock(mutex_t *m) {
 #else
     pthread_mutex_unlock(m);
 #endif
+#endif
+}
+
+void mutex_destroy(mutex_t *m) {
+#ifdef GV_LOCK_DEBUG
+#ifdef _WIN32
+    DeleteCriticalSection(&m->cs);
+#else
+    pthread_mutex_destroy(&m->pm);
+#endif
+#else
+#ifdef _WIN32
+    DeleteCriticalSection(m);
+#else
+    pthread_mutex_destroy(m);
+#endif
+#endif
+}
+
+void cond_init(cond_t *c) {
+#ifdef _WIN32
+    InitializeConditionVariable(c);
+#else
+    c->monotonic = 0;
+#if defined(_POSIX_MONOTONIC_CLOCK) && _POSIX_MONOTONIC_CLOCK >= 0
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) == 0) {
+        if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+            pthread_cond_init(&c->cv, &attr) == 0) {
+            c->monotonic = 1;
+        }
+        pthread_condattr_destroy(&attr);
+    }
+#endif
+    if (!c->monotonic) pthread_cond_init(&c->cv, NULL);
+#endif
+}
+
+void cond_destroy(cond_t *c) {
+#ifdef _WIN32
+    (void)c;
+#else
+    pthread_cond_destroy(&c->cv);
+#endif
+}
+
+void cond_wait(cond_t *c, mutex_t *m) {
+#ifdef GV_LOCK_DEBUG
+    unsigned saved = 0;
+    if (m->lock_id >= 0 && m->lock_id <= GV_LOCK_SCHED) {
+        unsigned bit = 1u << (unsigned)m->lock_id;
+        if (!(gv_held_locks & bit)) {
+            fprintf(stderr, "GV_LOCK_DEBUG: cond_wait on %s not held (held=0x%x)\n",
+                    gv_lock_name(m->lock_id), gv_held_locks);
+            fflush(stderr);
+            abort();
+        }
+        saved = bit;
+        gv_held_locks &= ~bit;
+    }
+#ifdef _WIN32
+    SleepConditionVariableCS(c, &m->cs, INFINITE);
+#else
+    pthread_cond_wait(&c->cv, &m->pm);
+#endif
+    gv_held_locks |= saved;
+#else
+#ifdef _WIN32
+    SleepConditionVariableCS(c, m, INFINITE);
+#else
+    pthread_cond_wait(&c->cv, m);
+#endif
+#endif
+}
+
+void cond_wait_ms(cond_t *c, mutex_t *m, int ms) {
+    if (ms < 0) ms = 0;
+#ifdef GV_LOCK_DEBUG
+    unsigned saved = 0;
+    if (m->lock_id >= 0 && m->lock_id <= GV_LOCK_SCHED) {
+        unsigned bit = 1u << (unsigned)m->lock_id;
+        if (!(gv_held_locks & bit)) {
+            fprintf(stderr, "GV_LOCK_DEBUG: cond_wait_ms on %s not held (held=0x%x)\n",
+                    gv_lock_name(m->lock_id), gv_held_locks);
+            fflush(stderr);
+            abort();
+        }
+        saved = bit;
+        gv_held_locks &= ~bit;
+    }
+#ifdef _WIN32
+    SleepConditionVariableCS(c, &m->cs, (DWORD)ms);
+#else
+    struct timespec ts;
+    clock_gettime(c->monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait(&c->cv, &m->pm, &ts);
+#endif
+    gv_held_locks |= saved;
+#else
+#ifdef _WIN32
+    SleepConditionVariableCS(c, m, (DWORD)ms);
+#else
+    struct timespec ts;
+    clock_gettime(c->monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait(&c->cv, m, &ts);
+#endif
+#endif
+}
+
+void cond_signal(cond_t *c) {
+#ifdef _WIN32
+    WakeConditionVariable(c);
+#else
+    pthread_cond_signal(&c->cv);
+#endif
+}
+
+void cond_broadcast(cond_t *c) {
+#ifdef _WIN32
+    WakeAllConditionVariable(c);
+#else
+    pthread_cond_broadcast(&c->cv);
+#endif
+}
+
+typedef struct {
+    void (*fn)(void *);
+    void *arg;
+    int low_priority;
+} RawThreadArg;
+
+#ifdef _WIN32
+static unsigned __stdcall raw_thread_thunk(void *p) {
+    RawThreadArg a = *(RawThreadArg *)p;
+    free(p);
+    if (a.low_priority) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    a.fn(a.arg);
+    return 0;
+}
+#else
+static void *raw_thread_thunk(void *p) {
+    RawThreadArg a = *(RawThreadArg *)p;
+    free(p);
+#ifdef __linux__
+    if (a.low_priority) {
+        long tid = syscall(SYS_gettid);
+        if (tid > 0) (void)setpriority(PRIO_PROCESS, (id_t)tid, 10);
+    }
+#endif
+    a.fn(a.arg);
+    return NULL;
+}
+#endif
+
+int thread_start(thread_t *t, void (*fn)(void *), void *arg, int low_priority) {
+    if (!t || !fn) return -1;
+    memset(t, 0, sizeof *t);
+    RawThreadArg *ra = malloc(sizeof *ra);
+    if (!ra) return -1;
+    ra->fn = fn;
+    ra->arg = arg;
+    ra->low_priority = low_priority;
+#ifdef _WIN32
+    t->h = (HANDLE)_beginthreadex(NULL, 0, raw_thread_thunk, ra, 0, NULL);
+    if (!t->h) { free(ra); return -1; }
+#else
+    if (pthread_create(&t->h, NULL, raw_thread_thunk, ra) != 0) { free(ra); return -1; }
+    t->active = 1;
+#endif
+    return 0;
+}
+
+void thread_join(thread_t *t) {
+    if (!t) return;
+#ifdef _WIN32
+    if (t->h) {
+        WaitForSingleObject(t->h, INFINITE);
+        CloseHandle(t->h);
+        t->h = NULL;
+    }
+#else
+    if (t->active) {
+        pthread_join(t->h, NULL);
+        t->active = 0;
+    }
 #endif
 }
 
@@ -626,10 +836,519 @@ void parallel(int nt, void (*fn)(void *, int, int), void *ctx) {
     free(h);
 }
 
+// ---------------------------------------------------------------- child process I/O (no shell)
+
+#ifdef _WIN32
+// EN: Quotes one argument for the Windows CreateProcessA command-line parser (handles spaces,
+// EN: embedded quotes, backslashes before quotes or at the end, and empty arguments).
+// RU: Экранирует один аргумент для разборщика командной строки CreateProcessA Windows (обрабатывает
+// RU: пробелы, встроенные кавычки, обратные слеши перед кавычками или в конце и пустые аргументы).
+static int win_quote_arg(const char *arg, char *out, size_t cap) {
+    size_t o = 0;
+    if (cap < 3) return 0;
+    out[o++] = '"';
+    for (size_t i = 0; arg[i];) {
+        if (arg[i] == '\\') {
+            size_t run = 0;
+            while (arg[i + run] == '\\') run++;
+            int quote_next = arg[i + run] == '"' || arg[i + run] == 0;
+            size_t need = run * (quote_next ? 2 : 1);
+            if (o + need + 2 > cap) return 0;
+            for (size_t k = 0; k < need; k++) out[o++] = '\\';
+            i += run;
+        } else if (arg[i] == '"') {
+            if (o + 4 > cap) return 0; // EN: '\"' + closing '"' + NUL | RU: '\"' + закрывающая '"' + NUL
+            out[o++] = '\\';
+            out[o++] = '"';
+            i++;
+        } else {
+            if (o + 3 > cap) return 0; // EN: char + closing '"' + NUL | RU: символ + закрывающая '"' + NUL
+            out[o++] = arg[i++];
+        }
+    }
+    out[o++] = '"';
+    out[o] = 0;
+    return 1;
+}
+
+int run_child_io(const char *prog_path, const char *const *argv,
+                 const void *stdin_data, size_t stdin_len,
+                 char *out_buf, size_t out_cap, size_t *out_len,
+                 int timeout_ms, int *exit_code) {
+    if (out_buf && out_cap > 0) out_buf[0] = 0;
+    if (out_len) *out_len = 0;
+    if (exit_code) *exit_code = -1;
+    if (!prog_path || !prog_path[0]) return -1;
+    if (stdin_len > 0 && (!stdin_data || stdin_len > 4096)) return -1;
+
+    char exe_win[4096];
+    int el = snprintf(exe_win, sizeof exe_win, "%s", prog_path);
+    if (el <= 0 || (size_t)el >= sizeof exe_win) return -1;
+    for (char *p = exe_win; *p; p++)
+        if (*p == '/') *p = '\\';
+
+    char cmdline[16384];
+    size_t co = 0;
+    const char *default_argv[2] = {exe_win, NULL};
+    const char *const *av = (argv && argv[0]) ? argv : default_argv;
+    for (size_t i = 0; av[i]; i++) {
+        if (i > 0) {
+            if (co + 2 > sizeof cmdline) return -1;
+            cmdline[co++] = ' ';
+        }
+        const char *arg = (i == 0 && av == argv && strcmp(av[0], prog_path) == 0) ? exe_win : av[i];
+        char q[4400];
+        if (!win_quote_arg(arg, q, sizeof q)) return -1;
+        size_t ql = strlen(q);
+        if (co + ql + 1 > sizeof cmdline) return -1;
+        memcpy(cmdline + co, q, ql);
+        co += ql;
+    }
+    cmdline[co] = 0;
+
+    // EN: Create pipes non-inheritable first, then explicitly mark only the child ends
+    // EN: inheritable (closes any inheritance window during concurrent CreateProcess calls).
+    // EN: Use an 8 KiB buffer for stdin so a max 4096-byte write never blocks before timeout.
+    // RU: Сначала создаём каналы ненаследуемыми, затем явно помечаем наследуемыми только
+    // RU: дочерние концы (убираем окно наследования при параллельных CreateProcess).
+    // RU: Буфер 8 КиБ для stdin гарантирует, что запись до 4096 байт не заблокируется.
+    HANDLE in_rd = NULL, in_wr = NULL, out_rd = NULL, out_wr = NULL, nul_h = INVALID_HANDLE_VALUE;
+    if (!CreatePipe(&in_rd, &in_wr, NULL, 8192)) return -1;
+    if (!SetHandleInformation(in_rd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ||
+        !CreatePipe(&out_rd, &out_wr, NULL, 0)) {
+        CloseHandle(in_rd); CloseHandle(in_wr);
+        return -1;
+    }
+    if (!SetHandleInformation(out_wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+        CloseHandle(in_rd); CloseHandle(in_wr);
+        CloseHandle(out_rd); CloseHandle(out_wr);
+        return -1;
+    }
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    nul_h = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    if (nul_h == INVALID_HANDLE_VALUE) {
+        CloseHandle(in_rd); CloseHandle(in_wr);
+        CloseHandle(out_rd); CloseHandle(out_wr);
+        return -1;
+    }
+
+    // EN: Explicit handle-inheritance whitelist so no GPU lock handle can ever leak into the child.
+    // RU: Явный белый список наследуемых хэндлов, чтобы ни один хэндл GPU-блокировки не утёк в дочерний процесс.
+    HANDLE inherit_list[3] = {in_rd, out_wr, nul_h};
+    SIZE_T attr_sz = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_sz);
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = attr_sz ? (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_sz) : NULL;
+    int attr_inited = 0, started = 0;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+
+    if (attr_list && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_sz)) {
+        attr_inited = 1;
+        if (UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                      inherit_list, sizeof inherit_list, NULL, NULL)) {
+            STARTUPINFOEXA siex;
+            memset(&siex, 0, sizeof siex);
+            siex.StartupInfo.cb = sizeof siex;
+            siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            siex.StartupInfo.hStdInput = in_rd;
+            siex.StartupInfo.hStdOutput = out_wr;
+            siex.StartupInfo.hStdError = nul_h;
+            siex.lpAttributeList = attr_list;
+            started = CreateProcessA(exe_win, cmdline, NULL, NULL, TRUE,
+                                     CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                                     NULL, NULL, &siex.StartupInfo, &pi);
+        }
+    }
+    if (attr_inited) DeleteProcThreadAttributeList(attr_list);
+    free(attr_list);
+    CloseHandle(in_rd);
+    CloseHandle(out_wr);
+    CloseHandle(nul_h);
+    if (!started) {
+        CloseHandle(in_wr);
+        CloseHandle(out_rd);
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+
+    int write_ok = 1;
+    if (stdin_data && stdin_len > 0) {
+        const uint8_t *p = (const uint8_t *)stdin_data;
+        size_t off = 0;
+        while (off < stdin_len) {
+            DWORD chunk = (stdin_len - off > 65536) ? 65536 : (DWORD)(stdin_len - off);
+            DWORD written = 0;
+            if (!WriteFile(in_wr, p + off, chunk, &written, NULL) || written == 0) {
+                write_ok = 0;
+                break;
+            }
+            off += (size_t)written;
+        }
+    }
+    CloseHandle(in_wr);
+
+    size_t total = 0;
+    char drain[512];
+    int read_ok = 1;
+    int timed_out = 0;
+    if (timeout_ms <= 0) {
+        for (;;) {
+            DWORD got = 0;
+            size_t room = (out_buf && out_cap > 1 && total < out_cap - 1) ? (out_cap - 1 - total) : 0;
+            BOOL ok = room > 0 ? ReadFile(out_rd, out_buf + total, (DWORD)(room > 65536 ? 65536 : room), &got, NULL)
+                               : ReadFile(out_rd, drain, (DWORD)sizeof drain, &got, NULL);
+            if (!ok) {
+                if (GetLastError() != ERROR_BROKEN_PIPE) read_ok = 0;
+                break;
+            }
+            if (got == 0) break;
+            if (room > 0) total += (size_t)got;
+        }
+        WaitForSingleObject(pi.hProcess, INFINITE);
+    } else {
+        double deadline = now_sec() + (double)timeout_ms / 1000.0;
+        for (;;) {
+            double rem_sec = deadline - now_sec();
+            if (rem_sec <= 0.0) {
+                timed_out = 1;
+                TerminateProcess(pi.hProcess, 124);
+                WaitForSingleObject(pi.hProcess, 2000);
+                break;
+            }
+            DWORD avail = 0;
+            if (!PeekNamedPipe(out_rd, NULL, 0, NULL, &avail, NULL)) {
+                if (GetLastError() != ERROR_BROKEN_PIPE) read_ok = 0;
+                break;
+            }
+            if (avail > 0) {
+                DWORD got = 0;
+                size_t room = (out_buf && out_cap > 1 && total < out_cap - 1) ? (out_cap - 1 - total) : 0;
+                DWORD want = room > 0 ? (DWORD)(room < avail ? room : avail) : (DWORD)(sizeof drain < avail ? sizeof drain : avail);
+                if (want > 65536) want = 65536;
+                BOOL ok = room > 0 ? ReadFile(out_rd, out_buf + total, want, &got, NULL)
+                                   : ReadFile(out_rd, drain, want, &got, NULL);
+                if (!ok) {
+                    if (GetLastError() != ERROR_BROKEN_PIPE) read_ok = 0;
+                    break;
+                }
+                if (got == 0) break;
+                if (room > 0) total += (size_t)got;
+                continue;
+            }
+            DWORD slice = rem_sec * 1000.0 < 10.0 ? (DWORD)(rem_sec * 1000.0 + 1.0) : 10;
+            DWORD w = WaitForSingleObject(pi.hProcess, slice);
+            if (w == WAIT_OBJECT_0) {
+                // EN: child exited; check PeekNamedPipe first so an already-finished empty
+                // EN: pipe succeeds cleanly, while unread data past deadline reports timeout.
+                // RU: дочерний процесс завершился; сначала PeekNamedPipe, чтобы пустой канал
+                // RU: завершился чисто, а непрочитанные данные после deadline дали таймаут.
+                for (;;) {
+                    DWORD rem = 0, got = 0;
+                    if (!PeekNamedPipe(out_rd, NULL, 0, NULL, &rem, NULL)) {
+                        if (GetLastError() != ERROR_BROKEN_PIPE) read_ok = 0;
+                        break;
+                    }
+                    if (rem == 0) break;
+                    if (now_sec() >= deadline) {
+                        timed_out = 1;
+                        break;
+                    }
+                    size_t room = (out_buf && out_cap > 1 && total < out_cap - 1) ? (out_cap - 1 - total) : 0;
+                    DWORD want = room > 0 ? (DWORD)(room < rem ? room : rem) : (DWORD)(sizeof drain < rem ? sizeof drain : rem);
+                    if (want > 65536) want = 65536;
+                    BOOL ok = room > 0 ? ReadFile(out_rd, out_buf + total, want, &got, NULL)
+                                       : ReadFile(out_rd, drain, want, &got, NULL);
+                    if (!ok) {
+                        if (GetLastError() != ERROR_BROKEN_PIPE) read_ok = 0;
+                        break;
+                    }
+                    if (got == 0) break;
+                    if (room > 0) total += (size_t)got;
+                }
+                break;
+            }
+        }
+        if (!timed_out) {
+            double rem = deadline - now_sec();
+            DWORD wait_ms = rem > 0.0 ? (DWORD)(rem * 1000.0 + 1.0) : 0;
+            if (WaitForSingleObject(pi.hProcess, wait_ms) != WAIT_OBJECT_0) {
+                timed_out = 1;
+                TerminateProcess(pi.hProcess, 124);
+                WaitForSingleObject(pi.hProcess, 2000);
+            }
+        }
+    }
+
+    DWORD code = (DWORD)-1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(out_rd);
+    CloseHandle(pi.hProcess);
+    if (out_buf && out_cap > 0) out_buf[total] = 0;
+    if (out_len) *out_len = total;
+    if (exit_code) *exit_code = (int)code;
+    if (timed_out) return -2;
+    return (write_ok && read_ok) ? 0 : -1;
+}
+#else
+// EN: Moves fd above STDERR_FILENO with FD_CLOEXEC so posix_spawn dup2 targets (0, 1, 2) never
+// EN: alias the source descriptors even if the caller started with closed stdio.
+// RU: Переносит fd выше STDERR_FILENO с FD_CLOEXEC, чтобы цели dup2 в posix_spawn (0, 1, 2)
+// RU: никогда не совпадали с исходными дескрипторами, даже если у процесса закрыт stdio.
+static int ensure_cloexec_hi(int fd) {
+    if (fd < 0) return -1;
+    if (fd < 3) {
+        int hi = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        close(fd);
+        return hi;
+    }
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static pthread_once_t sigpipe_once = PTHREAD_ONCE_INIT;
+
+static void ignore_sigpipe_once(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &sa, NULL);
+}
+
+static int make_cloexec_pipe(int fds[2]) {
+#ifdef __linux__
+    if (pipe2(fds, O_CLOEXEC) != 0) return -1;
+#else
+    if (pipe(fds) != 0) return -1;
+#endif
+    fds[0] = ensure_cloexec_hi(fds[0]);
+    fds[1] = ensure_cloexec_hi(fds[1]);
+    if (fds[0] < 0 || fds[1] < 0) {
+        if (fds[0] >= 0) close(fds[0]);
+        if (fds[1] >= 0) close(fds[1]);
+        fds[0] = fds[1] = -1;
+        return -1;
+    }
+    return 0;
+}
+
+int run_child_io(const char *prog_path, const char *const *argv,
+                 const void *stdin_data, size_t stdin_len,
+                 char *out_buf, size_t out_cap, size_t *out_len,
+                 int timeout_ms, int *exit_code) {
+    if (out_buf && out_cap > 0) out_buf[0] = 0;
+    if (out_len) *out_len = 0;
+    if (exit_code) *exit_code = -1;
+    if (!prog_path || !prog_path[0]) return -1;
+    if (stdin_len > 0 && (!stdin_data || stdin_len > 4096)) return -1;
+
+    // EN: Ignore SIGPIPE once (thread-safe) so an early-exiting child yields EPIPE instead of
+    // EN: terminating us; the child gets SIG_DFL back via POSIX_SPAWN_SETSIGDEF below.
+    // RU: Игнорируем SIGPIPE один раз (потокобезопасно), чтобы ранний выход дочернего процесса
+    // RU: давал EPIPE вместо убийства процесса; дочернему процессу возвращаем SIG_DFL ниже.
+    pthread_once(&sigpipe_once, ignore_sigpipe_once);
+
+    int in_pipe[2] = {-1, -1}, out_pipe[2] = {-1, -1}, devnull = -1;
+    if (make_cloexec_pipe(in_pipe) != 0) return -1;
+    if (make_cloexec_pipe(out_pipe) != 0) {
+        close(in_pipe[0]); close(in_pipe[1]);
+        return -1;
+    }
+    devnull = ensure_cloexec_hi(open("/dev/null", O_WRONLY | O_CLOEXEC));
+    if (devnull < 0) {
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        return -1;
+    }
+
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(devnull);
+        return -1;
+    }
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&fa);
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(devnull);
+        return -1;
+    }
+    sigset_t sigdef;
+    sigemptyset(&sigdef);
+    sigaddset(&sigdef, SIGPIPE);
+    int attr_err = posix_spawnattr_setsigdefault(&attr, &sigdef) ||
+                   posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+    int fa_err = posix_spawn_file_actions_adddup2(&fa, in_pipe[0], STDIN_FILENO) ||
+                 posix_spawn_file_actions_adddup2(&fa, out_pipe[1], STDOUT_FILENO) ||
+                 posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO);
+
+    char *default_argv[2] = {(char *)prog_path, NULL};
+    char *const *av = (argv && argv[0]) ? (char *const *)argv : default_argv;
+    pid_t pid = -1;
+    int sp_rc = (fa_err || attr_err) ? -1 : posix_spawn(&pid, prog_path, &fa, &attr, av, environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    close(devnull);
+    if (sp_rc != 0) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        return -1;
+    }
+
+    int write_ok = 1;
+    if (stdin_data && stdin_len > 0) {
+        const uint8_t *p = (const uint8_t *)stdin_data;
+        size_t off = 0;
+        while (off < stdin_len) {
+            ssize_t w = write(in_pipe[1], p + off, stdin_len - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                write_ok = 0;
+                break;
+            }
+            if (w == 0) { write_ok = 0; break; }
+            off += (size_t)w;
+        }
+    }
+    close(in_pipe[1]);
+
+    size_t total = 0;
+    char drain[512];
+    int read_ok = 1;
+    int timed_out = 0;
+    double deadline = timeout_ms > 0 ? (now_sec() + (double)timeout_ms / 1000.0) : 0.0;
+    for (;;) {
+        if (timeout_ms > 0) {
+            double rem = deadline - now_sec();
+            if (rem <= 0.0) { timed_out = 1; break; }
+            double rem_ms = rem * 1000.0;
+            int ms = rem_ms >= (double)INT_MAX ? INT_MAX : (rem_ms < 1.0 ? 1 : (int)rem_ms);
+            struct pollfd pfd = {out_pipe[0], POLLIN, 0};
+            int pr = poll(&pfd, 1, ms);
+            if (pr == 0) { timed_out = 1; break; }
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                read_ok = 0;
+                break;
+            }
+        }
+        size_t room = (out_buf && out_cap > 1 && total < out_cap - 1) ? (out_cap - 1 - total) : 0;
+        ssize_t r = room > 0 ? read(out_pipe[0], out_buf + total, room)
+                             : read(out_pipe[0], drain, sizeof drain);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            read_ok = 0;
+            break;
+        }
+        if (r == 0) break;
+        if (room > 0) total += (size_t)r;
+    }
+    close(out_pipe[0]);
+
+    int st = 0;
+    int reaped = 0;
+    if (timed_out) {
+        kill(pid, SIGKILL);
+        for (;;) {
+            pid_t wr = waitpid(pid, &st, 0);
+            if (wr == pid) { reaped = 1; break; }
+            if (wr < 0 && errno == EINTR) continue;
+            break;
+        }
+    } else if (timeout_ms > 0) {
+        for (;;) {
+            pid_t wr = waitpid(pid, &st, WNOHANG);
+            if (wr == pid) { reaped = 1; break; }
+            if (wr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (now_sec() >= deadline) {
+                timed_out = 1;
+                kill(pid, SIGKILL);
+                for (;;) {
+                    pid_t wr2 = waitpid(pid, &st, 0);
+                    if (wr2 == pid) { reaped = 1; break; }
+                    if (wr2 < 0 && errno == EINTR) continue;
+                    break;
+                }
+                break;
+            }
+            sleep_ms(10);
+        }
+    } else {
+        for (;;) {
+            pid_t wr = waitpid(pid, &st, 0);
+            if (wr == pid) { reaped = 1; break; }
+            if (wr < 0 && errno == EINTR) continue;
+            break;
+        }
+    }
+
+    if (out_buf && out_cap > 0) out_buf[total] = 0;
+    if (out_len) *out_len = total;
+    if (exit_code && reaped) {
+        if (WIFEXITED(st)) *exit_code = WEXITSTATUS(st);
+        else if (WIFSIGNALED(st)) *exit_code = 128 + WTERMSIG(st);
+        else *exit_code = -1;
+    }
+    if (timed_out) return -2;
+    return (write_ok && read_ok && reaped) ? 0 : -1;
+}
+#endif
+
+// ---------------------------------------------------------------- dynamic libraries
+
+dynlib_t dynlib_open(const char *name) {
+    if (!name || !name[0]) return NULL;
+#ifdef _WIN32
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+    // EN: Bare system library names (e.g. "OpenCL.dll", "nvcuda.dll") load strictly from
+    // EN: System32 to prevent CWD / application-directory DLL hijacking (CWE-427).
+    // RU: Голые имена системных библиотек (например "OpenCL.dll", "nvcuda.dll") загружаются
+    // RU: строго из System32 для защиты от DLL hijacking через CWD/каталог бинарника (CWE-427).
+    if (!strchr(name, '\\') && !strchr(name, '/') && !strchr(name, ':')) {
+        return (dynlib_t)LoadLibraryExA(name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    return (dynlib_t)LoadLibraryA(name);
+#else
+    return (dynlib_t)dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+#endif
+}
+
+void *dynlib_sym(dynlib_t lib, const char *symbol) {
+    if (!lib || !symbol || !symbol[0]) return NULL;
+#ifdef _WIN32
+    return (void *)(uintptr_t)GetProcAddress((HMODULE)lib, symbol);
+#else
+    return dlsym(lib, symbol);
+#endif
+}
+
+void dynlib_close(dynlib_t lib) {
+    if (!lib) return;
+#ifdef _WIN32
+    FreeLibrary((HMODULE)lib);
+#else
+    dlclose(lib);
+#endif
+}
+
 // ---------------------------------------------------------------- signals: Ctrl+C and console close
 
 volatile sig_atomic_t g_stop; // EN: 1 = Ctrl+C-ish (graceful), 2 = console close / shutdown
                               // RU: 1 = подобие Ctrl+C (мягко), 2 = закрытие консоли / выключение
+volatile sig_atomic_t g_ctrl_stop; // EN: 1 = stop requested via --control file
+                                   // RU: 1 = запрос остановки через файл --control
 volatile int g_finished;      // EN: stop files written (guarded by finish_lock)
                               // RU: stop-файлы записаны (под finish_lock)
 

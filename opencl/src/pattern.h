@@ -119,6 +119,9 @@ int pattern_matches(const Pattern *p, const char addr[49]);
 // RU: Обычной цели нужен один подходящий префикс (если префиксы есть) И одно подходящее окончание
 // RU: (если окончания есть). --match or смягчает это: достаточно одной из двух групп.
 int target_matches(const Target *t, const char addr[49]);
+// EN: Returns 1 if any target uses suffix patterns (or if the matcher has not been built yet).
+// RU: Возвращает 1, если хотя бы одна цель содержит суффиксы (или матчер ещё не собран).
+int targets_have_suffix(void);
 // EN: Builds the all-targets matching tables from the compiled targets. Call after targets_prepare()
 // EN: or targets_from_checkpoint(), and again whenever the target set changes.
 // RU: Строит таблицы сопоставления по всем целям из скомпилированных целей. Вызывать после
@@ -131,8 +134,11 @@ void targets_match_build(void);
 // RU: matched[i] = 1 для каждой совпавшей цели и возвращает 1, если совпала хотя бы одна цель.
 // RU: matched может быть NULL, если нужен только логический результат. Требует targets_match_build().
 int targets_match_all(const char addr[49], uint8_t *matched);
-// EN: Probability that one address matches this target.
-// RU: Вероятность того, что один адрес совпадёт с этой целью.
+// EN: Probability that one address (or either UQ/EQ when both != 0) matches this target.
+// RU: Вероятность того, что один адрес (или любой из UQ/EQ при both != 0) совпадёт с этой целью.
+double target_probability_ex(const Target *t, int both);
+// EN: Probability that one address matches this target under the active opt.form.
+// RU: Вероятность того, что один адрес совпадёт с этой целью для текущего opt.form.
 double target_probability(const Target *t);
 // EN: Expected number of phrases until a hit on this target alone.
 // RU: Ожидаемое число фраз до хита только по этой цели.

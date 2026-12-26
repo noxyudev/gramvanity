@@ -68,7 +68,8 @@ or from the root `make -C opencl`.
 Makefile notes:
 - all `src/*.c` files are compiled in one command; when adding or removing a `.c`, update the `SRC`
   list in `Makefile`;
-- Windows: `LIBS = -lOpenCL -lbcrypt -static-libgcc`, Linux: `-lOpenCL -lpthread -lm`;
+- Windows: `LIBS = -lbcrypt -ladvapi32 -static-libgcc`, Linux: `-lpthread -lm -ldl` (OpenCL 1.2 is
+  loaded dynamically at runtime via `src/ocl_loader.c` — no direct `-lOpenCL` link);
 - there are no object files; `make` rebuilds the whole binary;
 - `embedded.h` must exist; if it is missing, run `make -C opencl embed`.
 
@@ -76,7 +77,7 @@ If linking fails with `undefined reference to BCryptGenRandom`, first check that
 UCRT64 and that `OS=Windows_NT`. Only if the error remains, use the documented fallback:
 
 ```bash
-make LIBS="-lOpenCL -lbcrypt -static-libgcc"
+make LIBS="-lbcrypt -ladvapi32 -static-libgcc"
 ```
 
 Do not add `-lbcrypt` permanently and do not edit the Makefile just to work around the environment.
@@ -120,7 +121,7 @@ GPU and integration checks:
 sh tests/test_det.sh
 ```
 
-- `--selftest-det` — 246 deterministic assertions in the current build; no GPU needed.
+- `--selftest-det` — 400+ deterministic assertions in the current build; no GPU needed.
 - `test_det.sh` — 26 named sections including T14 plus the trailing T13 checks; requires a GPU and a built binary.
   The assertion count grows with the suite. It can be run from `opencl/` or from the root: the script
   changes to the right directory itself and uses temporary folders.
@@ -163,7 +164,7 @@ python3 tools/check_i18n.py
   without need. Human-readable prose follows the run language; keys, tags and identifiers stay
   English.
 - Windows TDR: a single kernel must not run longer than about 2 seconds. PBKDF2 is split into chunks
-  (~0.25 s); tuning lives in `gpu.c`. Do not introduce long single launches.
+  (~0.25 s); tuning lives in `backend_opencl.c`. Do not introduce long single launches.
 - The startup self-test compares GPU results with the CPU and blocks searching on a mismatch; do not
   bypass it.
 

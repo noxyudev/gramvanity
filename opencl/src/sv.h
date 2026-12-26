@@ -12,6 +12,15 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#else
+// EN: Vista+ APIs (PROC_THREAD_ATTRIBUTE_HANDLE_LIST / STARTUPINFOEXA) require >= 0x0600
+// EN: before any MinGW/Windows system header is included.
+// RU: API уровня Vista+ (PROC_THREAD_ATTRIBUTE_HANDLE_LIST / STARTUPINFOEXA) требуют >= 0x0600
+// RU: до подключения любых системных заголовков MinGW/Windows.
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #endif
 
 // EN: Both platforms accept '/' in paths, so one separator constant is enough; only the

@@ -74,7 +74,9 @@
 #include "crypto.h"
 #include "detsearch.h"
 #include "addresses.h"
-#include "gpu.h"
+#include "backend.h"
+#include "device.h"
+#include "hwprobe.h"
 #include "gpulock.h"
 #include "stats.h"
 #include "checkpoint.h"
@@ -83,6 +85,8 @@
 #include "status.h"
 #include "control.h"
 #include "runlock.h"
+#include "worker_pool.h"
+#include "scheduler.h"
 #include "search.h"
 #include "selftest.h"
 
@@ -93,25 +97,54 @@
 
 #include "third_party/monocypher/monocypher.h"
 
-// EN: Power limit: after `busy` seconds of work, sleep so that the GPU and the CPU stay busy only
-// EN: opt.power percent of the wall time. The caller leaves the GPU queue empty (it waits for its
-// EN: batches), so the pause really idles both. Long pauses are cut into 100 ms slices to keep
-// EN: Ctrl+C responsive.
-// RU: Ограничение мощности: после `busy` секунд работы спим так, чтобы GPU и CPU были заняты только
-// RU: opt.power процентов времени. Вызывающий оставляет очередь GPU пустой (он ждёт свои пакеты),
-// RU: поэтому пауза действительно простаивает обоими. Длинные паузы нарезаны на срезы по 100 мс,
-// RU: чтобы Ctrl+C оставался отзывчивым.
-static int g_ctrl_stop;
+typedef struct {
+    int slot;
+    int dev_idx;
+    PhysicalDevice phys;
+    const ComputeBackend *be;
+    ComputeContext *ctx;
+    BackendDeviceDesc live;
+    int is_gpu;
+    int has_err;
+    char err_msg[512];
+    uint32_t batch_n;
+    uint64_t phrases;
+    double last_iter_time;
+    thread_t thread;
+    int started;
+} WorkerCtx;
 
-static void power_pause(double busy) {
+static const ComputeBackend *g_be = &g_backend_opencl;
+static ComputeContext *g_ctx;
+static BackendDeviceDesc g_dev;
+static PhysicalDevice g_phys;
+static PhysicalDevice g_all_pdevs[MAX_PHYS_DEVICES];
+static int g_all_npdevs;
+static int g_sel_idx[MAX_PHYS_DEVICES];
+static int g_n_sel;
+static GpuLock g_glocks[MAX_PHYS_DEVICES];
+static char g_gpu_lock_paths[MAX_PHYS_DEVICES][4096];
+static WorkerCtx g_workers[MAX_WORKERS];
+static int g_n_workers;
+static int g_n_gpu_workers;
+static int g_feeder_threads = 1;
+static int g_cpu_worker_threads = 1;
+static HostPool *g_feeder_pool;
+static RangeScheduler g_sched;
+static int g_workers_stopped;
+static ProbeReport g_probes;
+static int g_start_be_idx;
+static int g_real_search;
+static char g_devkey[512];
+
+// EN: Per-worker power limit: after `busy` seconds of work, sleep in 100 ms slices so the
+// EN: device stays busy opt.power percent of wall time while keeping stop signals responsive.
+// RU: Поворкерное ограничение мощности: после `busy` с работы спим срезами по 100 мс, чтобы
+// RU: устройство было занято opt.power процентов времени и быстро реагировало на остановку.
+static void worker_power_pause(double busy) {
     if (opt.power >= 100 || busy <= 0) return;
     double idle = busy * (100.0 - (double)opt.power) / (double)opt.power;
-    while (idle > 0 && !g_stop) {
-        if (opt.set_control && control_poll()) {
-            g_ctrl_stop = 1;
-            break;
-        }
-        if (opt.set_status) status_tick();
+    while (idle > 0 && !g_stop && !g_ctrl_stop && !sched_stop_requested(&g_sched)) {
         double s = idle > 0.1 ? 0.1 : idle;
         sleep_ms((int)(s * 1000.0 + 0.5));
         idle -= s;
@@ -175,9 +208,10 @@ static void parse_args(int argc, char **argv) {
             opt.set_net = 1;
         } else if (!strcmp(a, "--form")) {
             const char *f = NEXT();
-            if (!strcmp(f, "uq")) opt.bounceable = 0;
-            else if (!strcmp(f, "eq")) opt.bounceable = 1;
-            else die(tr("form: uq | eq", "форма: uq | eq"));
+            if (!strcmp(f, "uq")) opt.form = FORM_UQ;
+            else if (!strcmp(f, "eq")) opt.form = FORM_EQ;
+            else if (!strcmp(f, "both")) opt.form = FORM_BOTH;
+            else die(tr("form: uq | eq | both", "форма: uq | eq | both"));
             opt.set_form = 1;
         } else if (!strcmp(a, "--lang")) {
             const char *l = NEXT();
@@ -245,7 +279,35 @@ static void parse_args(int argc, char **argv) {
         else if (!strcmp(a, "--dump")) { opt.dump = atoi(NEXT()); snprintf(opt.dump_file, sizeof opt.dump_file, "%s", NEXT()); opt.set_dump = 1; }
         else if (!strcmp(a, "--verify")) opt.verify = 1;
         else if (!strcmp(a, "--no-verify")) opt.verify = 0;
-        else if (!strcmp(a, "--device")) opt.device = atoi(NEXT());
+        else if (!strcmp(a, "--device")) { opt.device = atoi(NEXT()); opt.set_device = 1; }
+        else if (!strcmp(a, "--devices")) {
+            const char *ds = NEXT();
+            if (!ds[0] || strlen(ds) >= sizeof opt.devices_spec)
+                die_reason("usage_error", tr("--devices: empty or too-long specification",
+                                             "--devices: пустой или слишком длинный список устройств"));
+            snprintf(opt.devices_spec, sizeof opt.devices_spec, "%s", ds);
+            opt.set_devices = 1;
+        } else if (!strcmp(a, "--cpu-threads")) {
+            uint64_t ct = 0;
+            if (parse_u64(NEXT(), &ct) || ct > 1024)
+                die_reason("usage_error", tr("--cpu-threads: expected an integer in 0..1024",
+                                             "--cpu-threads: ожидается целое число в диапазоне 0..1024"));
+            opt.cpu_threads = (int)ct;
+            opt.set_cpu_threads = 1;
+        } else if (!strcmp(a, "--no-cpu-fallback")) {
+            opt.no_cpu_fallback = 1;
+        } else if (!strcmp(a, "--backend")) {
+            const char *bn = NEXT();
+            int bk = device_parse_backend(bn);
+            if (bk < 0)
+                die_reason("usage_error", tr("--backend: expected auto, cuda, opencl or cpu",
+                                             "--backend: ожидается auto, cuda, opencl или cpu"));
+            opt.backend = bk;
+            opt.set_backend = 1;
+        } else if (!strcmp(a, "--probe-backend")) {
+            opt.probe_backend = 1;
+            snprintf(opt.probe_backend_name, sizeof opt.probe_backend_name, "%s", NEXT());
+        } else if (!strcmp(a, "--probe-env")) opt.probe_env = 1;
         else if (!strcmp(a, "--list-devices")) opt.list_devices = 1;
         // EN: --run-lock is an accepted no-op (docs/ui.md section 4): kept for CLI
         // EN: compatibility, it neither enables nor disables the OS GPU lock or the
@@ -342,6 +404,37 @@ static void validate_args(void) {
     if (opt.status_interval_given && !opt.set_status)
         die_reason("usage_error", tr("--status-interval requires --status",
                                      "--status-interval требует --status"));
+    if (opt.set_device && opt.set_devices)
+        die_reason("usage_error", tr("--device and --devices are mutually exclusive",
+                                     "--device и --devices нельзя указывать одновременно"));
+    if (opt.probe_backend) {
+        if (opt.probe_env || opt.pattern_info || opt.selftest_det || opt.list_devices || opt.checkpoint_info ||
+            opt.checkpoint_fix || opt.checkpoint_merge || opt.n_merge_ins || opt.set_reveal ||
+            opt.set_derive || opt.set_resume || opt.set_status || opt.status_interval_given ||
+            opt.set_control || opt.set_run_lock || opt.set_bench || opt.set_dump ||
+            opt.random_mode || opt.tries_given || opt.set_stop_after || opt.start_given ||
+            opt.out_given || opt.set_any_target_out || opt.set_checkpoint ||
+            opt.set_checkpoint_interval || opt.set_backend || opt.set_device ||
+            opt.set_devices || opt.set_cpu_threads || opt.no_cpu_fallback)
+            die_reason("usage_error",
+                       tr("--probe-backend cannot be combined with run or other utility flags",
+                          "--probe-backend нельзя сочетать с флагами запуска или других служебных режимов"));
+    }
+    if (opt.probe_env) {
+        if (opt.probe_backend || opt.pattern_info || opt.selftest_det || opt.list_devices || opt.checkpoint_info ||
+            opt.checkpoint_fix || opt.checkpoint_merge || opt.n_merge_ins || opt.set_reveal ||
+            opt.set_derive || opt.set_resume || opt.set_status || opt.status_interval_given ||
+            opt.set_control || opt.set_run_lock || opt.set_bench || opt.set_dump ||
+            opt.random_mode || opt.tries_given || opt.set_stop_after || opt.start_given ||
+            opt.out_given || opt.set_any_target_out || opt.set_checkpoint ||
+            opt.set_checkpoint_interval || opt.set_backend || opt.set_device ||
+            opt.set_devices || opt.set_cpu_threads || opt.no_cpu_fallback ||
+            opt.set_mode || opt.set_form || opt.set_net || opt.set_prefix || opt.set_suffix ||
+            opt.set_case || opt.set_match || opt.set_all_patterns || opt.count_given || targets_declared)
+            die_reason("usage_error",
+                       tr("--probe-env cannot be combined with run or other utility flags",
+                          "--probe-env нельзя сочетать с флагами запуска или других служебных режимов"));
+    }
     if (opt.pattern_info) {
         // EN: docs/ui.md section 4.1: every run-only or other-utility flag is rejected when
         // EN: explicitly supplied, even if its value equals a default (--json is a no-op).
@@ -353,24 +446,25 @@ static void validate_args(void) {
             opt.out_given || opt.set_any_target_out || opt.set_checkpoint ||
             opt.set_checkpoint_interval || opt.checkpoint_info || opt.checkpoint_fix ||
             opt.checkpoint_merge || opt.n_merge_ins || opt.set_reveal || opt.set_derive ||
-            opt.selftest_det)
+            opt.selftest_det || opt.probe_backend || opt.probe_env || opt.set_backend ||
+            opt.set_devices || opt.set_cpu_threads || opt.no_cpu_fallback)
             die_reason("usage_error",
                        tr("--pattern-info cannot be combined with run or other utility flags",
                           "--pattern-info нельзя сочетать с флагами запуска или других служебных режимов"));
     }
     int cpu_util = opt.selftest_det || opt.checkpoint_info || opt.checkpoint_fix ||
                    opt.checkpoint_merge || opt.n_merge_ins || opt.set_reveal ||
-                   opt.set_derive || opt.pattern_info;
+                   opt.set_derive || opt.pattern_info || opt.probe_backend || opt.probe_env;
     if ((opt.set_status || opt.set_control) &&
         (opt.set_bench || opt.set_dump || opt.random_mode || opt.list_devices || cpu_util))
         die_reason("usage_error",
                    tr("--status and --control are only supported for a normal deterministic search",
                       "--status и --control поддерживаются только для обычного детерминированного поиска"));
     if (opt.json && (!opt.list_devices && !opt.checkpoint_info && !opt.set_reveal &&
-                     !opt.set_derive && !opt.pattern_info))
+                     !opt.set_derive && !opt.pattern_info && !opt.probe_backend && !opt.probe_env))
         die_reason("usage_error",
-                   tr("--json is only supported with --list-devices, --checkpoint-info, --reveal, --derive or --pattern-info",
-                      "--json поддерживается только с --list-devices, --checkpoint-info, --reveal, --derive или --pattern-info"));
+                   tr("--json is only supported with --list-devices, --probe-backend, --probe-env, --checkpoint-info, --reveal, --derive or --pattern-info",
+                      "--json поддерживается только с --list-devices, --probe-backend, --probe-env, --checkpoint-info, --reveal, --derive или --pattern-info"));
     if (opt.json && (opt.selftest_det || opt.checkpoint_fix || opt.checkpoint_merge ||
                      opt.set_bench || opt.set_dump || opt.random_mode || opt.set_resume))
         die_reason("usage_error",
@@ -430,7 +524,7 @@ static int cmd_pattern_info(void) {
     jb_printf(&jb, "{\"ok\":true,\"v\":1,\"mode\":");
     jb_string(&jb, MODE_NAME[opt.mode]);
     jb_printf(&jb, ",\"form\":\"%s\",\"net\":\"%s\",\"targets\":[",
-              opt.bounceable ? "eq" : "uq", opt.testnet ? "testnet" : "mainnet");
+              form_id(), opt.testnet ? "testnet" : "mainnet");
     int certain = 0;
     double log_miss = 0.0;
     for (int i = 0; i < n_targets; i++) {
@@ -490,7 +584,7 @@ static int cmd_checkpoint_info(void) {
         jb_printf(&jb, "{\"v\":1,\"mode\":");
         jb_string(&jb, MODE_NAME[in.mode]);
         jb_printf(&jb, ",\"form\":\"%s\",\"net\":\"%s\",\"job_dir\":",
-                  (in.flags & 1) ? "eq" : "uq", (in.flags & 2) ? "testnet" : "mainnet");
+                  form_id_from_flags(in.flags), (in.flags & 2) ? "testnet" : "mainnet");
         if (in.job_dir[0]) jb_string(&jb, in.job_dir);
         else jb_printf(&jb, "null");
         jb_printf(&jb, ",\"start\":\"%llu\",\"next\":\"%llu\",\"s1_next\":\"%llu\",\"end\":",
@@ -543,7 +637,7 @@ static int cmd_checkpoint_info(void) {
     }
     printf("checkpoint: %s\n  job folder: %s\n  mode %s, form %s%s\n", opt.checkpoint,
            in.job_dir[0] ? in.job_dir : "(not stored)", MODE_NAME[in.mode],
-           (in.flags & 2) ? ((in.flags & 1) ? "kQ" : "0Q") : ((in.flags & 1) ? "EQ" : "UQ"),
+           form_name_from_flags(in.flags),
            in.mode == TG ? ((in.flags & 2) ? ", testnet" : ", mainnet") : "");
     printf("  targets (%u):\n", in.n_targets);
     for (uint32_t t = 0; t < in.n_targets; t++) {
@@ -814,14 +908,14 @@ static void setup_search(int real_search) {
             die(tr("--resume: --mode %s conflicts with the checkpoint (%s)",
                    "--resume: --mode %s конфликтует с checkpoint (%s)"),
                 MODE_NAME[opt.mode], MODE_NAME[in.mode]);
-        if (opt.set_form && ((in.flags & 1) != 0) != !!opt.bounceable)
+        if (opt.set_form && form_from_flags(in.flags) != opt.form)
             die(tr("--resume: --form conflicts with the checkpoint",
                    "--resume: --form конфликтует с checkpoint"));
         if (opt.set_net && ((in.flags & 2) != 0) != !!opt.testnet)
             die(tr("--resume: --net conflicts with the checkpoint",
                    "--resume: --net конфликтует с checkpoint"));
         opt.mode = (int)in.mode;
-        opt.bounceable = (in.flags & 1) != 0;
+        opt.form = form_from_flags(in.flags);
         opt.testnet = (in.flags & 2) != 0;
         if (opt.mode != TON24 && in.s1_next != in.next)
             die(tr("%s: inconsistent checkpoint (stage cursors differ in a single-stage mode)",
@@ -971,14 +1065,191 @@ static void setup_search(int real_search) {
 // RU: Контекст GPU, сборка ядер и стартовый self-test, который проверяется перед каждым
 // RU: запуском. Устройство уже выбрано и GPU-блокировка уже захвачена к этому моменту
 // RU: (docs/ui.md 1.3, шаг 10).
+static int try_init_on_device_out(const PhysicalDevice *pd, int start_be, int auto_mode,
+                                  int cpu_threads, WorkerCtx *out_w,
+                                  char *last_err, size_t last_err_cap) {
+    int end = auto_mode ? pd->n_backends : start_be + 1;
+    for (int i = start_be; i < end; i++) {
+        BackendKind kind = pd->backends[i].backend;
+        const char *bname = device_backend_name(kind);
+        const ProbeStatus *ps = device_probe_status(&g_probes, kind);
+        if (!ps || !ps->available) {
+            snprintf(last_err, last_err_cap, "%s: %s", bname,
+                     ps && ps->error[0] ? ps->error : "backend unavailable");
+            if (auto_mode && i + 1 < end) {
+                fprintf(stderr, tr("warning: backend %s unavailable on %s (%s), trying fallback\n",
+                                   "предупреждение: бэкенд %s недоступен на %s (%s), пробуем запасной\n"),
+                        bname, pd->name, last_err);
+                continue;
+            }
+            return -1;
+        }
+        const ComputeBackend *be = device_backend_by_kind(kind);
+        if (!be) continue;
+        BackendDeviceDesc live;
+        if (!device_resolve_live_desc(pd, kind, &live)) {
+            snprintf(last_err, last_err_cap, "%s: device disappeared after probe", bname);
+            if (auto_mode && i + 1 < end) {
+                fprintf(stderr, tr("warning: %s, trying fallback backend on %s\n",
+                                   "предупреждение: %s, пробуем запасной бэкенд на %s\n"),
+                        last_err, pd->name);
+                continue;
+            }
+            return -1;
+        }
+        int cthreads = (kind == BACKEND_CPU) ? cpu_threads : opt.threads;
+        char cerr[4096] = "";
+        ComputeContext *ctx = be->ctx_create(&live, cthreads, cerr, sizeof cerr);
+        if (!ctx) {
+            snprintf(last_err, last_err_cap, "%s", cerr[0] ? cerr : "compute context creation failed");
+            if (auto_mode && i + 1 < end) {
+                fprintf(stderr, tr("warning: backend %s init failed on %s (%s), trying fallback\n",
+                                   "предупреждение: бэкенд %s не запустился на %s (%s), пробуем запасной\n"),
+                        bname, pd->name, last_err);
+                continue;
+            }
+            return -1;
+        }
+        double t0 = now_sec();
+        char serr[512] = "";
+        if (self_test_try(be, ctx, serr, sizeof serr) != 0) {
+            be->ctx_destroy(ctx);
+            snprintf(last_err, last_err_cap, "%s", serr[0] ? serr : "SELF-TEST FAILED");
+            if (auto_mode && i + 1 < end) {
+                fprintf(stderr, tr("warning: backend %s self-test failed on %s (%s), trying fallback\n",
+                                   "предупреждение: self-test бэкенда %s не прошёл на %s (%s), пробуем запасной\n"),
+                        bname, pd->name, last_err);
+                continue;
+            }
+            return -1;
+        }
+        out_w->phys = *pd;
+        out_w->be = be;
+        out_w->ctx = ctx;
+        out_w->live = live;
+        out_w->is_gpu = (pd->kind != DEV_TYPE_CPU && be->kind != BACKEND_CPU);
+        printf(tr("Device %s [%s, %s]; self-test OK (PBKDF2, SLIP-10 and Ed25519 == CPU, W5 v5r1 and WalletTg addresses == @ton/ton reference vectors) in %.1f s\n",
+                  "Устройство %s [%s, %s]; self-test пройден (PBKDF2, SLIP-10 и Ed25519 == CPU, адреса W5 v5r1 и WalletTg == эталонные векторы @ton/ton) за %.1f с\n"),
+               live.name, be->name, live.runtime_ver, now_sec() - t0);
+        return i;
+    }
+    return -1;
+}
+
 static void init_gpu_and_selftest(void) {
-    gpu_context_create(gpu.dev);
-    make_mkey();
-    double t0 = now_sec();
-    self_test();
-    printf(tr("GPU %s; self-test OK (GPU PBKDF2, SLIP-10 and Ed25519 == CPU, W5 v5r1 and WalletTg addresses == @ton/ton reference vectors) in %.1f s\n",
-              "GPU %s; self-test пройден (GPU PBKDF2, SLIP-10 и Ed25519 == CPU, адреса W5 v5r1 и WalletTg == эталонные векторы @ton/ton) за %.1f с\n"),
-           gpu.name, now_sec() - t0);
+    int auto_mode = (opt.backend == BACKEND_NONE);
+    memset(g_workers, 0, sizeof g_workers);
+    g_n_workers = 0;
+    g_n_gpu_workers = 0;
+
+    int n_gpu_sel = 0, has_cpu_sel = 0;
+    for (int s = 0; s < g_n_sel; s++) {
+        if (g_all_pdevs[g_sel_idx[s]].kind == DEV_TYPE_CPU) has_cpu_sel = 1;
+        else n_gpu_sel++;
+    }
+    hostpool_compute_budget(opt.threads, n_gpu_sel, has_cpu_sel, opt.cpu_threads,
+                            &g_feeder_threads, &g_cpu_worker_threads);
+    if (g_feeder_threads < 1) g_feeder_threads = 1;
+    if (g_cpu_worker_threads < 1) g_cpu_worker_threads = 1;
+
+    char last_err[4096] = "";
+    if (g_n_sel == 1) {
+        int allow_dev_fallback = auto_mode && !opt.set_device && !opt.set_devices;
+        WorkerCtx *w = &g_workers[0];
+        w->slot = 0;
+        w->dev_idx = opt.device;
+        int chosen_cpu_t = (g_phys.kind == DEV_TYPE_CPU && opt.cpu_threads > 0) ? opt.cpu_threads : opt.threads;
+        int be_i = try_init_on_device_out(&g_phys, g_start_be_idx, auto_mode, chosen_cpu_t, w,
+                                          last_err, sizeof last_err);
+        int fell_back_dev = 0;
+        if (be_i < 0 && allow_dev_fallback) {
+            for (int next_idx = opt.device + 1; next_idx < g_all_npdevs; next_idx++) {
+                const PhysicalDevice *cand = &g_all_pdevs[next_idx];
+                if (opt.no_cpu_fallback && cand->kind == DEV_TYPE_CPU) {
+                    fprintf(stderr, tr("warning: device %d (%s) failed (%s); skipping Host CPU fallback (--no-cpu-fallback)\n",
+                                       "предупреждение: устройство %d (%s) не запустилось (%s); пропускаем откат на Host CPU (--no-cpu-fallback)\n"),
+                            opt.device, g_phys.name, last_err);
+                    continue;
+                }
+                fprintf(stderr, tr("warning: device %d (%s) failed (%s), trying fallback device %d (%s)\n",
+                                   "предупреждение: устройство %d (%s) не запустилось (%s), пробуем запасное устройство %d (%s)\n"),
+                        opt.device, g_phys.name, last_err, next_idx, cand->name);
+                GpuLock next_lock = {-1};
+                char next_path[4096] = "";
+                if (gpulock_acquire(root_dir, cand->device_key, next_idx, cand->name,
+                                    &next_lock, next_path, sizeof next_path) != 0) {
+                    fprintf(stderr, tr("warning: fallback device %d (%s) is unavailable, skipping\n",
+                                       "предупреждение: запасное устройство %d (%s) недоступно, пропускаем\n"),
+                            next_idx, cand->name);
+                    continue;
+                }
+                gpulock_release(&g_glocks[0]);
+                g_glocks[0] = next_lock;
+                snprintf(g_gpu_lock_paths[0], sizeof g_gpu_lock_paths[0], "%s", next_path);
+                opt.device = next_idx;
+                g_sel_idx[0] = next_idx;
+                g_phys = *cand;
+                snprintf(g_devkey, sizeof g_devkey, "%s", g_phys.device_key);
+                w->dev_idx = next_idx;
+                int ct = (cand->kind == DEV_TYPE_CPU && opt.cpu_threads > 0) ? opt.cpu_threads : opt.threads;
+                be_i = try_init_on_device_out(&g_phys, 0, 1, ct, w, last_err, sizeof last_err);
+                if (be_i >= 0) { fell_back_dev = 1; break; }
+            }
+        }
+        if (be_i < 0)
+            die_reason("gpu_error", "%s", last_err[0] ? last_err : tr("compute backend initialization failed", "не удалось инициализировать вычислительный бэкенд"));
+        g_n_workers = 1;
+        g_n_gpu_workers = w->is_gpu ? 1 : 0;
+        g_be = w->be;
+        g_ctx = w->ctx;
+        g_dev = w->live;
+        search_set_context(g_be, g_ctx);
+        status_set_device_info(g_dev.name, g_dev.runtime_ver);
+        status_set_backend(g_be->name);
+        runlock_set_backend(g_be->name, g_dev.runtime_ver);
+        hits_set_device_name(g_dev.name);
+        hits_set_backend_name(g_be->name);
+        if (be_i != g_start_be_idx || fell_back_dev) {
+            if (g_real_search && g_devkey[0])
+                runlock_init(job_dir, g_dev.name, g_devkey);
+            if (status_is_active())
+                status_force();
+        }
+        return;
+    }
+
+    // EN: Multi-device: every selected device must pass ctx_create and full self_test() (fail-closed).
+    // RU: Многоустройственный режим: каждое выбранное устройство обязано пройти ctx_create и полный self_test() (fail-closed).
+    for (int s = 0; s < g_n_sel; s++) {
+        const PhysicalDevice *pd = &g_all_pdevs[g_sel_idx[s]];
+        int start_be = device_find_backend(pd, (BackendKind)opt.backend);
+        WorkerCtx *w = &g_workers[s];
+        w->slot = s;
+        w->dev_idx = g_sel_idx[s];
+        int ct = (pd->kind == DEV_TYPE_CPU) ? g_cpu_worker_threads : opt.threads;
+        if (start_be < 0 || try_init_on_device_out(pd, start_be, auto_mode, ct, w, last_err, sizeof last_err) < 0) {
+            for (int r = s - 1; r >= 0; r--) {
+                if (g_workers[r].ctx && g_workers[r].be) g_workers[r].be->ctx_destroy(g_workers[r].ctx);
+                g_workers[r].ctx = NULL;
+            }
+            for (int r = 0; r < g_n_sel; r++) gpulock_release(&g_glocks[r]);
+            die_reason("gpu_error", tr("device %d (%s) initialization failed: %s",
+                                       "не удалось инициализировать устройство %d (%s): %s"),
+                       g_sel_idx[s], pd->name, last_err[0] ? last_err : "unknown error");
+        }
+        if (w->is_gpu) g_n_gpu_workers++;
+    }
+    g_n_workers = g_n_sel;
+    g_be = g_workers[0].be;
+    g_ctx = g_workers[0].ctx;
+    g_dev = g_workers[0].live;
+    g_phys = g_workers[0].phys;
+    search_set_context(g_be, g_ctx);
+    status_set_device_info(g_dev.name, g_dev.runtime_ver);
+    status_set_backend(g_be->name);
+    runlock_set_backend(g_be->name, g_dev.runtime_ver);
+    hits_set_device_name(g_dev.name);
+    hits_set_backend_name(g_be->name);
 }
 
 // EN: Startup banner: targets, odds, the deterministic range and the first checkpoint save.
@@ -1058,29 +1329,31 @@ static void print_progress(const LoopState *st, double done, double now) {
     char clk[16];
     clock_str(clk, sizeof clk);
     printf(tr("[%s] %.2fM phrases, %.0f/s", "[%s] %.2fM фраз, %.0f/с"), clk, done / 1e6, rate);
+    // EN: Snapshot counters and det cursors in one short stat_lock section (F2 closed),
+    // EN: then release before any computation or printf.
+    // RU: Снимаем счётчики и курсоры det одной короткой секцией stat_lock (F2 закрыта),
+    // RU: затем отпускаем её до любых вычислений и printf.
+    mutex_lock(&stat_lock);
+    uint64_t s1_now = det.enabled ? det.s1_next : 0;
+    uint64_t next_now = det.enabled ? det.next : 0;
+    double saved_at = det.enabled ? det.last_save : 0;
+    int hits_now = hits_found;
+    int ver_now = verified;
+    mutex_unlock(&stat_lock);
     if (det.enabled) {
-        printf(tr(", index %llu", ", индекс %llu"), (unsigned long long)det.s1_next);
-        if (det.s1_next > det.next)
-            printf(tr(" (confirmed %llu)", " (подтверждено %llu)"), (unsigned long long)det.next);
+        printf(tr(", index %llu", ", индекс %llu"), (unsigned long long)s1_now);
+        if (s1_now > next_now)
+            printf(tr(" (confirmed %llu)", " (подтверждено %llu)"), (unsigned long long)next_now);
         if (det.has_end) {
-            double pct = 100.0 * (double)(det.s1_next - det.start) / (double)(det.end - det.start);
+            double pct = 100.0 * (double)(s1_now - det.start) / (double)(det.end - det.start);
             printf("/%llu (%.2f%%)", (unsigned long long)det.end, pct);
         }
     }
-    printf(tr(", %d hit(s)", ", хитов: %d"), hits_found);
-    if (hits_found > verified)
-        printf(tr(" (%d unverified)", " (%d неподтверждённых)"), hits_found - verified);
-    if (det.enabled) {
-        // EN: det.last_save is written by checkpoint_save under stat_lock nested in checkpoint_lock:
-        // EN: copy it under stat_lock and release before any computation or printf
-        // RU: det.last_save пишется checkpoint_save под stat_lock, вложенным в checkpoint_lock:
-        // RU: копируем под stat_lock и освобождаем её до любых вычислений и printf
-        mutex_lock(&stat_lock);
-        double saved_at = det.last_save;
-        mutex_unlock(&stat_lock);
-        if (saved_at > 0)
-            printf(tr(", checkpoint saved %.0f s ago", ", checkpoint сохранён %.0f с назад"), now - saved_at);
-    }
+    printf(tr(", %d hit(s)", ", хитов: %d"), hits_now);
+    if (hits_now > ver_now)
+        printf(tr(" (%d unverified)", " (%d неподтверждённых)"), hits_now - ver_now);
+    if (det.enabled && saved_at > 0)
+        printf(tr(", checkpoint saved %.0f s ago", ", checkpoint сохранён %.0f с назад"), now - saved_at);
     if (n_targets > 0) {
         int active = 0;
         double expected_now = expected_tries_remaining(&active);
@@ -1148,120 +1421,566 @@ static void print_wait_estimate(LoopState *st, double tb, double done) {
     wait_printed = 1;
 }
 
-// EN: One BIP39 double-buffered loop iteration (all modes except ton-24): at 100% power the GPU works
-// EN: on the next batch while the CPU finishes the current one.
-// RU: Одна итерация цикла BIP39 с двойной буферизацией (все режимы кроме ton-24): при мощности 100%
-// RU: GPU работает над следующим пакетом, пока CPU завершает текущий.
-static void bip_step(LoopState *st, double tb, BipBatch **cur) {
-    if (!*cur) {
-        uint32_t g0;
-        uint64_t b0 = det_alloc(st->n, &g0);
-        if (g0) *cur = bip_new(g0, b0);
-    }
-    // EN: Below 100% no batch is queued in advance: the power pause at the end of the loop must
-    // EN: find the GPU idle, otherwise the GPU would keep working while the CPU sleeps.
-    // RU: Ниже 100% пакет не ставится в очередь заранее: пауза мощности в конце итерации должна
-    // RU: заставать GPU простаивающим, иначе GPU продолжал бы работать, пока CPU спит.
-    uint32_t gn = 0;
-    uint64_t bn = 0;
-    BipBatch *next = NULL;
-    if (opt.power >= 100) {
-        bn = det_alloc(st->n, &gn);
-        next = gn ? bip_new(gn, bn) : NULL;
-    }
-    if (*cur) {
-        job_wait(&(*cur)->job);
-        parallel(opt.threads, bip_post_fn, *cur);
-        tune_chunk(2048, (*cur)->n, now_sec() - tb);
-        mutex_lock(&stat_lock);
-        total_done += (*cur)->n;
-        st->last_batch_n = (*cur)->n;
-        mutex_unlock(&stat_lock);
-        det_commit((*cur)->base + (*cur)->n);
-        bip_free(*cur);
-    }
-    *cur = next;
-    if (det.enabled && det.has_end && det.next >= det.end)
-        save_all_and_report_status(tr("range complete", "диапазон завершён"),
-                                   ST_COMPLETED, "tries_exhausted", 0); // EN: random mode never runs out of indices
-                                                                        // RU: случайный режим никогда не исчерпывает индексы
+// EN: Worker error helper (written under stat_lock to keep coordinator reads race-free).
+// RU: Фиксация ошибки воркера (под stat_lock для бесконфликтного чтения координатором).
+static void worker_set_error(WorkerCtx *w, const char *msg) {
+    mutex_lock(&stat_lock);
+    w->has_err = 1;
+    snprintf(w->err_msg, sizeof w->err_msg, "%s", msg ? msg : "compute worker error");
+    uint64_t wp = w->phrases;
+    uint32_t wb = w->batch_n;
+    mutex_unlock(&stat_lock);
+    status_update_device(w->slot, wp, wb, "failed");
+    sched_request_stop(&g_sched);
 }
 
-// EN: One ton-24 loop iteration: stage 1 (basic-seed check, keeps 1/256), stage 2 (key derivation for
-// EN: the survivors). After a crash the survivors of the not-yet-flushed range are regenerated from
-// EN: their deterministic indices (stage 1 only, cheap); new indices wait until that backfill ends.
-// RU: Одна итерация цикла ton-24: стадия 1 (проверка basic-seed, оставляет 1/256), стадия 2 (вывод
-// RU: ключей для выживших). После крэша выжившие ещё не сброшенного диапазона восстанавливаются из
-// RU: своих детерминированных индексов (только стадия 1, дёшево); новые индексы ждут конца backfill.
-static void ton_step(LoopState *st, double tb) {
-    uint32_t bn;
-    uint64_t bbase;
-    int backfill = det.enabled && det.backfill_end > det.backfill_base;
-    if (backfill) {
-        bbase = det.backfill_base;
-        bn = det.backfill_end - det.backfill_base > (uint64_t)st->n ? st->n : (uint32_t)(det.backfill_end - det.backfill_base);
-        det.backfill_base += bn;
-    } else {
-        bbase = det_alloc(st->n, &bn);
+static uint32_t adapt_batch_n(uint32_t cur_n, uint32_t min_n, uint32_t max_n, double elapsed) {
+    if (elapsed <= 0) return cur_n;
+    // EN: Hysteresis keeps batch_n targeting ~0.5..1.5 s without oscillating.
+    // RU: Гистерезис удерживает длительность пакета в ~0.5..1.5 с без осцилляций.
+    if (elapsed < 0.5 && cur_n < max_n) {
+        uint32_t grown = cur_n > max_n / 2 ? max_n : cur_n * 2;
+        return grown;
     }
-    int s1_done = det.enabled && !backfill && bn == 0;
-    if (bn) {
-        TonBatch b = {0};
-        b.n = bn;
-        b.base = bbase;
-        b.rnd = malloc((size_t)bn * 33);
-        b.cand = malloc((size_t)bn * sizeof(TonCand));
-        b.keys = malloc((size_t)bn * 128);
-        b.out = malloc((size_t)bn * 8);
-        if (!b.rnd || !b.cand || !b.keys || !b.out) die(tr("out of memory", "не хватает памяти"));
-        if (!det.enabled) random_bytes(b.rnd, (size_t)bn * 33);
-        parallel(opt.threads, ton_prep_fn, &b);
-        Job j;
-        job_submit(&j, b.keys, bn, gpu.salt_ton_version, TON_BASIC_ITERS, 0, 1, b.out, NULL);
-        job_wait(&j);
-        tune_chunk(TON_BASIC_ITERS, bn, now_sec() - tb);
-        job_release(&j);
-        for (uint32_t i = 0; i < bn; i++) {
-            if ((b.out[i] >> 56) != 0) continue;
-            if (n_surv == cap_surv) {
-                cap_surv = cap_surv ? cap_surv * 2 : 32768;
-                survivors = realloc(survivors, (size_t)cap_surv * sizeof(TonCand));
-                if (!survivors) die(tr("out of memory", "не хватает памяти"));
+    if (elapsed > 1.5 && cur_n > min_n) {
+        uint32_t shrunk = cur_n / 2;
+        return shrunk < min_n ? min_n : shrunk;
+    }
+    return cur_n;
+}
+
+static void worker_bip_loop(WorkerCtx *w) {
+    BipBatch *cur = NULL;
+    int cur_slot = -1;
+    uint32_t init_n = 16384u, max_n = (1u << 20);
+    w->be->batch_bounds(w->ctx, opt.mode, &init_n, &max_n);
+    if (!init_n) init_n = 16384u;
+    uint32_t min_n = w->is_gpu ? (init_n < 4096u ? init_n : 4096u) : (init_n < 128u ? init_n : 128u);
+    w->batch_n = init_n;
+
+    for (;;) {
+        double tb = now_sec();
+        if (!cur) {
+            uint64_t b0 = 0;
+            uint32_t g0 = 0;
+            if (!sched_alloc_bip(&g_sched, w->batch_n, &cur_slot, &b0, &g0))
+                break;
+            char berr[256] = "";
+            cur = bip_new_ex(w->be, w->ctx, g0, b0, berr, sizeof berr);
+            if (!cur) {
+                sched_cancel_bip(&g_sched, cur_slot);
+                worker_set_error(w, berr[0] ? berr : "bip_new_ex failed");
+                break;
             }
-            survivors[n_surv++] = b.cand[i];
         }
-        crypto_wipe(b.cand, (size_t)bn * sizeof(TonCand));
-        free(b.rnd); free(b.cand); free(b.keys); free(b.out);
-        if (!backfill) det_commit_s1(bbase + bn);
-    }
-    uint32_t ton_stage2 = opt.dump ? (uint32_t)opt.dump : 16384;
-    if (n_surv >= ton_stage2 || (s1_done && n_surv > 0)) ton_flush(n_surv);
-    if (s1_done && n_surv == 0) {
-        det.next = det.s1_next = det.has_end ? det.end : det.next; // EN: everything up to the end is decided
-                                                                    // RU: всё до конца уже определено
-        save_all_and_report_status(det.has_end ? tr("range complete", "диапазон завершён")
-                                               : tr("index space exhausted", "пространство индексов исчерпано"),
-                                   ST_COMPLETED, det.has_end ? "tries_exhausted" : "index_exhausted", 0);
+
+        BipBatch *next = NULL;
+        int next_slot = -1;
+        if (opt.power >= 100 && !g_stop && !g_ctrl_stop && !sched_stop_requested(&g_sched)) {
+            uint64_t bn = 0;
+            uint32_t gn = 0;
+            if (sched_alloc_bip(&g_sched, w->batch_n, &next_slot, &bn, &gn)) {
+                char berr[256] = "";
+                next = bip_new_ex(w->be, w->ctx, gn, bn, berr, sizeof berr);
+                if (!next) {
+                    sched_cancel_bip(&g_sched, next_slot);
+                    sched_cancel_bip(&g_sched, cur_slot);
+                    bip_free_ex(w->be, w->ctx, cur);
+                    worker_set_error(w, berr[0] ? berr : "bip_new_ex failed");
+                    break;
+                }
+            }
+        }
+
+        int wrc = w->be->job_wait(w->ctx, cur->job, NULL);
+        if (wrc == GV_JOB_CANCELLED) {
+            sched_cancel_bip(&g_sched, cur_slot);
+            bip_free_ex(w->be, w->ctx, cur);
+            if (next) {
+                sched_cancel_bip(&g_sched, next_slot);
+                bip_free_ex(w->be, w->ctx, next);
+            }
+            break;
+        }
+        if (wrc != 0) {
+            sched_cancel_bip(&g_sched, cur_slot);
+            bip_free_ex(w->be, w->ctx, cur);
+            if (next) {
+                sched_cancel_bip(&g_sched, next_slot);
+                bip_free_ex(w->be, w->ctx, next);
+            }
+            worker_set_error(w, tr("compute job wait failed", "ошибка ожидания вычислительного задания"));
+            break;
+        }
+        PendingHit *phits = NULL;
+        uint32_t n_phits = 0;
+        if (bip_collect_hits(cur, g_feeder_threads, &phits, &n_phits) != 0) {
+            sched_cancel_bip(&g_sched, cur_slot);
+            bip_free_ex(w->be, w->ctx, cur);
+            if (next) {
+                sched_cancel_bip(&g_sched, next_slot);
+                bip_free_ex(w->be, w->ctx, next);
+            }
+            worker_set_error(w, tr("out of memory", "не хватает памяти"));
+            break;
+        }
+        double elapsed = now_sec() - tb;
+        w->be->tune_chunk(w->ctx, 2048, cur->n, elapsed);
+        sched_complete_bip_hits(&g_sched, cur_slot, cur->n, phits, n_phits);
+
+        mutex_lock(&stat_lock);
+        w->phrases += cur->n;
+        uint64_t wp = w->phrases;
+        mutex_unlock(&stat_lock);
+        status_update_device(w->slot, wp, w->batch_n, "searching");
+
+        bip_free_ex(w->be, w->ctx, cur);
+        cur = next;
+        cur_slot = next_slot;
+
+        w->batch_n = adapt_batch_n(w->batch_n, min_n, max_n, elapsed);
+        if (getenv("GRAMVANITY_DEBUG")) {
+            uint32_t cur_chunk = 0;
+            double cur_cost = 0, cur_iter_time = 0;
+            w->be->get_tuning(w->ctx, &cur_chunk, &cur_cost, &cur_iter_time);
+            fprintf(stderr, "worker[%d:%s]: n=%u loop %.3f s, profiled/iter %.2e s, chunk %u\n",
+                    w->slot, w->be->name, w->batch_n, elapsed, cur_iter_time, cur_chunk);
+        }
+
+        if (g_stop || g_ctrl_stop || sched_stop_requested(&g_sched)) {
+            if (cur) {
+                sched_cancel_bip(&g_sched, cur_slot);
+                bip_free_ex(w->be, w->ctx, cur);
+                cur = NULL;
+            }
+            break;
+        }
+        worker_power_pause(elapsed);
     }
 }
 
-// EN: The search loop: stop handling, batch stepping, progress lines, dump/bench exits and the power
-// EN: limit. Runs until save_all_and_report() or a utility exit ends the process.
-// RU: Цикл поиска: обработка остановки, шаги пакетов, строки прогресса, выходы dump/bench и
-// RU: ограничение мощности. Работает, пока процесс не завершат save_all_and_report() или служебный выход.
+static int run_ton_s2_batch(WorkerCtx *w, int slot, TonCand *cands, uint32_t n) {
+    TonBatch s2 = {0};
+    s2.n = n;
+    s2.cand = cands;
+    s2.keys = malloc((size_t)n * 128);
+    s2.out = malloc((size_t)n * 32);
+    s2.pub = malloc((size_t)n * 32);
+    if (!s2.keys || !s2.out || !s2.pub) {
+        sched_cancel_ton_s2(&g_sched, slot);
+        crypto_wipe(cands, (size_t)n * sizeof(TonCand));
+        free(cands);
+        if (s2.keys) crypto_wipe(s2.keys, (size_t)n * 128);
+        if (s2.out)  crypto_wipe(s2.out,  (size_t)n * 32);
+        free(s2.keys); free(s2.out); free(s2.pub);
+        worker_set_error(w, tr("out of memory", "не хватает памяти"));
+        return -1;
+    }
+    for (uint32_t i = 0; i < n; i++) key_block(cands[i].ent, 64, s2.keys + (size_t)i * 16);
+    ComputeJob *j = NULL;
+    if (w->be->job_submit(w->ctx, &j, s2.keys, n, SALT_KIND_TON_DEFAULT, TON_ITERS, 0, 4, s2.out, s2.pub) != 0) {
+        sched_cancel_ton_s2(&g_sched, slot);
+        crypto_wipe(cands, (size_t)n * sizeof(TonCand));
+        crypto_wipe(s2.keys, (size_t)n * 128);
+        crypto_wipe(s2.out, (size_t)n * 32);
+        free(cands); free(s2.keys); free(s2.out); free(s2.pub);
+        worker_set_error(w, tr("compute job submission failed", "не удалось отправить вычислительное задание"));
+        return -1;
+    }
+    int wrc = w->be->job_wait(w->ctx, j, NULL);
+    w->be->job_release(w->ctx, j);
+    if (wrc == GV_JOB_CANCELLED) {
+        sched_cancel_ton_s2(&g_sched, slot);
+        crypto_wipe(cands, (size_t)n * sizeof(TonCand));
+        crypto_wipe(s2.keys, (size_t)n * 128);
+        crypto_wipe(s2.out, (size_t)n * 32);
+        free(cands); free(s2.keys); free(s2.out); free(s2.pub);
+        return -2;
+    }
+    if (wrc != 0) {
+        sched_cancel_ton_s2(&g_sched, slot);
+        crypto_wipe(cands, (size_t)n * sizeof(TonCand));
+        crypto_wipe(s2.keys, (size_t)n * 128);
+        crypto_wipe(s2.out, (size_t)n * 32);
+        free(cands); free(s2.keys); free(s2.out); free(s2.pub);
+        worker_set_error(w, tr("compute job wait failed", "ошибка ожидания вычислительного задания"));
+        return -1;
+    }
+    PendingHit *phits = NULL;
+    uint32_t n_phits = 0;
+    if (ton_collect_hits(&s2, g_feeder_threads, &phits, &n_phits) != 0) {
+        sched_cancel_ton_s2(&g_sched, slot);
+        crypto_wipe(cands, (size_t)n * sizeof(TonCand));
+        crypto_wipe(s2.keys, (size_t)n * 128);
+        crypto_wipe(s2.out, (size_t)n * 32);
+        free(cands); free(s2.keys); free(s2.out); free(s2.pub);
+        worker_set_error(w, tr("out of memory", "не хватает памяти"));
+        return -1;
+    }
+    sched_complete_ton_s2_hits(&g_sched, slot, n, phits, n_phits);
+    mutex_lock(&stat_lock);
+    w->phrases += n;
+    uint64_t wp = w->phrases;
+    mutex_unlock(&stat_lock);
+    status_update_device(w->slot, wp, w->batch_n, "searching");
+    crypto_wipe(cands, (size_t)n * sizeof(TonCand));
+    crypto_wipe(s2.keys, (size_t)n * 128);
+    crypto_wipe(s2.out, (size_t)n * 32);
+    free(cands); free(s2.keys); free(s2.out); free(s2.pub);
+    return 0;
+}
+
+static void worker_ton_loop(WorkerCtx *w) {
+    uint32_t init_n = 16384u, max_n = (1u << 20);
+    w->be->batch_bounds(w->ctx, opt.mode, &init_n, &max_n);
+    if (!init_n) init_n = 16384u;
+    uint32_t min_n = w->is_gpu ? (init_n < 4096u ? init_n : 4096u) : (init_n < 128u ? init_n : 128u);
+    w->batch_n = init_n;
+    uint32_t ton_stage2 = opt.dump ? (uint32_t)opt.dump : (w->is_gpu ? 16384u : 64u);
+
+    for (;;) {
+        if (g_stop || g_ctrl_stop || sched_stop_requested(&g_sched)) break;
+        double tb = now_sec();
+        int did_work = 0;
+
+        int s2_slot = -1;
+        TonCand *s2_cands = NULL;
+        uint32_t s2_n = 0;
+        int s2_rc = sched_alloc_ton_s2(&g_sched, ton_stage2, w->is_gpu, 0, &s2_slot, &s2_cands, &s2_n);
+        if (s2_rc < 0) {
+            worker_set_error(w, tr("out of memory", "не хватает памяти"));
+            break;
+        }
+        if (s2_rc > 0) {
+            int rc = run_ton_s2_batch(w, s2_slot, s2_cands, s2_n);
+            if (rc != 0) break;
+            did_work = 1;
+        }
+
+        if (g_stop || g_ctrl_stop || sched_stop_requested(&g_sched)) break;
+
+        int s1_slot = -1, is_bf = 0;
+        uint64_t s1_base = 0;
+        uint32_t s1_got = 0;
+        if (sched_alloc_ton_s1(&g_sched, w->batch_n, &s1_slot, &s1_base, &s1_got, &is_bf)) {
+            did_work = 1;
+            double ts1 = now_sec();
+            TonBatch b = {0};
+            b.n = s1_got;
+            b.base = s1_base;
+            b.rnd = malloc((size_t)s1_got * 33);
+            b.cand = malloc((size_t)s1_got * sizeof(TonCand));
+            b.keys = malloc((size_t)s1_got * 128);
+            b.out = malloc((size_t)s1_got * 8);
+            if (!b.rnd || !b.cand || !b.keys || !b.out) {
+                sched_cancel_ton_s1(&g_sched, s1_slot);
+                free(b.rnd); free(b.cand); free(b.keys); free(b.out);
+                worker_set_error(w, tr("out of memory", "не хватает памяти"));
+                break;
+            }
+            if (!det.enabled) random_bytes(b.rnd, (size_t)s1_got * 33);
+            hostpool_run_default(g_feeder_threads, ton_prep_fn, &b);
+            ComputeJob *j = NULL;
+            if (w->be->job_submit(w->ctx, &j, b.keys, s1_got, SALT_KIND_TON_VERSION, TON_BASIC_ITERS, 0, 1, b.out, NULL) != 0) {
+                sched_cancel_ton_s1(&g_sched, s1_slot);
+                crypto_wipe(b.cand, (size_t)s1_got * sizeof(TonCand));
+                crypto_wipe(b.keys, (size_t)s1_got * 128);
+                crypto_wipe(b.rnd, (size_t)s1_got * 33);
+                free(b.rnd); free(b.cand); free(b.keys); free(b.out);
+                worker_set_error(w, tr("compute job submission failed", "не удалось отправить вычислительное задание"));
+                break;
+            }
+            int wrc = w->be->job_wait(w->ctx, j, NULL);
+            if (wrc == GV_JOB_CANCELLED) {
+                w->be->job_release(w->ctx, j);
+                sched_cancel_ton_s1(&g_sched, s1_slot);
+                crypto_wipe(b.cand, (size_t)s1_got * sizeof(TonCand));
+                crypto_wipe(b.keys, (size_t)s1_got * 128);
+                crypto_wipe(b.rnd, (size_t)s1_got * 33);
+                free(b.rnd); free(b.cand); free(b.keys); free(b.out);
+                break;
+            }
+            if (wrc != 0) {
+                w->be->job_release(w->ctx, j);
+                sched_cancel_ton_s1(&g_sched, s1_slot);
+                crypto_wipe(b.cand, (size_t)s1_got * sizeof(TonCand));
+                crypto_wipe(b.keys, (size_t)s1_got * 128);
+                crypto_wipe(b.rnd, (size_t)s1_got * 33);
+                free(b.rnd); free(b.cand); free(b.keys); free(b.out);
+                worker_set_error(w, tr("compute job wait failed", "ошибка ожидания вычислительного задания"));
+                break;
+            }
+            double s1_elapsed = now_sec() - ts1;
+            w->be->tune_chunk(w->ctx, TON_BASIC_ITERS, s1_got, s1_elapsed);
+            w->be->job_release(w->ctx, j);
+            w->batch_n = adapt_batch_n(w->batch_n, min_n, max_n, s1_elapsed);
+
+            TonCand *local_surv = NULL;
+            uint32_t n_local = 0, cap_local = 0;
+            for (uint32_t i = 0; i < s1_got; i++) {
+                if ((b.out[i] >> 56) != 0) continue;
+                if (n_local == cap_local) {
+                    uint32_t ncap = cap_local ? cap_local * 2 : 64;
+                    TonCand *p = malloc((size_t)ncap * sizeof(TonCand));
+                    if (!p) {
+                        if (local_surv) { crypto_wipe(local_surv, (size_t)n_local * sizeof(TonCand)); free(local_surv); }
+                        sched_cancel_ton_s1(&g_sched, s1_slot);
+                        crypto_wipe(b.cand, (size_t)s1_got * sizeof(TonCand));
+                        crypto_wipe(b.keys, (size_t)s1_got * 128);
+                        crypto_wipe(b.rnd, (size_t)s1_got * 33);
+                        free(b.rnd); free(b.cand); free(b.keys); free(b.out);
+                        worker_set_error(w, tr("out of memory", "не хватает памяти"));
+                        return;
+                    }
+                    if (local_surv && n_local > 0)
+                        memcpy(p, local_surv, (size_t)n_local * sizeof(TonCand));
+                    if (local_surv) {
+                        crypto_wipe(local_surv, (size_t)n_local * sizeof(TonCand));
+                        free(local_surv);
+                    }
+                    local_surv = p;
+                    cap_local = ncap;
+                }
+                local_surv[n_local++] = b.cand[i];
+            }
+            crypto_wipe(b.cand, (size_t)s1_got * sizeof(TonCand));
+            crypto_wipe(b.keys, (size_t)s1_got * 128);
+            crypto_wipe(b.rnd, (size_t)s1_got * 33);
+            free(b.rnd); free(b.cand); free(b.keys); free(b.out);
+            if (sched_complete_ton_s1(&g_sched, s1_slot, local_surv, n_local) != 0) {
+                worker_set_error(w, tr("out of memory", "не хватает памяти"));
+                break;
+            }
+        }
+
+        if (!did_work) {
+            if (sched_ton_check_exhausted(&g_sched)) break;
+            sleep_ms(25);
+            continue;
+        }
+        worker_power_pause(now_sec() - tb);
+    }
+}
+
+static void sync_devices_metadata(void) {
+    StatusDevice sdevs[STATUS_DEVICES_MAX];
+    RunLockDevice rdevs[RUNLOCK_DEVICES_MAX];
+    int n = g_n_workers < STATUS_DEVICES_MAX ? g_n_workers : STATUS_DEVICES_MAX;
+    for (int i = 0; i < n; i++) {
+        const WorkerCtx *w = &g_workers[i];
+        memset(&sdevs[i], 0, sizeof sdevs[i]);
+        sdevs[i].index = w->dev_idx;
+        snprintf(sdevs[i].device_key, sizeof sdevs[i].device_key, "%s", w->phys.device_key);
+        snprintf(sdevs[i].type, sizeof sdevs[i].type, "%s", device_kind_name(w->phys.kind));
+        snprintf(sdevs[i].backend, sizeof sdevs[i].backend, "%s", w->be ? w->be->name : "");
+        snprintf(sdevs[i].name, sizeof sdevs[i].name, "%s", w->live.name[0] ? w->live.name : w->phys.name);
+        snprintf(sdevs[i].runtime, sizeof sdevs[i].runtime, "%s", w->live.runtime_ver);
+        sdevs[i].power = opt.power;
+        sdevs[i].phrases = w->phrases;
+        sdevs[i].batch_n = w->batch_n;
+        snprintf(sdevs[i].state, sizeof sdevs[i].state, "starting");
+
+        memset(&rdevs[i], 0, sizeof rdevs[i]);
+        rdevs[i].index = sdevs[i].index;
+        snprintf(rdevs[i].device_key, sizeof rdevs[i].device_key, "%s", sdevs[i].device_key);
+        snprintf(rdevs[i].type, sizeof rdevs[i].type, "%s", sdevs[i].type);
+        snprintf(rdevs[i].backend, sizeof rdevs[i].backend, "%s", sdevs[i].backend);
+        snprintf(rdevs[i].name, sizeof rdevs[i].name, "%s", sdevs[i].name);
+        snprintf(rdevs[i].runtime, sizeof rdevs[i].runtime, "%s", sdevs[i].runtime);
+    }
+    status_set_devices(sdevs, n);
+    runlock_set_devices(rdevs, n);
+}
+
+static void publish_devices_stop_summary(void) {
+    if (g_n_workers <= 0) return;
+    char buf[16384];
+    size_t o = 0;
+    int w = snprintf(buf + o, sizeof buf - o, "%s", tr("devices:\n", "устройства:\n"));
+    if (w > 0 && o + (size_t)w < sizeof buf) o += (size_t)w;
+    for (int i = 0; i < g_n_workers; i++) {
+        const WorkerCtx *wk = &g_workers[i];
+        mutex_lock(&stat_lock);
+        uint64_t phr = wk->phrases;
+        mutex_unlock(&stat_lock);
+        w = snprintf(buf + o, sizeof buf - o, "  [%d] %s (%s, %s): %llu %s\n",
+                     wk->dev_idx,
+                     wk->live.name[0] ? wk->live.name : wk->phys.name,
+                     wk->be ? wk->be->name : "?",
+                     wk->live.runtime_ver,
+                     (unsigned long long)phr,
+                     tr("phrases", "фраз"));
+        if (w > 0 && o + (size_t)w < sizeof buf) o += (size_t)w;
+    }
+    hits_set_devices_summary(buf);
+}
+
+static void worker_main(void *arg) {
+    WorkerCtx *w = (WorkerCtx *)arg;
+    status_update_device(w->slot, w->phrases, w->batch_n, "searching");
+    if (opt.mode != TON24) worker_bip_loop(w);
+    else worker_ton_loop(w);
+    mutex_lock(&stat_lock);
+    int he = w->has_err;
+    uint64_t wp = w->phrases;
+    mutex_unlock(&stat_lock);
+    status_update_device(w->slot, wp, w->batch_n, he ? "failed" : "stopped");
+}
+
+// EN: Unified teardown barrier required on EVERY exit path (--dump, --bench, --stop-after,
+// EN: --tries, all_targets_done, g_stop, --control, worker error). Stops allocation, joins all
+// EN: worker threads, optionally flushes pending ton-24 survivors, then destroys HostPool,
+// EN: RangeScheduler and all compute contexts.
+// RU: Единый барьер завершения для ВСЕХ путей выхода (--dump, --bench, --stop-after, --tries,
+// RU: all_targets_done, g_stop, --control, ошибка воркера). Останавливает раздачу, джойнит все
+// RU: потоки, при необходимости сбрасывает выживших ton-24, затем освобождает HostPool,
+// RU: RangeScheduler и все контексты устройств.
+static int workers_stop_and_join(int flush_ton_survivors, char *err_out, size_t err_cap) {
+    if (err_out && err_cap) err_out[0] = 0;
+    if (g_workers_stopped) return 0;
+    g_workers_stopped = 1;
+
+    sched_request_stop(&g_sched);
+    for (int i = 0; i < g_n_workers; i++) {
+        if (g_workers[i].started) {
+            thread_join(&g_workers[i].thread);
+            g_workers[i].started = 0;
+        }
+    }
+
+    int any_err = 0;
+    for (int i = 0; i < g_n_workers; i++) {
+        mutex_lock(&stat_lock);
+        int he = g_workers[i].has_err;
+        if (he && !any_err) {
+            any_err = 1;
+            if (err_out && err_cap)
+                snprintf(err_out, err_cap, "%s", g_workers[i].err_msg);
+        }
+        mutex_unlock(&stat_lock);
+    }
+
+    if (!any_err && flush_ton_survivors && opt.mode == TON24 && g_n_workers > 0) {
+        WorkerCtx *fw = &g_workers[0];
+        for (int i = 0; i < g_n_workers; i++) {
+            if (g_workers[i].is_gpu) { fw = &g_workers[i]; break; }
+        }
+        // EN: Detach scheduler stop_flag on the flush worker so CPU-only --stop-after / exhaustion
+        // EN: flush actually completes pending stage-2 survivors (g_stop / g_ctrl_stop still cancel).
+        // RU: Отключаем stop_flag планировщика на воркере сброса, чтобы CPU-режим завершил
+        // RU: оставшихся выживших стадии 2 (g_stop / g_ctrl_stop по-прежнему прерывают работу).
+        if (fw->be && fw->be->set_cancel)
+            fw->be->set_cancel(fw->ctx, NULL);
+        while (sched_ton_fifo_len(&g_sched) > 0 && !g_stop && !g_ctrl_stop && !all_targets_done()) {
+            int s2_slot = -1;
+            TonCand *s2_cands = NULL;
+            uint32_t s2_n = 0;
+            int s2_rc = sched_alloc_ton_s2(&g_sched, 16384u, 1, 1, &s2_slot, &s2_cands, &s2_n);
+            if (s2_rc < 0) {
+                any_err = 1;
+                if (err_out && err_cap)
+                    snprintf(err_out, err_cap, "%s", tr("out of memory", "не хватает памяти"));
+                break;
+            }
+            if (s2_rc == 0) break;
+            int rc = run_ton_s2_batch(fw, s2_slot, s2_cands, s2_n);
+            if (rc == -1) {
+                any_err = 1;
+                mutex_lock(&stat_lock);
+                if (err_out && err_cap)
+                    snprintf(err_out, err_cap, "%s", fw->err_msg[0] ? fw->err_msg : "ton-24 flush failed");
+                mutex_unlock(&stat_lock);
+                break;
+            }
+            if (rc != 0) break;
+        }
+    }
+
+    hostpool_set_default(NULL);
+    hostpool_destroy(g_feeder_pool);
+    g_feeder_pool = NULL;
+
+    sched_destroy(&g_sched);
+
+    for (int i = 0; i < g_n_workers; i++) {
+        if (g_workers[i].ctx && g_workers[i].be) {
+            g_workers[i].be->ctx_destroy(g_workers[i].ctx);
+            g_workers[i].ctx = NULL;
+        }
+    }
+    publish_devices_stop_summary();
+    return any_err;
+}
+
+// EN: The search coordinator loop: launches one worker thread per selected device, polls stop
+// EN: conditions (including --control mid-batch for CPU ton-24), prints progress, and always
+// EN: runs workers_stop_and_join() before closing dump_fp, exiting bench or saving terminal state.
+// RU: Цикл-координатор: запускает по потоку на каждое выбранное устройство, опрашивает условия
+// RU: остановки (включая --control посреди длинных CPU ton-24 пакетов), печатает прогресс и всегда
+// RU: вызывает workers_stop_and_join() до закрытия dump_fp, выхода bench и финального сохранения.
 static void run_search_loop(int real_search) {
     install_signal_handlers();
     session_start_time = now_sec();
     session_start_done = total_done;
     LoopState st = {0};
-    st.session_start_index = det.enabled ? det.s1_next : 0; // EN: --stop-after counts index progress
-                                                             // RU: --stop-after считает продвижение индексов
+    if (det.enabled) {
+        mutex_lock(&stat_lock);
+        st.session_start_index = det.s1_next;
+        mutex_unlock(&stat_lock);
+    }
     st.start = st.last_print = now_sec();
     st.last_done = session_start_done;
-    st.n = 16384;
-    BipBatch *cur = NULL;
+    st.n = 0;
+    g_workers[0].be->batch_bounds(g_workers[0].ctx, opt.mode, &st.n, NULL);
+    if (!st.n) st.n = 16384u;
+
+    // EN: Backpressure: cap in-flight lag so a slow CPU/iGPU cannot cause unbounded memory growth.
+    // RU: Противодавление: ограничиваем отставание, чтобы медленный CPU/iGPU не вызвал рост памяти.
+    uint64_t max_lag = 0;
+    if (g_n_workers > 1 && det.enabled) {
+        max_lag = opt.mode == TON24 ? (1u << 21) : (1u << 22);
+    }
+    sched_init(&g_sched, opt.mode == TON24, det.enabled, g_n_gpu_workers, max_lag, real_search);
+    for (int i = 0; i < g_n_workers; i++) {
+        if (g_workers[i].be && g_workers[i].be->set_cancel)
+            g_workers[i].be->set_cancel(g_workers[i].ctx, sched_cancel_ptr(&g_sched));
+    }
+    g_feeder_pool = hostpool_create(g_feeder_threads, 0);
+    if (!g_feeder_pool) {
+        sched_destroy(&g_sched);
+        die(tr("out of memory", "не хватает памяти"));
+    }
+    hostpool_set_default(g_feeder_pool);
+    g_workers_stopped = 0;
+
+    for (int i = 0; i < g_n_workers; i++) {
+        if (thread_start(&g_workers[i].thread, worker_main, &g_workers[i], !g_workers[i].is_gpu) != 0) {
+            char werr[512] = "";
+            workers_stop_and_join(0, werr, sizeof werr);
+            die(tr("thread start failed", "не удалось запустить поток"));
+        }
+        g_workers[i].started = 1;
+    }
+
     for (;;) {
-        double tb = now_sec();
+        sleep_ms(50);
+
+        char werr[512] = "";
+        int any_worker_err = 0;
+        for (int i = 0; i < g_n_workers; i++) {
+            mutex_lock(&stat_lock);
+            if (g_workers[i].has_err) {
+                any_worker_err = 1;
+                snprintf(werr, sizeof werr, "%s", g_workers[i].err_msg);
+            }
+            mutex_unlock(&stat_lock);
+            if (any_worker_err) break;
+        }
+        if (any_worker_err) {
+            workers_stop_and_join(0, werr, sizeof werr);
+            die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
+        }
+
         if (g_stop) {
             const char *why = g_stop == 1 ? tr("interrupted (Ctrl+C)", "прервано (Ctrl+C)")
                                           : tr("console closed", "окно консоли закрыто");
@@ -1271,12 +1990,12 @@ static void run_search_loop(int real_search) {
             }
             printf(tr("\nstop requested, finishing the current batch...\n",
                       "\nзапрошена остановка, завершаем текущий пакет...\n"));
-            // EN: ton-24: decide the pending survivors now, so the checkpoint covers everything checked
-            // RU: ton-24: решаем ожидающих выживших сейчас, чтобы checkpoint покрывал всё проверенное
-            if (opt.mode == TON24 && n_surv > 0) ton_flush(n_surv);
+            if (workers_stop_and_join(0, werr, sizeof werr) != 0)
+                die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
             save_all_and_report_status(why, ST_STOPPED, "signal", 0);
         }
         if (opt.set_control && (g_ctrl_stop || control_poll())) {
+            g_ctrl_stop = 1;
             const char *why = tr("stop requested via control file",
                                  "запрошена остановка через файл управления");
             if (opt.set_status) {
@@ -1285,64 +2004,71 @@ static void run_search_loop(int real_search) {
             }
             printf(tr("\nstop requested via control file, finishing the current batch...\n",
                       "\nзапрошена остановка через файл управления, завершаем текущий пакет...\n"));
-            if (opt.mode == TON24 && n_surv > 0) ton_flush(n_surv);
+            if (workers_stop_and_join(0, werr, sizeof werr) != 0)
+                die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
             save_all_and_report_status(why, ST_STOPPED, "control", 0);
         }
-        // EN: Stop between batches, after det_commit has recorded everything checked so far. Stopping
-        // EN: from inside handle_hit would save a checkpoint that still points before the batch.
-        // RU: Останавливаемся между пакетами, после того как det_commit записал всё проверенное.
-        // RU: Остановка изнутри handle_hit сохранила бы checkpoint, указывающий до пакета.
-        if (real_search && all_targets_done())
+        if (real_search && all_targets_done()) {
+            if (workers_stop_and_join(0, werr, sizeof werr) != 0)
+                die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
             save_all_and_report_status(tr("all target counts reached", "все счётчики целей достигнуты"),
                                        ST_COMPLETED, "all_targets_done", 0);
-        if (opt.mode != TON24) {
-            bip_step(&st, tb, &cur);
-        } else {
-            ton_step(&st, tb);
         }
-        // EN: adapt batch size: bigger batches for fast GPUs (up to 1M phrases), GPU time measured by profiling
-        // EN: batch size does not affect the kernel length (chunking does), only how often the CPU and GPU hand over
-        // RU: подбираем размер пакета: больше для быстрых GPU (до 1M фраз), время GPU измеряется профилированием
-        // RU: размер пакета не влияет на длину ядра (влияет chunking), только на частоту передачи CPU<->GPU
-        double batch_est = iter_cost * 2048 * st.n; // EN: conservative | RU: консервативно
-        if (opt.mode != TON24 && iter_cost > 0 && batch_est < 1.5 && st.n < (1u << 20)) st.n *= 2;
-        if (getenv("GRAMVANITY_DEBUG"))
-            fprintf(stderr, "loop: n=%u loop %.3f s, profiled/iter %.2e s, est batch %.3f s, chunk %u\n", st.n,
-                    now_sec() - tb, last_iter_time, batch_est, chunk_iters);
 
         double now = now_sec(), el = now - st.start;
         mutex_lock(&stat_lock);
         double done = total_done;
         int dmp = dumped;
+        uint64_t s1_now = det.enabled ? det.s1_next : 0;
         mutex_unlock(&stat_lock);
+
         if (opt.dump && dmp >= opt.dump) {
+            if (workers_stop_and_join(0, werr, sizeof werr) != 0) {
+                fclose(dump_fp);
+                die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
+            }
             fclose(dump_fp);
             printf(tr("dumped %d phrases with their addresses (%s) to %s\n",
                       "записано %d фраз с их адресами (%s) в %s\n"), dmp, wallet_desc(), opt.dump_file);
             exit(0);
         }
         if (opt.stop_after && det.enabled && !opt.dump && !opt.bench &&
-            det.s1_next - st.session_start_index >= opt.stop_after) {
+            s1_now - st.session_start_index >= opt.stop_after) {
             const char *why = tr("stopped by --stop-after", "остановлено по --stop-after");
             if (opt.set_status) {
                 status_set_state(ST_STOPPING, "stop_after", why);
                 status_force();
             }
-            if (opt.mode == TON24 && n_surv > 0) ton_flush(n_surv); // EN: decide pending survivors first
-                                                                    // RU: сначала решаем ожидающих выживших
+            if (workers_stop_and_join(1, werr, sizeof werr) != 0)
+                die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
             save_all_and_report_status(why, ST_STOPPED, "stop_after", 0);
         }
         if (opt.bench > 0 && el >= opt.bench) {
+            if (workers_stop_and_join(0, werr, sizeof werr) != 0)
+                die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
+            mutex_lock(&stat_lock);
+            done = total_done;
+            mutex_unlock(&stat_lock);
             if (done <= 0) {
                 printf(tr("bench %s: no batch finished in %.0f s (batch %u, power %d%%), increase --bench or --power\n",
                           "bench %s: за %.0f с не завершён ни один пакет (пакет %u, мощность %d%%), увеличьте --bench или --power\n"),
-                       MODE_NAME[opt.mode], el, st.n, opt.power);
+                       MODE_NAME[opt.mode], el, g_workers[0].batch_n, opt.power);
                 exit(0);
             }
             printf(tr("bench %s: %.0f phrases/s over %.0f s (batch %u, power %d%%); a 5-character ending (2^30) would take ~%.1f h on average\n",
                       "bench %s: %.0f фраз/с за %.0f с (пакет %u, мощность %d%%); окончание из 5 символов (2^30) в среднем заняло бы ~%.1f ч\n"),
-                   MODE_NAME[opt.mode], done / el, el, st.n, opt.power, pow(2, 30) / (done / el) / 3600);
+                   MODE_NAME[opt.mode], done / el, el, g_workers[0].batch_n, opt.power, pow(2, 30) / (done / el) / 3600);
             exit(0);
+        }
+        if (sched_is_exhausted(&g_sched)) {
+            if (workers_stop_and_join(1, werr, sizeof werr) != 0) {
+                if (opt.dump && dump_fp) fclose(dump_fp);
+                die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
+            }
+            if (opt.dump && dump_fp) fclose(dump_fp);
+            save_all_and_report_status(det.has_end ? tr("range complete", "диапазон завершён")
+                                                   : tr("index space exhausted", "пространство индексов исчерпано"),
+                                       ST_COMPLETED, det.has_end ? "tries_exhausted" : "index_exhausted", 0);
         }
         if (opt.set_status) status_tick();
         if (!opt.bench && !opt.dump && now - st.last_print >= 30) {
@@ -1350,13 +2076,8 @@ static void run_search_loop(int real_search) {
             st.last_print = now;
             st.last_done = done;
         }
-        // EN: power limit: pause in proportion to the work just done, while nothing is queued
-        // RU: ограничение мощности: пауза пропорционально только что выполненной работе, пока очередь пуста
-        power_pause(now_sec() - tb);
-        // EN: one-time estimate of the wait, from the speed measured in this session
-        // RU: разовая оценка ожидания по скорости, измеренной в этой сессии
         if (!wait_printed && n_targets > 0 && !opt.bench && !opt.dump)
-            print_wait_estimate(&st, tb, done);
+            print_wait_estimate(&st, st.start, done);
     }
 }
 
@@ -1364,6 +2085,20 @@ static void run_search_loop(int real_search) {
 
 static int real_main(int argc, char **argv) {
 #ifdef _WIN32
+    // EN: Harden Windows DLL search order (CWE-427) so transitive dependencies of system GPU
+    // EN: drivers never resolve from the current working directory.
+    // RU: Усиливаем порядок поиска DLL в Windows (CWE-427), чтобы транзитивные зависимости
+    // RU: системных GPU-драйверов никогда не загружались из текущей рабочей директории.
+    {
+        typedef BOOL (WINAPI *pfn_SetDefaultDllDirectories)(DWORD);
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (k32) {
+            pfn_SetDefaultDllDirectories fn =
+                (pfn_SetDefaultDllDirectories)(uintptr_t)GetProcAddress(k32, "SetDefaultDllDirectories");
+            if (fn) fn(0x00000800u /* LOAD_LIBRARY_SEARCH_SYSTEM32 */);
+            else SetDllDirectoryA("");
+        }
+    }
     setvbuf(stdout, NULL, _IONBF, 0); // EN: the Windows CRT treats line buffering as full buffering
                                       // RU: CRT Windows считает построчную буферизацию полной
 #else
@@ -1392,6 +2127,11 @@ static int real_main(int argc, char **argv) {
                "GRAMVANITY_LANG: неподдерживаемое значение '%s' (ожидается en или ru)"), bad_lang);
     parse_args(argc, argv);
     validate_args();
+    // EN: Isolated single-backend probe must run before any lock, mutex or file side effect.
+    // RU: Изолированная проверка одного бэкенда запускается до любых блокировок, мьютексов и файлов.
+    if (opt.probe_backend) return device_cmd_probe_backend(opt.probe_backend_name, opt.json);
+    if (opt.probe_env) return hwprobe_cmd(opt.json);
+
     mutex_init(&hit_lock);        mutex_tag(&hit_lock, GV_LOCK_HIT);
     mutex_init(&stat_lock);       mutex_tag(&stat_lock, GV_LOCK_STAT);
     mutex_init(&checkpoint_lock); mutex_tag(&checkpoint_lock, GV_LOCK_CHECKPOINT);
@@ -1419,42 +2159,118 @@ static int real_main(int argc, char **argv) {
     }
 
     int real_search = !opt.bench && !opt.dump && !opt.list_devices;
+    g_real_search = real_search;
 
-    // EN: Step 3 of the startup order (docs/ui.md 1.3): enumerate OpenCL devices without a
-    // EN: context and select --device. --list-devices prints the list and exits 0 without
-    // EN: creating application data or taking a lock.
-    // RU: Шаг 3 порядка запуска (docs/ui.md 1.3): перечисляем устройства OpenCL без контекста
-    // RU: и выбираем --device. --list-devices печатает список и выходит с кодом 0, не создавая
-    // RU: данные приложения и не беря блокировку.
-    GpuDeviceInfo devs[32];
-    int n = gpu_enumerate(devs, 32);
+    // EN: Step 3 of the startup order (docs/ui.md 1.3): probe backends in isolated child
+    // EN: processes, deduplicate physical devices across CUDA/OpenCL/CPU and select --device.
+    // EN: --list-devices prints the list and exits 0 without creating application data or locks.
+    // RU: Шаг 3 порядка запуска (docs/ui.md 1.3): опрашиваем бэкенды в изолированных дочерних
+    // RU: процессах, дедуплицируем физические устройства между CUDA/OpenCL/CPU и выбираем
+    // RU: --device. --list-devices печатает список и выходит с кодом 0 без создания файлов и локов.
+    g_all_npdevs = device_enumerate_all(g_all_pdevs, MAX_PHYS_DEVICES, &g_probes);
     if (opt.list_devices) {
         if (opt.json) {
-            gpu_list_json(devs, n);
+            device_list_json(g_all_pdevs, g_all_npdevs, &g_probes);
             exit(0);
         }
-        for (int i = 0; i < n; i++)
-            printf(tr("[%d] %s, %u compute units, %s\n", "[%d] %s, %u вычислительных блоков, %s\n"),
-                   i, devs[i].name, devs[i].compute_units, devs[i].version);
-        if (!n) printf(tr("no OpenCL GPU found (is the GPU driver with OpenCL support installed?)\n",
-                          "GPU с OpenCL не найден (установлен ли драйвер GPU с поддержкой OpenCL?)\n"));
+        for (int i = 0; i < g_all_npdevs; i++) {
+            const PhysicalDevice *pd = &g_all_pdevs[i];
+            char blist[128] = "";
+            size_t bo = 0;
+            for (int b = 0; b < pd->n_backends; b++) {
+                int w = snprintf(blist + bo, sizeof blist - bo, "%s%s",
+                                 b ? "," : "", device_backend_name(pd->backends[b].backend));
+                if (w > 0 && bo + (size_t)w < sizeof blist) bo += (size_t)w;
+            }
+            printf(tr("[%d] %s (%s, %s), %u compute units, %s%s\n",
+                      "[%d] %s (%s, %s), %u вычислительных блоков, %s%s\n"),
+                   i, pd->name, device_kind_name(pd->kind), blist,
+                   pd->compute_units, pd->runtime_ver,
+                   pd->warning[0] ? " [low_cu_igpu]" : "");
+        }
+        if (!g_all_npdevs)
+            printf(tr("no compute device found\n", "вычислительные устройства не найдены\n"));
         exit(0);
     }
-    if (!n) die(tr("no OpenCL GPU found: install the GPU driver with OpenCL support (see README)",
-                   "GPU с OpenCL не найден: установите драйвер GPU с поддержкой OpenCL (см. README)"));
-    if (opt.device < 0 || opt.device >= n)
-        die(tr("--device %d: only %d GPU(s), see --list-devices",
-               "--device %d: доступно GPU: %d, см. --list-devices"), opt.device, n);
-    gpu.dev = (cl_device_id)devs[opt.device].id;
+    if (!g_all_npdevs) {
+        die(tr("no compute device found (cuda: %s; opencl: %s; cpu: %s)",
+               "вычислительные устройства не найдены (cuda: %s; opencl: %s; cpu: %s)"),
+            g_probes.cuda.error[0] ? g_probes.cuda.error : "unavailable",
+            g_probes.opencl.error[0] ? g_probes.opencl.error : "unavailable",
+            g_probes.cpu.error[0] ? g_probes.cpu.error : "unavailable");
+    }
+    if (opt.backend != BACKEND_NONE) {
+        const ProbeStatus *ps = device_probe_status(&g_probes, (BackendKind)opt.backend);
+        if (ps && ps->crashed)
+            die_reason("gpu_error", tr("%s backend crashed during probe: %s",
+                                       "бэкенд %s упал при проверке: %s"),
+                       device_backend_name((BackendKind)opt.backend), ps->error);
+    }
+    if (opt.set_devices) {
+        char serr[512] = "";
+        g_n_sel = device_select_spec(g_all_pdevs, g_all_npdevs, opt.devices_spec,
+                                     g_sel_idx, MAX_PHYS_DEVICES, serr, sizeof serr);
+        if (g_n_sel < 0)
+            die_reason("usage_error", "%s", serr[0] ? serr : tr("invalid --devices specification", "неверный список --devices"));
+        for (int s = 0; s < g_n_sel; s++) {
+            const PhysicalDevice *pd = &g_all_pdevs[g_sel_idx[s]];
+            if (device_find_backend(pd, (BackendKind)opt.backend) < 0)
+                die_reason("usage_error", tr("--backend %s is not available on device %d (%s)",
+                                             "--backend %s недоступен на устройстве %d (%s)"),
+                           device_backend_name((BackendKind)opt.backend), g_sel_idx[s], pd->name);
+        }
+    } else {
+        // EN: When the user explicitly requests --backend cpu without specifying --device,
+        // EN: automatically target the Host CPU entry instead of failing on device 0 (GPU).
+        // RU: Если пользователь явно указал --backend cpu без --device, находим Host CPU.
+        int chosen_idx = opt.device;
+        if (opt.backend == BACKEND_CPU && !opt.set_device && g_all_pdevs[0].kind != DEV_TYPE_CPU) {
+            for (int i = 0; i < g_all_npdevs; i++) {
+                if (g_all_pdevs[i].kind == DEV_TYPE_CPU) { chosen_idx = i; break; }
+            }
+        }
+        if (chosen_idx < 0 || chosen_idx >= g_all_npdevs)
+            die(tr("--device %d: only %d device(s), see --list-devices",
+                   "--device %d: доступно устройств: %d, см. --list-devices"), chosen_idx, g_all_npdevs);
+        if (opt.backend == BACKEND_NONE && !opt.set_device && opt.no_cpu_fallback &&
+            g_all_pdevs[chosen_idx].kind == DEV_TYPE_CPU)
+            die_reason("gpu_error", tr("no GPU device available and --no-cpu-fallback was specified",
+                                       "GPU не найден, а откат на CPU запрещён флагом --no-cpu-fallback"));
+        g_sel_idx[0] = chosen_idx;
+        g_n_sel = 1;
+    }
+    int chosen_idx = g_sel_idx[0];
+    opt.device = chosen_idx; // EN: keep run.lock / status.json in sync | RU: синхронно с run.lock / status.json
+    g_phys = g_all_pdevs[chosen_idx];
+    g_start_be_idx = device_find_backend(&g_phys, (BackendKind)opt.backend);
+    if (g_start_be_idx < 0)
+        die_reason("usage_error", tr("--backend %s is not available on device %d (%s)",
+                                     "--backend %s недоступен на устройстве %d (%s)"),
+                   device_backend_name((BackendKind)opt.backend), chosen_idx, g_phys.name);
+    g_be = device_backend_by_kind(g_phys.backends[g_start_be_idx].backend);
+    if (!g_be)
+        die_reason("gpu_error", tr("unsupported backend on device %d", "неподдерживаемый бэкенд на устройстве %d"), chosen_idx);
+    status_set_device_info(g_phys.name, g_phys.backends[g_start_be_idx].runtime_ver);
+    status_set_backend(g_be->name);
+    runlock_set_backend(g_be->name, g_phys.backends[g_start_be_idx].runtime_ver);
+    hits_set_device_name(g_phys.name);
+    hits_set_backend_name(g_be->name);
 
-    // EN: Step 4: the canonical device key and the lock filename. A key derivation failure is
-    // EN: a lock error: fail closed (docs/ui.md 1.2).
-    // RU: Шаг 4: канонический ключ устройства и имя lock-файла. Отказ вывода ключа - ошибка
-    // RU: блокировки: закрываем запуск (docs/ui.md 1.2).
+    // EN: Step 4: the canonical backend-independent device keys (docs/ui.md 1.2).
+    // RU: Шаг 4: канонические ключи устройств без имени бэкенда (docs/ui.md 1.2).
     char devkey[512];
-    if (gpu_device_key(&devs[opt.device], opt.device, devkey, sizeof devkey))
-        die(tr("cannot derive the device identity key for GPU %d",
-               "не удалось вычислить ключ идентичности GPU %d"), opt.device);
+    GpuLockTarget lock_targets[MAX_PHYS_DEVICES];
+    for (int s = 0; s < g_n_sel; s++) {
+        const PhysicalDevice *pd = &g_all_pdevs[g_sel_idx[s]];
+        if (!pd->device_key[0])
+            die(tr("cannot derive the device identity key for device %d",
+                   "не удалось вычислить ключ идентичности устройства %d"), g_sel_idx[s]);
+        lock_targets[s].device_key = pd->device_key;
+        lock_targets[s].device_index = g_sel_idx[s];
+        lock_targets[s].device_name = pd->name;
+    }
+    snprintf(devkey, sizeof devkey, "%s", g_phys.device_key);
+    snprintf(g_devkey, sizeof g_devkey, "%s", g_phys.device_key);
 
     // EN: The target table of a fresh run is built and validated before the lock: a usage
     // EN: error must exit 1 with no GPU lock and no application data (docs/ui.md 3.1).
@@ -1471,16 +2287,14 @@ static int real_main(int argc, char **argv) {
         targets_validate();
     }
 
-    // EN: Step 5: the mandatory per-device GPU lock. On failure gpulock_acquire has printed
-    // EN: the busy error or the failing path: exit 1 with no job folder, no run.lock, no
-    // EN: status and no checkpoint.
-    // RU: Шаг 5: обязательная блокировка GPU на уровне ОС. При отказе gpulock_acquire уже
-    // RU: напечатал ошибку занятости или путь: выход с кодом 1 без папки задания, run.lock,
-    // RU: статуса и checkpoint.
-    GpuLock glock = {-1};
-    char gpu_lock_path[4096];
-    if (gpulock_acquire(root_dir, devkey, opt.device, devs[opt.device].name, &glock,
-                        gpu_lock_path, sizeof gpu_lock_path))
+    // EN: Step 5: the mandatory atomic per-device OS locks (sorted by device_key, all-or-nothing).
+    // EN: On failure gpulock_acquire_many releases everything it took and prints the error: exit 1
+    // EN: with no job folder, no run.lock, no status and no checkpoint.
+    // RU: Шаг 5: обязательные атомарные OS-блокировки устройств (по порядку device_key, всё или
+    // RU: ничего). При отказе gpulock_acquire_many освобождает всё взятое и печатает ошибку: выход
+    // RU: с кодом 1 без папки задания, run.lock, статуса и checkpoint.
+    for (int s = 0; s < MAX_PHYS_DEVICES; s++) g_glocks[s].handle = -1;
+    if (gpulock_acquire_many(root_dir, lock_targets, g_n_sel, g_glocks, g_gpu_lock_paths))
         exit(1);
 
     setup_search(real_search);
@@ -1505,7 +2319,7 @@ static int real_main(int argc, char **argv) {
     // RU: platform.c:554): до регистрации обработчика console events завершают процесс по
     // RU: умолчанию, пути удаления в этом окне нет.
     if (real_search)
-        runlock_init(job_dir, devs[opt.device].name, devkey);
+        runlock_init(job_dir, g_phys.name, devkey);
 
     // EN: step 9 of the startup order (docs/ui.md 1.3): write the initial status.json as
     // EN: `starting` when --status is active, then register the fatal-status hook only if
@@ -1528,6 +2342,9 @@ static int real_main(int argc, char **argv) {
     // RU: шаг 10 порядка запуска: контекст OpenCL, ядра и стартовый self-test идут после
     // RU: блокировки, загрузки resume и папки задания.
     init_gpu_and_selftest();
+    sync_devices_metadata();
+    if (g_real_search && g_devkey[0])
+        runlock_init(job_dir, g_dev.name, g_devkey);
 
     int expected_active = 0;
     double expected = expected_tries_remaining(&expected_active);

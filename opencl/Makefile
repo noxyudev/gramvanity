@@ -11,7 +11,7 @@
 # RU: embedded.h (ядра + словарь) генерируется из sha512_consts.h, kernel.cl, ed25519_gpu.cl и
 # RU: english.txt; перегенерировать можно командой `make embed`. Нужен Python 3; если доступен
 # RU: только `python`, запускайте `make embed PYTHON=python`.
-SRC = src/main.c src/platform.c src/options.c src/pattern.c src/crypto.c src/detsearch.c src/addresses.c src/gpu.c src/gpulock.c src/stats.c src/checkpoint.c src/hits.c src/search.c src/selftest.c src/i18n.c src/json.c src/status.c ed25519_fast.c sha256.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c
+SRC = src/main.c src/platform.c src/ocl_loader.c src/cuda_loader.c src/options.c src/pattern.c src/crypto.c src/detsearch.c src/addresses.c src/sha512_simd.c src/backend_opencl.c src/backend_cpu.c src/backend_cuda.c src/device.c src/hwprobe.c src/gpulock.c src/worker_pool.c src/scheduler.c src/stats.c src/checkpoint.c src/hits.c src/search.c src/selftest.c src/i18n.c src/json.c src/status.c ed25519_fast.c sha256.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c
 SRC += src/control.c
 SRC += src/runlock.c
 CFLAGS ?= -O3 -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation
@@ -45,15 +45,15 @@ ifeq ($(WINBUILD),1)
   ifeq ($(origin CC),default)
     CC = gcc
   endif
-  LIBS = -lOpenCL -lbcrypt -ladvapi32 -static-libgcc
+  LIBS = -lbcrypt -ladvapi32 -static-libgcc
   EXE = .exe
 else
-  LIBS = -lOpenCL -lpthread -lm
+  LIBS = -lpthread -lm -ldl
 endif
 
 # EN: -I.: src/*.c resolve "embedded.h", "sha256.h" and the third_party headers relative to opencl/.
 # RU: -I.: файлы src/*.c находят "embedded.h", "sha256.h" и заголовки third_party относительно opencl/.
-gramvanity$(EXE): $(SRC) embedded.h sha256.h
+gramvanity$(EXE): $(SRC) embedded.h embedded_cuda.h sha256.h
 	$(CC) $(CFLAGS) $(LOCK_CFLAGS) -I. -o $@ $(SRC) $(LIBS)
 
 # EN: Regenerate embedded.h after editing kernel.cl, ed25519_gpu.cl, sha512_consts.h or english.txt.
@@ -61,9 +61,14 @@ gramvanity$(EXE): $(SRC) embedded.h sha256.h
 embed:
 	$(PYTHON) tools/embed.py
 
+# EN: Regenerate embedded_cuda.h after editing cuda/kernel.cu or cuda/ed25519_gpu.cu (requires nvcc).
+# RU: Перегенерировать embedded_cuda.h после правки cuda/kernel.cu или cuda/ed25519_gpu.cu (нужен nvcc).
+embed-cuda:
+	$(PYTHON) tools/embed_cuda.py
+
 # EN: Remove the built binary; embedded.h stays because it is committed.
 # RU: Удалить собранный бинарник; embedded.h остаётся, потому что хранится в репозитории.
 clean:
 	rm -f gramvanity gramvanity.exe
 
-.PHONY: embed clean
+.PHONY: embed embed-cuda clean

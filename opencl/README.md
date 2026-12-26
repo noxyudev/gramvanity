@@ -52,7 +52,9 @@ install `sudo apt install intel-opencl-icd`.
 Install [MSYS2](https://www.msys2.org/), open the **MSYS2 UCRT64** shell and run:
 
 ```sh
-pacman -S --needed make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-opencl-icd mingw-w64-ucrt-x86_64-opencl-headers
+pacman -S --needed make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-opencl-headers
+# Optional at runtime for GPU search (OpenCL is loaded dynamically, not linked at build time):
+pacman -S --needed mingw-w64-ucrt-x86_64-opencl-icd
 cd /c/path/to/gramvanity/opencl
 make
 ```
@@ -62,7 +64,7 @@ If linking fails with `undefined reference to BCryptGenRandom`, the Makefile did
 opened normally). Pass the Windows libraries explicitly:
 
 ```sh
-make LIBS="-lOpenCL -lbcrypt -static-libgcc"
+make LIBS="-lbcrypt -ladvapi32 -static-libgcc"
 ```
 
 From then on, `gramvanity.exe` runs from MSYS2, CMD or PowerShell; the examples below use the
@@ -120,7 +122,7 @@ Every option in one place (the program explains each in `--help` output and the 
 
 ```text
 --mode bip39-12|bip39-24|ton-24|tg-wallet    --net mainnet|testnet (tg-wallet)
---form uq|eq          --ignore-case          --lang en|ru
+--form uq|eq|both     --ignore-case          --lang en|ru
 --target [NAME]                   (starts a target block; repeatable)
 --prefix PATTERN                  (per target/default; repeatable / comma-separated)
 --suffix PATTERN                  (per target/default; repeatable / comma-separated)
@@ -234,7 +236,7 @@ PBKDF2 and SLIP-10 (keys longer than 128 bytes, forced chunk boundaries); GPU Ed
 test phrases against reference vectors originally produced with @ton/ton (both networks); BIP39
 checksums.
 
-**Files.** The host program lives in `src/` as focused modules (`platform`, `options`, `pattern`,
+**Files.** The host program lives in `src/` as focused modules (`platform`, `ocl_loader`, `options`, `pattern`,
 `crypto`, `addresses`, `detsearch`, `gpu`, `gpulock`, `json`, `status`, `control`, `runlock`,
 `lockdbg.h`, `stats`, `checkpoint`, `hits`, `search`, `selftest`, `i18n`, `main`); the module map,
 the ownership of shared state and the lock discipline are documented in

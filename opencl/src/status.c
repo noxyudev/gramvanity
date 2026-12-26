@@ -27,8 +27,10 @@
 #include "pattern.h"   // targets, Target
 #include "stats.h"     // counters, stat_lock, target_done_locked, expected_tries_remaining
 #include "detsearch.h" // det: cursors, checkpoint path, last_save
+#include "addresses.h"
 #include "gpulock.h"   // gpulock_path_ascii (docs/ui.md section 7.1)
-#include "gpu.h"       // gpu.dev: device name/version for the gpu/opencl fields
+// EN: No GPU header needed: device name/runtime strings are passed via status_set_device_info().
+// RU: Заголовок GPU не нужен: имя устройства и строка рантайма передаются через status_set_device_info().
 #include "status.h"
 
 #include <math.h>
@@ -62,8 +64,17 @@ static char status_path[4096];
 static int interval_ms = 2000;
 static char run_id[24];        // EN: "YYYYMMDDTHHMMSSZ-xxxxxx" | RU: "YYYYMMDDTHHMMSSZ-xxxxxx"
 static int run_generated;
-static char cfg_gpu[256];      // EN: CL_DEVICE_NAME at init | RU: CL_DEVICE_NAME при инициализации
-static char cfg_opencl[128];   // EN: CL_DEVICE_VERSION at init | RU: CL_DEVICE_VERSION при инициализации
+static char cfg_gpu[256];      // EN: device name from status_set_device_info() | RU: имя устройства из status_set_device_info()
+static char cfg_opencl[128];   // EN: runtime version from status_set_device_info() | RU: версия рантайма из status_set_device_info()
+static char cfg_backend[32];   // EN: backend name from status_set_backend() | RU: имя бэкенда из status_set_backend()
+typedef struct { uint64_t phrases; uint32_t batch_n; char state[16]; } DevLiveSnap;
+static StatusDevice cfg_devs[STATUS_DEVICES_MAX];
+static int cfg_n_devs;
+static StatusDevice retained_devs[STATUS_DEVICES_MAX]; // EN: guarded by status_lock | RU: под status_lock
+static int retained_n_devs;
+static DevLiveSnap live_devs[STATUS_DEVICES_MAX];
+static uint64_t window_dev_done[STATUS_DEVICES_MAX];
+static double window_dev_rate[STATUS_DEVICES_MAX];
 static JsonBuf status_jb;      // EN: preallocated at init, reused under status_lock: the terminal
                                // EN: writer must not depend on malloc (it may run on the die() path)
                                // RU: выделяется при инициализации и переиспользуется под status_lock:
@@ -85,38 +96,25 @@ static char cur_message[256];
 static StatusHit ring[STATUS_RECENT_HITS];
 static int ring_n;
 
-// EN: A point-in-time copy of everything the record needs. Two protection classes:
-// EN: - stat_lock-guarded on both sides: total_done, hits/verified/skipped, the per-target hits
-// EN:   and done flags, the ring, and det.last_save (checkpoint_save publishes it under stat_lock
-// EN:   nested in checkpoint_lock);
-// EN: - main-search-loop-thread-only: the det.s1_next/det.next cursors (det_commit/det_commit_s1
-// EN:   and the ton-24 flush write them from the main loop thread only); stat_lock does NOT
-// EN:   protect them on the write side - the snapshot copies them inside the same section, but
-// EN:   the real guarantee is the thread contract, which is why status_tick()/status_force() are
-// EN:   main-loop-only (status.h). det.start/end/has_end and the checkpoint path are final after
-// EN:   startup.
+// EN: A point-in-time copy of everything the record needs, all synchronized under stat_lock:
+// EN: total_done, hits/verified/skipped, per-target hits/done, the ring, det.last_save and the
+// EN: det.s1_next/det.next cursors (F2 closed: both readers and writers hold stat_lock).
+// EN: det.start/end/has_end and the checkpoint path are final after startup.
 // EN: Fits the stack: the ring dominates (~22 KiB), matching the existing large stack buffers.
-// RU: Мгновенный снимок всего, что нужно записи. Два класса защиты:
-// RU: - под stat_lock с обеих сторон: total_done, hits/verified/skipped, хиты и флаги done целей,
-// RU:   кольцо и det.last_save (checkpoint_save публикует его под stat_lock, вложенным в
-// RU:   checkpoint_lock);
-// RU: - только главный поток поискового цикла: курсоры det.s1_next/det.next (det_commit/
-// RU:   det_commit_s1 и flush ton-24 пишут их только из главного потока); stat_lock со стороны
-// RU:   записи их НЕ защищает - снимок копирует их в той же секции, но настоящая гарантия -
-// RU:   контракт потока, поэтому status_tick()/status_force() вызываются только из главного
-// RU:   цикла (status.h). det.start/end/has_end и путь checkpoint неизменны после старта.
+// RU: Мгновенный снимок всего, что нужно записи, целиком синхронизирован под stat_lock:
+// RU: total_done, hits/verified/skipped, хиты и флаги done целей, кольцо, det.last_save и
+// RU: курсоры det.s1_next/det.next (F2 закрыта: и читатели, и писатели держат stat_lock).
+// RU: det.start/end/has_end и путь checkpoint неизменны после старта.
 // RU: Помещается на стеке: основную массу даёт кольцо (~22 КиБ), как и существующие крупные
 // RU: стековые буферы хоста.
 enum { SNAP_TARGETS = 64 }; // EN: the status contract caps the target list at 64 | RU: контракт статуса ограничивает список целей 64
 typedef struct {
     double total_done;
     int hits, verified, skipped;
-    // EN: index/confirmed are the det.s1_next/det.next cursors: main-search-loop-thread-only
-    // EN: writes, stat_lock does not protect them on the write side; start/end/has_end are final
-    // EN: after startup
-    // RU: index/confirmed - курсоры det.s1_next/det.next: пишет только главный поток поискового
-    // RU: цикла, stat_lock со стороны записи их не защищает; start/end/has_end неизменны после
-    // RU: старта
+    // EN: index/confirmed are det.s1_next/det.next, copied under stat_lock; start/end/has_end are
+    // EN: final after startup
+    // RU: index/confirmed - курсоры det.s1_next/det.next, копируются под stat_lock;
+    // RU: start/end/has_end неизменны после старта
     uint64_t index, confirmed, start, end;
     int has_end;
     int n_targets;
@@ -128,6 +126,8 @@ typedef struct {
     struct { int done, hits; } tg[SNAP_TARGETS];
     StatusHit ring[STATUS_RECENT_HITS];
     int ring_n;
+    int n_devs;
+    DevLiveSnap devs[STATUS_DEVICES_MAX];
 } Snap;
 
 // EN: The retained snapshot: the last fully formed data version, gathered under stat_lock by a
@@ -151,20 +151,14 @@ static int last_active_t;      // EN: active target count of the published versi
                                // RU: число активных целей опубликованной версии
 
 // EN: Copies the state into a Snap under stat_lock: field reads and one memcpy of pointer-free
-// EN: structures only, per docs/architecture.md rule 2. This lock fully protects the counters,
-// EN: the per-target state, the ring and det.last_save (written under stat_lock by
-// EN: checkpoint_save). The det.s1_next/det.next cursors ride along in the same section, but
-// EN: stat_lock does not protect them on the write side: they are written by the main search loop
-// EN: thread only, which is why every caller of snap_fill runs on that thread (status_tick /
-// EN: status_force / status_init, see status.h). The copy feeds the periodic record and, through
+// EN: structures only, per docs/architecture.md rule 2. This lock protects the counters, the
+// EN: per-target state, the ring, det.last_save and the det.s1_next/det.next cursors on both
+// EN: read and write sides (F2 closed). The copy feeds the periodic record and, through
 // EN: snap_retain(), the retained terminal version.
 // RU: Копирует состояние в Snap под stat_lock: только чтение полей и один memcpy структур без
-// RU: указателей, по правилу 2 docs/architecture.md. Эта блокировка полностью защищает счётчики,
-// RU: состояние целей, кольцо и det.last_save (записывается под stat_lock в checkpoint_save).
-// RU: Курсоры det.s1_next/det.next копируются в той же секции, но stat_lock со стороны записи их
-// RU: не защищает: их пишет только главный поток поискового цикла, поэтому каждый вызывающий
-// RU: snap_fill выполняется в этом потоке (status_tick / status_force / status_init, см.
-// RU: status.h). Копия питает периодическую запись и, через snap_retain(), retained-терминальную
+// RU: указателей, по правилу 2 docs/architecture.md. Эта блокировка защищает счётчики, состояние
+// RU: целей, кольцо, det.last_save и курсоры det.s1_next/det.next со стороны и чтения, и записи
+// RU: (F2 закрыта). Копия питает периодическую запись и, через snap_retain(), retained-терминальную
 // RU: версию.
 static void snap_fill(Snap *s) {
     mutex_lock(&stat_lock);
@@ -186,6 +180,8 @@ static void snap_fill(Snap *s) {
     }
     memcpy(s->ring, ring, sizeof s->ring);
     s->ring_n = ring_n;
+    s->n_devs = cfg_n_devs;
+    for (int i = 0; i < cfg_n_devs; i++) s->devs[i] = live_devs[i];
     mutex_unlock(&stat_lock);
 }
 
@@ -278,12 +274,16 @@ static void build_record(StatusState st, const char *reason, const char *message
     jb_printf(jb, ",\"mode\":");
     jb_string(jb, MODE_NAME[opt.mode]);
     jb_printf(jb, ",\"form\":\"%s\",\"net\":\"%s\",\"power\":%d,\"threads\":%d,\"device\":%d",
-              opt.bounceable ? "eq" : "uq", opt.testnet ? "testnet" : "mainnet",
+              form_id(), opt.testnet ? "testnet" : "mainnet",
               opt.power, opt.threads, opt.device);
     jb_printf(jb, ",\"gpu\":");
     jb_string(jb, cfg_gpu);
     jb_printf(jb, ",\"opencl\":");
     jb_string(jb, cfg_opencl);
+    if (cfg_backend[0]) {
+        jb_printf(jb, ",\"backend\":");
+        jb_string(jb, cfg_backend);
+    }
     jb_printf(jb, ",\"verify\":%s", opt.verify ? "true" : "false");
 
     // EN: phrases: job total including work restored from a checkpoint; the counter is the same
@@ -301,9 +301,45 @@ static void build_record(StatusState st, const char *reason, const char *message
     double el = now_mono - window_start;
     if (el > 0 && s->total_done - window_done > 0) rate = (s->total_done - window_done) / el;
     if (!(rate > 0) || !isfinite(rate)) rate = 0;
-    if (el >= 30.0) { window_start = now_mono; window_done = s->total_done; }
+    for (int i = 0; i < s->n_devs && i < STATUS_DEVICES_MAX; i++) {
+        double dr = 0;
+        if (el > 0 && s->devs[i].phrases >= window_dev_done[i])
+            dr = (double)(s->devs[i].phrases - window_dev_done[i]) / el;
+        if (!(dr > 0) || !isfinite(dr)) dr = 0;
+        window_dev_rate[i] = dr;
+    }
+    if (el >= 30.0) {
+        window_start = now_mono;
+        window_done = s->total_done;
+        for (int i = 0; i < s->n_devs && i < STATUS_DEVICES_MAX; i++)
+            window_dev_done[i] = s->devs[i].phrases;
+    }
     jb_printf(jb, ",\"rate\":%.1f,\"hits\":%d,\"verified\":%d,\"skipped\":%d",
               rate, s->hits, s->verified, s->skipped);
+    if (s->n_devs > 0 && retained_n_devs > 0) {
+        int nd = s->n_devs < retained_n_devs ? s->n_devs : retained_n_devs;
+        if (nd > STATUS_DEVICES_MAX) nd = STATUS_DEVICES_MAX;
+        jb_printf(jb, ",\"devices\":[");
+        for (int i = 0; i < nd; i++) {
+            const StatusDevice *d = &retained_devs[i];
+            jb_printf(jb, "%s{\"index\":%d,\"device_key\":", i ? "," : "", d->index);
+            jb_string(jb, d->device_key);
+            jb_printf(jb, ",\"type\":");
+            jb_string(jb, d->type);
+            jb_printf(jb, ",\"backend\":");
+            jb_string(jb, d->backend);
+            jb_printf(jb, ",\"name\":");
+            jb_string(jb, d->name);
+            jb_printf(jb, ",\"runtime\":");
+            jb_string(jb, d->runtime);
+            jb_printf(jb, ",\"power\":%d,\"rate\":%.1f,\"phrases\":\"%llu\",\"batch_n\":%u,\"state\":",
+                      d->power, window_dev_rate[i],
+                      (unsigned long long)s->devs[i].phrases, s->devs[i].batch_n);
+            jb_string(jb, s->devs[i].state[0] ? s->devs[i].state : "starting");
+            jb_printf(jb, "}");
+        }
+        jb_printf(jb, "]");
+    }
 
     jb_printf(jb, ",\"index\":\"%llu\",\"confirmed\":\"%llu\",\"start\":\"%llu\",\"end\":",
               (unsigned long long)s->index, (unsigned long long)s->confirmed, (unsigned long long)s->start);
@@ -419,15 +455,13 @@ static void status_disable_warn(void) {
 // EN: status_lock is taken again), rate/chance computed outside both, then the fully formed
 // EN: snapshot is published as the retained version and the JSON is formatted and written under
 // EN: status_lock. The re-check after the snapshot keeps a terminal write from being overwritten.
-// EN: Main search loop thread only: the snapshot reads the det.s1_next/det.next cursors that
-// EN: stat_lock does not protect on the write side (status.h).
+// EN: det.s1_next/det.next are synchronized under stat_lock (F2 closed).
 // RU: Один цикл записи для tick/force. Порядок фаз по правилам 3-4 docs/architecture.md: проверки
 // RU: и тройка состояния под status_lock, свежий снимок под stat_lock (отпускается до повторного
 // RU: захвата status_lock), rate/chance считаются вне обеих блокировок, затем полностью
 // RU: сформированный снимок публикуется как retained-версия, а JSON форматируется и записывается
 // RU: под status_lock. Повторная проверка после снимка не даёт перезаписать терминальную запись.
-// RU: Только главный поток поискового цикла: снимок читает курсоры det.s1_next/det.next, которые
-// RU: stat_lock со стороны записи не защищает (status.h).
+// RU: det.s1_next/det.next синхронизированы под stat_lock (F2 закрыта).
 static void status_write_cycle(int forced) {
     if (!status_inited) return;
     mutex_lock(&status_lock);
@@ -471,16 +505,65 @@ static void run_generate(void) {
     snprintf(run_id, sizeof run_id, "%s-%02x%02x%02x", stamp, rnd[0], rnd[1], rnd[2]);
 }
 
-static void query_device(void) {
-    cfg_gpu[0] = 0;
-    cfg_opencl[0] = 0;
-    if (!gpu.dev) return;
-    // EN: device queries without a context; on failure the fields stay empty, they are informative
-    // RU: запросы устройства без контекста; при отказе поля остаются пустыми, они информационные
-    clGetDeviceInfo(gpu.dev, CL_DEVICE_NAME, sizeof cfg_gpu, cfg_gpu, NULL);
-    clGetDeviceInfo(gpu.dev, CL_DEVICE_VERSION, sizeof cfg_opencl, cfg_opencl, NULL);
-    cfg_gpu[sizeof cfg_gpu - 1] = 0;
-    cfg_opencl[sizeof cfg_opencl - 1] = 0;
+void status_set_device_info(const char *name, const char *runtime_ver) {
+    if (status_inited) mutex_lock(&status_lock);
+    snprintf(cfg_gpu, sizeof cfg_gpu, "%s", name ? name : "");
+    snprintf(cfg_opencl, sizeof cfg_opencl, "%s", runtime_ver ? runtime_ver : "");
+    if (status_inited) mutex_unlock(&status_lock);
+}
+
+void status_set_backend(const char *backend_name) {
+    if (status_inited) mutex_lock(&status_lock);
+    snprintf(cfg_backend, sizeof cfg_backend, "%s", backend_name ? backend_name : "");
+    if (status_inited) mutex_unlock(&status_lock);
+}
+
+void status_set_devices(const StatusDevice *devs, int n) {
+    if (!devs || n <= 0) {
+        mutex_lock(&stat_lock);
+        cfg_n_devs = 0;
+        mutex_unlock(&stat_lock);
+        if (status_inited) mutex_lock(&status_lock);
+        retained_n_devs = 0;
+        if (status_inited) mutex_unlock(&status_lock);
+        return;
+    }
+    if (n > STATUS_DEVICES_MAX) n = STATUS_DEVICES_MAX;
+    mutex_lock(&stat_lock);
+    cfg_n_devs = n;
+    for (int i = 0; i < n; i++) {
+        cfg_devs[i] = devs[i];
+        live_devs[i].phrases = devs[i].phrases;
+        live_devs[i].batch_n = devs[i].batch_n;
+        memcpy(live_devs[i].state, devs[i].state, sizeof live_devs[i].state);
+    }
+    mutex_unlock(&stat_lock);
+    if (status_inited) mutex_lock(&status_lock);
+    retained_n_devs = n;
+    for (int i = 0; i < n; i++) {
+        retained_devs[i] = devs[i];
+        window_dev_done[i] = devs[i].phrases;
+        window_dev_rate[i] = 0;
+    }
+    if (status_inited) mutex_unlock(&status_lock);
+}
+
+void status_update_device(int slot, uint64_t phrases, uint32_t batch_n, const char *state) {
+    if (slot < 0 || slot >= STATUS_DEVICES_MAX) return;
+    char st_copy[16];
+    memset(st_copy, 0, sizeof st_copy);
+    if (state) {
+        size_t sl = strlen(state);
+        if (sl >= sizeof st_copy) sl = sizeof st_copy - 1;
+        memcpy(st_copy, state, sl);
+    }
+    mutex_lock(&stat_lock);
+    if (slot < cfg_n_devs) {
+        live_devs[slot].phrases = phrases;
+        live_devs[slot].batch_n = batch_n;
+        if (st_copy[0]) memcpy(live_devs[slot].state, st_copy, sizeof live_devs[slot].state);
+    }
+    mutex_unlock(&stat_lock);
 }
 
 int status_init(const char *path, int interval_ms_arg) {
@@ -511,13 +594,12 @@ int status_init(const char *path, int interval_ms_arg) {
     interval_ms = interval_ms_arg < 100 ? 100 : interval_ms_arg > 3600000 ? 3600000 : interval_ms_arg;
     status_inited = 1;
     run_generate();
-    query_device();
     jb_init(&status_jb);
     // EN: preallocate enough headroom for a full status record + 512-byte fatal message, so
     // EN: status_fatal_hook() from an OOM die() does not depend on realloc (docs/ui.md section 3)
     // RU: заранее выделяем запас под полную запись статуса + 512-байтное сообщение ошибки, чтобы
     // RU: status_fatal_hook() при die() из-за OOM не зависел от realloc (docs/ui.md раздел 3)
-    jb_reserve(&status_jb, 65536);
+    jb_reserve(&status_jb, 131072);
 
     Snap s;
     snap_fill(&s);

@@ -100,9 +100,32 @@ const char *wallet_desc(void) {
     return b;
 }
 
+int form_from_flags(uint32_t flags) {
+    if (flags & 4u) return FORM_BOTH;
+    return (flags & 1u) ? FORM_EQ : FORM_UQ;
+}
+
+const char *form_id_from_flags(uint32_t flags) {
+    if (flags & 4u) return "both";
+    return (flags & 1u) ? "eq" : "uq";
+}
+
+const char *form_id(void) {
+    if (opt.form == FORM_BOTH) return "both";
+    return opt.form == FORM_EQ ? "eq" : "uq";
+}
+
+const char *form_name_from_flags(uint32_t flags) {
+    int tn = (flags & 2u) != 0;
+    if (flags & 4u) return tn ? "0Q/kQ" : "UQ/EQ";
+    if (tn) return (flags & 1u) ? "kQ" : "0Q";
+    return (flags & 1u) ? "EQ" : "UQ";
+}
+
 const char *form_name(void) {
-    if (opt.testnet) return opt.bounceable ? "kQ" : "0Q";
-    return opt.bounceable ? "EQ" : "UQ";
+    if (opt.form == FORM_BOTH) return opt.testnet ? "0Q/kQ" : "UQ/EQ";
+    if (opt.testnet) return opt.form == FORM_EQ ? "kQ" : "0Q";
+    return opt.form == FORM_EQ ? "EQ" : "UQ";
 }
 
 static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

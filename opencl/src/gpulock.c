@@ -17,7 +17,7 @@
 #include "i18n.h"
 #include "options.h"
 #include "json.h"
-#include "gpu.h"
+#include "ocl_loader.h"
 #include "gpulock.h"
 
 #include <errno.h>
@@ -32,8 +32,6 @@
 #include <unistd.h>
 #endif
 
-#include <CL/cl_ext.h> // EN: CL_DEVICE_UUID_KHR, CL_DEVICE_PCI_BUS_INFO_KHR | RU: константы расширений
-
 #include "sha256.h"
 
 // ---------------------------------------------------------------- enumeration
@@ -41,9 +39,10 @@
 // EN: Lists the OpenCL GPUs (platform by platform, CL_DEVICE_TYPE_GPU) without a context.
 // RU: Перечисляет GPU OpenCL (платформа за платформой, CL_DEVICE_TYPE_GPU) без контекста.
 int gpu_enumerate(GpuDeviceInfo *out, int max) {
+    if (!ocl_load(NULL, 0)) return 0;
     cl_platform_id plats[16];
     cl_uint np = 0;
-    if (clGetPlatformIDs(16, plats, &np) != CL_SUCCESS) return 0;
+    if (g_cl.clGetPlatformIDs(16, plats, &np) != CL_SUCCESS) return 0;
     cl_device_id devs[64];
     int n = 0;
     for (cl_uint p = 0; p < np && n < max; p++) {
@@ -54,15 +53,15 @@ int gpu_enumerate(GpuDeviceInfo *out, int max) {
         // RU: (n слотов уже заполнены), чтобы devs + n никогда не вышел за границы массива
         int room = max - n < 64 - n ? max - n : 64 - n;
         if (room <= 0) break;
-        if (clGetDeviceIDs(plats[p], CL_DEVICE_TYPE_GPU, (cl_uint)room, devs + n, &nd) != CL_SUCCESS) continue;
+        if (g_cl.clGetDeviceIDs(plats[p], CL_DEVICE_TYPE_GPU, (cl_uint)room, devs + n, &nd) != CL_SUCCESS) continue;
         for (cl_uint d = 0; d < nd && n < max; d++, n++) {
             GpuDeviceInfo *info = &out[n];
             memset(info, 0, sizeof *info);
             info->id = devs[n];
-            clGetDeviceInfo(devs[n], CL_DEVICE_NAME, sizeof info->name, info->name, NULL);
-            clGetDeviceInfo(devs[n], CL_DEVICE_VERSION, sizeof info->version, info->version, NULL);
-            clGetDeviceInfo(devs[n], CL_DEVICE_MAX_COMPUTE_UNITS, sizeof info->compute_units,
-                            &info->compute_units, NULL);
+            g_cl.clGetDeviceInfo(devs[n], CL_DEVICE_NAME, sizeof info->name, info->name, NULL);
+            g_cl.clGetDeviceInfo(devs[n], CL_DEVICE_VERSION, sizeof info->version, info->version, NULL);
+            g_cl.clGetDeviceInfo(devs[n], CL_DEVICE_MAX_COMPUTE_UNITS, sizeof info->compute_units,
+                                 &info->compute_units, NULL);
         }
     }
     return n;
@@ -74,7 +73,7 @@ int gpu_enumerate(GpuDeviceInfo *out, int max) {
 // RU: Истинно, когда имя расширения есть в строке CL_DEVICE_EXTENSIONS.
 static int has_extension(cl_device_id dev, const char *name) {
     char exts[8192] = {0};
-    if (clGetDeviceInfo(dev, CL_DEVICE_EXTENSIONS, sizeof exts - 1, exts, NULL) != CL_SUCCESS) return 0;
+    if (g_cl.clGetDeviceInfo(dev, CL_DEVICE_EXTENSIONS, sizeof exts - 1, exts, NULL) != CL_SUCCESS) return 0;
     size_t nl = strlen(name);
     const char *p = exts;
     while ((p = strstr(p, name)) != NULL) {
@@ -95,7 +94,7 @@ static int has_extension(cl_device_id dev, const char *name) {
 static int device_uuid(cl_device_id dev, uint8_t uuid[16]) {
     if (!has_extension(dev, "cl_khr_device_uuid")) return 0;
     memset(uuid, 0, 16);
-    if (clGetDeviceInfo(dev, CL_DEVICE_UUID_KHR, 16, uuid, NULL) != CL_SUCCESS) return 0;
+    if (g_cl.clGetDeviceInfo(dev, CL_DEVICE_UUID_KHR, 16, uuid, NULL) != CL_SUCCESS) return 0;
     int nonzero = 0;
     for (int k = 0; k < 16; k++) nonzero |= uuid[k];
     return nonzero;
@@ -107,14 +106,16 @@ static int device_uuid(cl_device_id dev, uint8_t uuid[16]) {
 static int device_pci(cl_device_id dev, cl_device_pci_bus_info_khr *pci) {
     if (!has_extension(dev, "cl_khr_pci_bus_info")) return 0;
     memset(pci, 0, sizeof *pci);
-    if (clGetDeviceInfo(dev, CL_DEVICE_PCI_BUS_INFO_KHR, sizeof *pci, pci, NULL) != CL_SUCCESS) return 0;
+    if (g_cl.clGetDeviceInfo(dev, CL_DEVICE_PCI_BUS_INFO_KHR, sizeof *pci, pci, NULL) != CL_SUCCESS) return 0;
     return pci->pci_domain || pci->pci_bus || pci->pci_device || pci->pci_function;
 }
 
 int gpu_device_key(const GpuDeviceInfo *info, int index, char *out, size_t cap) {
+    if (!info || !out || cap == 0) return -1;
     cl_device_id dev = (cl_device_id)info->id;
+    int can_query = dev != NULL && ocl_load(NULL, 0);
     uint8_t uuid[16];
-    if (device_uuid(dev, uuid)) {
+    if (can_query && device_uuid(dev, uuid)) {
         // EN: the uuid form needs 5 + 32 hex + NUL bytes; check before any write, so a short
         // EN: buffer is rejected without touching out (the identity form never depends on cap)
         // RU: форма uuid требует 5 + 32 hex + NUL байт; проверяем до любой записи, чтобы малый
@@ -132,7 +133,7 @@ int gpu_device_key(const GpuDeviceInfo *info, int index, char *out, size_t cap) 
         return 0;
     }
     cl_device_pci_bus_info_khr pci;
-    if (device_pci(dev, &pci)) {
+    if (can_query && device_pci(dev, &pci)) {
         // EN: lspci-style fields; the example in docs/ui.md is pci:0000:01:00.0
         // RU: поля в стиле lspci; пример в docs/ui.md - pci:0000:01:00.0
         int w = snprintf(out, cap, "pci:%04x:%02x:%02x.%x", pci.pci_domain, pci.pci_bus,
@@ -142,8 +143,10 @@ int gpu_device_key(const GpuDeviceInfo *info, int index, char *out, size_t cap) 
     }
     cl_uint vendor = 0;
     cl_ulong gmem = 0;
-    clGetDeviceInfo(dev, CL_DEVICE_VENDOR_ID, sizeof vendor, &vendor, NULL);
-    clGetDeviceInfo(dev, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof gmem, &gmem, NULL);
+    if (can_query) {
+        g_cl.clGetDeviceInfo(dev, CL_DEVICE_VENDOR_ID, sizeof vendor, &vendor, NULL);
+        g_cl.clGetDeviceInfo(dev, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof gmem, &gmem, NULL);
+    }
     // EN: the device name is last, so its colons and spaces are unambiguous
     // RU: имя устройства последнее, поэтому его двоеточия и пробелы однозначны
     int w = snprintf(out, cap, "fallback:%u:%llu:%d:%s", vendor, (unsigned long long)gmem, index,
@@ -445,4 +448,57 @@ void gpulock_release(GpuLock *lock) {
     close(lock->handle);
 #endif
     lock->handle = -1;
+}
+
+int gpulock_order_targets(const GpuLockTarget *targets, int count, int *order_out) {
+    if (!targets || !order_out || count <= 0) return -1;
+    for (int i = 0; i < count; i++) {
+        if (!targets[i].device_key || !targets[i].device_key[0]) return -1;
+        order_out[i] = i;
+    }
+    // EN: Simple insertion sort (count <= MAX_PHYS_DEVICES == 32).
+    // RU: Простая сортировка вставками (count <= MAX_PHYS_DEVICES == 32).
+    for (int i = 1; i < count; i++) {
+        int cur = order_out[i];
+        int j = i - 1;
+        while (j >= 0 && strcmp(targets[order_out[j]].device_key, targets[cur].device_key) > 0) {
+            order_out[j + 1] = order_out[j];
+            j--;
+        }
+        order_out[j + 1] = cur;
+    }
+    for (int i = 1; i < count; i++) {
+        if (strcmp(targets[order_out[i - 1]].device_key, targets[order_out[i]].device_key) == 0)
+            return -1;
+    }
+    return 0;
+}
+
+int gpulock_acquire_many(const char *root_dir, const GpuLockTarget *targets, int count,
+                         GpuLock *locks, char (*lock_paths)[4096]) {
+    if (!root_dir || !targets || !locks || !lock_paths || count <= 0 || count > 64)
+        return -1;
+    for (int i = 0; i < count; i++) {
+        locks[i].handle = -1;
+        lock_paths[i][0] = 0;
+    }
+    int order[64];
+    if (gpulock_order_targets(targets, count, order) != 0) {
+        fprintf(stderr, tr("gpu lock: invalid or duplicate device key in selection\n",
+                           "блокировка GPU: неверный или дублирующийся ключ устройства в выборе\n"));
+        return -1;
+    }
+    for (int k = 0; k < count; k++) {
+        int idx = order[k];
+        if (gpulock_acquire(root_dir, targets[idx].device_key, targets[idx].device_index,
+                            targets[idx].device_name ? targets[idx].device_name : "",
+                            &locks[idx], lock_paths[idx], sizeof lock_paths[idx]) != 0) {
+            for (int r = k - 1; r >= 0; r--) {
+                gpulock_release(&locks[order[r]]);
+                lock_paths[order[r]][0] = 0;
+            }
+            return -1;
+        }
+    }
+    return 0;
 }

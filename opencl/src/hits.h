@@ -20,9 +20,23 @@ extern mutex_t finish_lock;
 // RU: Последний записанный stop-отчёт (для финального сообщения в консоли).
 extern char g_stop_path[4096];
 
+// EN: Records the active compute device name printed in stop reports.
+// RU: Запоминает имя активного вычислительного устройства для stop-отчётов.
+void hits_set_device_name(const char *name);
+// EN: Records the active compute backend name ("cuda", "opencl", "cpu") for --dump metadata.
+// RU: Запоминает имя активного бэкенда ("cuda", "opencl", "cpu") для метаданных --dump.
+void hits_set_backend_name(const char *name);
+// EN: Optional per-device breakdown text appended to stop-*.txt for multi-device runs.
+// RU: Необязательная разбивка по устройствам для stop-*.txt при многоустройственном поиске.
+void hits_set_devices_summary(const char *summary);
+
 // EN: Human-readable effective pattern groups of one target for hit/stop files and --checkpoint-info.
 // RU: Читаемые эффективные группы шаблонов цели для hit/stop-файлов и --checkpoint-info.
 size_t target_desc(const Target *t, char *buf, size_t cap, size_t o);
+
+// EN: Lock-free pre-filter returning 1 if pub_gpu matches any target (without deriving words).
+// RU: Потокобезопасная предпроверка без блокировок: 1, если pub_gpu подходит хотя бы одной цели.
+int candidate_matches_pub(const uint8_t pub_gpu[32]);
 
 // EN: Final CPU part for one derived private key: wallet address and target check. pub is the
 // EN: Ed25519 public key computed on the GPU (handle_hit re-derives it on the CPU and compares).

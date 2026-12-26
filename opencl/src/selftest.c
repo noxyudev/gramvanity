@@ -16,9 +16,19 @@
 #include "detsearch.h"
 #include "crypto.h"
 #include "addresses.h"
-#include "gpu.h"
+#include "backend.h"
+#include "device.h"
+#include "hwprobe.h"
+#include "sha512_simd.h"
+
+// EN: Forward-declared to avoid pulling <CL/cl.h> into selftest.c via ocl_loader.h.
+// RU: Предварительное объявление, чтобы не тянуть <CL/cl.h> в selftest.c через ocl_loader.h.
+int ocl_probe_library(const char *lib_name, char *err, size_t err_cap);
+int cuda_probe_library(const char *lib_name, char *err, size_t err_cap);
 #include "checkpoint.h"
 #include "hits.h"
+#include "worker_pool.h"
+#include "scheduler.h"
 #include "search.h"
 #include "json.h"
 #include "gpulock.h"
@@ -27,6 +37,7 @@
 #include "runlock.h"
 #include "selftest.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,24 +71,33 @@ static int checkpoint_merge(const char *const *inputs, int n_inputs, const char 
     return 0;
 }
 
-void self_test(void) {
+#define ST_FAIL(...) do { \
+    if (err && err_cap) snprintf(err, err_cap, __VA_ARGS__); \
+    opt.testnet = saved_testnet; \
+    if (chunk_saved) be->set_chunk_iters(ctx, saved_chunk); \
+    return -1; \
+} while (0)
+
+int self_test_try(const ComputeBackend *be, ComputeContext *ctx, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    int saved_testnet = opt.testnet;
+    int chunk_saved = 0;
+    uint32_t saved_chunk = 64;
     // EN: 1. CPU primitives against published vectors
     // RU: 1. примитивы CPU против опубликованных векторов
     uint8_t h[32], seed[64];
     sha256((const uint8_t *)"abc", 3, h);
     char hx[129];
     hexs(h, 32, hx);
-    if (strcmp(hx, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")) die_reason("gpu_error", "SELF-TEST FAILED: SHA-256");
+    if (strcmp(hx, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")) ST_FAIL("SELF-TEST FAILED: SHA-256");
     const char *abandon = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     cpu_pbkdf2((const uint8_t *)abandon, strlen(abandon), SALT_MNEMONIC, 8, 2048, seed);
     hexs(seed, 64, hx);
     if (strcmp(hx, "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4"))
-        die_reason("gpu_error", "SELF-TEST FAILED: CPU PBKDF2 vs BIP39 test vector");
+        ST_FAIL("SELF-TEST FAILED: CPU PBKDF2 vs BIP39 test vector");
     // EN: 2. full derivation -> W5 address vs vectors produced by @ton/ton (throwaway phrases, never
     // EN: fund them)
     // RU: 2. полный вывод -> адрес W5 против векторов из @ton/ton (одноразовые фразы, не пополняйте их)
-    int saved_testnet = opt.testnet; // EN: the W5 vectors below are mainnet address strings
-                                     // RU: векторы W5 ниже — адресные строки mainnet
     opt.testnet = 0;
     struct { int mode; const char *phrase, *want; } vec[3] = {
         {BIP12, "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
@@ -104,9 +124,9 @@ void self_test(void) {
         w5_account_id(pub, id);
         char uq[49];
         friendly(id, 0, uq);
-        if (strcmp(uq, vec[v].want)) die_reason("gpu_error", "SELF-TEST FAILED: %s W5 address %s != %s", MODE_NAME[vec[v].mode], uq, vec[v].want);
+        if (strcmp(uq, vec[v].want)) ST_FAIL("SELF-TEST FAILED: %s W5 address %s != %s", MODE_NAME[vec[v].mode], uq, vec[v].want);
     }
-    if (!ton_valid(vec[2].phrase, strlen(vec[2].phrase))) die_reason("gpu_error", "SELF-TEST FAILED: TON validity");
+    if (!ton_valid(vec[2].phrase, strlen(vec[2].phrase))) ST_FAIL("SELF-TEST FAILED: TON validity");
     // EN: 2b. WalletTg (Telegram Wallet) addresses: trampoline code hash + BIP39 anchor key, both nets
     // RU: 2b. адреса WalletTg (Telegram Wallet): хеш кода trampoline + якорный ключ BIP39, обе сети
     struct { const char *anchor; int testnet; const char *want; } tgv[2] = {
@@ -123,7 +143,7 @@ void self_test(void) {
         char uq[49];
         friendly(id, 0, uq);
         if (strcmp(uq, tgv[v].want))
-            die_reason("gpu_error", "SELF-TEST FAILED: WalletTg %s address %s != %s", tgv[v].testnet ? "testnet" : "mainnet", uq, tgv[v].want);
+            ST_FAIL("SELF-TEST FAILED: WalletTg %s address %s != %s", tgv[v].testnet ? "testnet" : "mainnet", uq, tgv[v].want);
     }
     opt.testnet = saved_testnet;
     { // EN: the signing half is an ordinary BIP39-12 phrase; check one known key
@@ -134,7 +154,7 @@ void self_test(void) {
         ed25519_public(priv, pub);
         hexs(pub, 32, hx);
         if (strcmp(hx, "9c3927b809a6c8d1459cdf08ca97657bab56bee90556d92c19e8d424da2e77f9"))
-            die_reason("gpu_error", "SELF-TEST FAILED: WalletTg signing key");
+            ST_FAIL("SELF-TEST FAILED: WalletTg signing key");
     }
     // EN: 3. GPU PBKDF2 + SLIP-10 == CPU, incl. >128-byte keys and chunked iterations
     // RU: 3. GPU PBKDF2 + SLIP-10 == CPU, включая ключи >128 байт и разбитые на части итерации
@@ -143,26 +163,31 @@ void self_test(void) {
     uint8_t gpub[N * 32];
     uint8_t pws[N][200];
     size_t lens[N];
-    uint32_t saved = chunk_iters;
-    chunk_iters = 700; // EN: forces 3 chunks for 2048 iterations
-                       // RU: даёт 3 части для 2048 итераций
+    be->get_tuning(ctx, &saved_chunk, NULL, NULL);
+    be->set_chunk_iters(ctx, 700); // EN: forces 3 chunks for 2048 iterations
+                                   // RU: даёт 3 части для 2048 итераций
+    chunk_saved = 1;
     for (int i = 0; i < N; i++) {
         lens[i] = (size_t)(i % 3 == 0 ? 150 + i : 40 + i);
         random_bytes(pws[i], lens[i]);
         key_block(pws[i], lens[i], keys + i * 16);
     }
-    Job j;
-    job_submit(&j, keys, N, gpu.salt_mnemonic, 2048, 1, 0, out, gpub);
-    job_wait(&j);
-    job_release(&j);
+    ComputeJob *j = NULL;
+    if (be->job_submit(ctx, &j, keys, N, SALT_KIND_MNEMONIC, 2048, 1, 0, out, gpub) != 0)
+        ST_FAIL("SELF-TEST FAILED: job_submit (BIP39)");
+    if (be->job_wait(ctx, j, NULL) != 0) {
+        be->job_release(ctx, j);
+        ST_FAIL("SELF-TEST FAILED: job_wait (BIP39)");
+    }
+    be->job_release(ctx, j);
     for (int i = 0; i < N; i++) {
         uint8_t ref[64], rp[32], got[32], rpub[32];
         cpu_pbkdf2(pws[i], lens[i], SALT_MNEMONIC, 8, 2048, ref);
         cpu_slip10(ref, rp);
         words_to_bytes(out + i * 4, 4, got);
-        if (memcmp(rp, got, 32)) die_reason("gpu_error", "SELF-TEST FAILED: GPU PBKDF2+SLIP-10 != CPU (thread %d)", i);
+        if (memcmp(rp, got, 32)) ST_FAIL("SELF-TEST FAILED: GPU PBKDF2+SLIP-10 != CPU (thread %d)", i);
         ed25519_public(rp, rpub);
-        if (memcmp(rpub, gpub + i * 32, 32)) die_reason("gpu_error", "SELF-TEST FAILED: GPU Ed25519 != CPU (thread %d)", i);
+        if (memcmp(rpub, gpub + i * 32, 32)) ST_FAIL("SELF-TEST FAILED: GPU Ed25519 != CPU (thread %d)", i);
     }
     { // EN: RFC 8032 test vector 1: seed -> public key, straight through the GPU kernel
       // RU: тестовый вектор 1 RFC 8032: seed -> публичный ключ, напрямую через ядро GPU
@@ -178,60 +203,64 @@ void self_test(void) {
             for (int k = 0; k < 8; k++) v = (v << 8) | tv_seed[w * 8 + k];
             words[w] = v;
         }
-        cl_int e2;
-        cl_mem pin = clCreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, 32, words, &e2); CK(e2);
-        cl_mem pout = clCreateBuffer(gpu.ctx, CL_MEM_WRITE_ONLY, 32, NULL, &e2); CK(e2);
-        cl_uint stride = 4, offset = 0, one = 1;
-        CK(clSetKernelArg(gpu.ked, 0, sizeof(cl_mem), &pin));
-        CK(clSetKernelArg(gpu.ked, 1, sizeof(cl_uint), &stride));
-        CK(clSetKernelArg(gpu.ked, 2, sizeof(cl_uint), &offset));
-        CK(clSetKernelArg(gpu.ked, 3, sizeof(cl_mem), &gpu.edtab));
-        CK(clSetKernelArg(gpu.ked, 4, sizeof(cl_mem), &pout));
-        CK(clSetKernelArg(gpu.ked, 5, sizeof(cl_uint), &one));
-        size_t gg = gpu.local;
-        CK(clEnqueueNDRangeKernel(gpu.q, gpu.ked, 1, NULL, &gg, &gpu.local, 0, NULL, NULL));
         uint8_t got[32];
-        CK(clEnqueueReadBuffer(gpu.q, pout, CL_TRUE, 0, 32, got, 0, NULL, NULL));
-        clReleaseMemObject(pin);
-        clReleaseMemObject(pout);
-        if (memcmp(got, tv_pub, 32)) die_reason("gpu_error", "SELF-TEST FAILED: GPU Ed25519 RFC 8032 test vector");
+        if (be->selftest_edpub(ctx, words, got) != 0)
+            ST_FAIL("SELF-TEST FAILED: selftest_edpub error");
+        if (memcmp(got, tv_pub, 32)) ST_FAIL("SELF-TEST FAILED: GPU Ed25519 RFC 8032 test vector");
     }
-    job_submit(&j, keys, N, gpu.salt_ton_version, TON_BASIC_ITERS, 0, 8, outt, NULL);
-    job_wait(&j);
-    job_release(&j);
+    if (be->job_submit(ctx, &j, keys, N, SALT_KIND_TON_VERSION, TON_BASIC_ITERS, 0, 8, outt, NULL) != 0)
+        ST_FAIL("SELF-TEST FAILED: job_submit (TON stage 1)");
+    if (be->job_wait(ctx, j, NULL) != 0) {
+        be->job_release(ctx, j);
+        ST_FAIL("SELF-TEST FAILED: job_wait (TON stage 1)");
+    }
+    be->job_release(ctx, j);
     for (int i = 0; i < N; i++) {
         uint8_t ref[64], got[64];
         cpu_pbkdf2(pws[i], lens[i], SALT_TON_VERSION, 16, TON_BASIC_ITERS, ref);
         words_to_bytes(outt + i * 8, 8, got);
-        if (memcmp(ref, got, 64)) die_reason("gpu_error", "SELF-TEST FAILED: GPU PBKDF2 (TON salt) != CPU (thread %d)", i);
+        if (memcmp(ref, got, 64)) ST_FAIL("SELF-TEST FAILED: GPU PBKDF2 (TON salt) != CPU (thread %d)", i);
     }
     { // EN: TON stage 2: private key at words 24..27 of the PState, public key on the GPU
       // RU: стадия 2 TON: приватный ключ в словах 24..27 PState, публичный ключ на GPU
         uint64_t tout[4 * 4];
         uint8_t tpub[4 * 32];
-        job_submit(&j, keys, 2, gpu.salt_ton_default, TON_ITERS, 0, 4, tout, tpub);
-        job_wait(&j);
-        job_release(&j);
+        if (be->job_submit(ctx, &j, keys, 2, SALT_KIND_TON_DEFAULT, TON_ITERS, 0, 4, tout, tpub) != 0)
+            ST_FAIL("SELF-TEST FAILED: job_submit (TON stage 2)");
+        if (be->job_wait(ctx, j, NULL) != 0) {
+            be->job_release(ctx, j);
+            ST_FAIL("SELF-TEST FAILED: job_wait (TON stage 2)");
+        }
+        be->job_release(ctx, j);
         for (int i = 0; i < 2; i++) {
             uint8_t ref[64], priv[32], rpub[32], got[32];
             cpu_pbkdf2(pws[i], lens[i], SALT_TON_DEFAULT, 16, TON_ITERS, ref);
             words_to_bytes(tout + i * 4, 4, got);
-            if (memcmp(ref, got, 32)) die_reason("gpu_error", "SELF-TEST FAILED: GPU PBKDF2 (TON stage 2) != CPU (thread %d)", i);
+            if (memcmp(ref, got, 32)) ST_FAIL("SELF-TEST FAILED: GPU PBKDF2 (TON stage 2) != CPU (thread %d)", i);
             memcpy(priv, ref, 32);
             ed25519_public(priv, rpub);
-            if (memcmp(rpub, tpub + i * 32, 32)) die_reason("gpu_error", "SELF-TEST FAILED: GPU Ed25519 (TON stage 2) != CPU (thread %d)", i);
+            if (memcmp(rpub, tpub + i * 32, 32)) ST_FAIL("SELF-TEST FAILED: GPU Ed25519 (TON stage 2) != CPU (thread %d)", i);
         }
     }
-    chunk_iters = saved;
+    be->set_chunk_iters(ctx, saved_chunk);
+    chunk_saved = 0;
     // EN: 4. BIP39 checksum helper
     // RU: 4. помощник проверки контрольной суммы BIP39
     uint8_t ent[32];
     int idx[24];
     random_bytes(ent, 32);
     bip39_indices(ent, 16, idx);
-    if (!bip39_valid(idx, 12)) die_reason("gpu_error", "SELF-TEST FAILED: BIP39 checksum (12)");
+    if (!bip39_valid(idx, 12)) ST_FAIL("SELF-TEST FAILED: BIP39 checksum (12)");
     bip39_indices(ent, 32, idx);
-    if (!bip39_valid(idx, 24)) die_reason("gpu_error", "SELF-TEST FAILED: BIP39 checksum (24)");
+    if (!bip39_valid(idx, 24)) ST_FAIL("SELF-TEST FAILED: BIP39 checksum (24)");
+    return 0;
+}
+#undef ST_FAIL
+
+void self_test(const ComputeBackend *be, ComputeContext *ctx) {
+    char err[512] = "";
+    if (self_test_try(be, ctx, err, sizeof err) != 0)
+        die_reason("gpu_error", "%s", err[0] ? err : "SELF-TEST FAILED");
 }
 
 // EN: test helpers: rewrite a checkpoint file line by line, simulating hand edits. The line whose
@@ -1066,6 +1095,48 @@ static int rl_fraction_number(const char *buf, const char *key) {
     return *p >= '0' && *p <= '9';
 }
 
+// EN: Block 21 helper: concurrent writer/reader stress test for F2 cursor synchronization.
+// EN: Thread 0 repeatedly allocates and commits det cursors; thread 1 repeatedly snapshots
+// EN: and saves the checkpoint (mimicking the Windows console-close handler). Under
+// EN: GV_LOCK_DEBUG any lock-order violation aborts immediately.
+// RU: Помощник блока 21: многопоточный стресс-тест синхронизации курсоров F2. Поток 0
+// RU: выделяет и коммитит курсоры det; поток 1 многократно снимает снимок и сохраняет
+// RU: checkpoint (имитируя обработчик закрытия консоли Windows). При GV_LOCK_DEBUG любое
+// RU: нарушение порядка блокировок сразу вызывает abort().
+typedef struct {
+    int save_fails;
+    int mono_ok;
+    int done_flag;
+} F2StressCtx;
+
+static void f2_stress_fn(void *p, int tid, int nt) {
+    (void)nt;
+    F2StressCtx *c = (F2StressCtx *)p;
+    if (tid == 0) {
+        for (int i = 0; i < 400; i++) {
+            uint32_t got = 0;
+            uint64_t b = det_alloc(16, &got);
+            if (got) {
+                det_commit_s1(b + got);
+                det_commit(b + got);
+            }
+        }
+        __atomic_store_n(&c->done_flag, 1, __ATOMIC_RELEASE);
+    } else {
+        uint64_t prev_next = 0, prev_s1 = 0;
+        while (!__atomic_load_n(&c->done_flag, __ATOMIC_ACQUIRE)) {
+            mutex_lock(&stat_lock);
+            uint64_t n = det.next, s1 = det.s1_next;
+            mutex_unlock(&stat_lock);
+            if (n < prev_next || s1 < prev_s1 || s1 < n) c->mono_ok = 0;
+            prev_next = n;
+            prev_s1 = s1;
+            if (checkpoint_save() != 0) c->save_fails++;
+        }
+        if (checkpoint_save() != 0) c->save_fails++;
+    }
+}
+
 static void det_unit_tests(void) {
     // EN: 1. determinism: key+index -> same entropy every time, different key/index -> different
     // RU: 1. детерминизм: ключ+индекс -> одна и та же энтропия, другой ключ/индекс -> другая
@@ -1175,7 +1246,7 @@ static void det_unit_tests(void) {
     // EN: 5. checkpoint roundtrip + corruption detection (mutexes are initialized in main)
     // RU: 5. roundtrip checkpoint + обнаружение повреждения (мьютексы инициализируются в main)
     opt.mode = TG;
-    opt.bounceable = 1;
+    opt.form = FORM_EQ;
     opt.ignore_case = 0;
     opt.testnet = 1;
     n_targets = 0;
@@ -2848,13 +2919,13 @@ static void det_unit_tests(void) {
             // EN: the content assertions are deterministic regardless of the earlier blocks
             // RU: успешный init записывает snapshot; поля opt фиксируются и восстанавливаются,
             // RU: чтобы проверки содержимого были детерминированными независимо от ранних блоков
-            int sv_mode = opt.mode, sv_bounce = opt.bounceable, sv_net = opt.testnet,
+            int sv_mode = opt.mode, sv_form = opt.form, sv_net = opt.testnet,
                 sv_dev = opt.device;
-            opt.mode = TG; opt.bounceable = 0; opt.testnet = 0; opt.device = 0;
+            opt.mode = TG; opt.form = FORM_UQ; opt.testnet = 0; opt.device = 0;
             tcheck(runlock_init(job_dir, "Test GPU", "uuid:0123456789abcdef0123456789abcdef") == 1,
                    "runlock: init writes the snapshot");
             tcheck(runlock_written() == 1, "runlock: written is 1 after a successful init");
-            opt.mode = sv_mode; opt.bounceable = sv_bounce; opt.testnet = sv_net; opt.device = sv_dev;
+            opt.mode = sv_mode; opt.form = sv_form; opt.testnet = sv_net; opt.device = sv_dev;
             tcheck(!ctrl_absent(rl_path), "runlock: the snapshot file exists after init");
 
             // EN: content: the closed field set, its types and the run-id equality. Read back
@@ -3085,15 +3156,18 @@ static void det_unit_tests(void) {
         unsigned b_chk = 1u << GV_LOCK_CHECKPOINT;
         unsigned b_sta = 1u << GV_LOCK_STAT;
         unsigned b_sts = 1u << GV_LOCK_STATUS;
+        unsigned b_sch = 1u << GV_LOCK_SCHED;
         // EN: legal transitions | RU: допустимые переходы
         tcheck(gv_lock_order_ok(0, GV_LOCK_FINISH, 0) &&
                gv_lock_order_ok(0, GV_LOCK_HIT, 0) &&
                gv_lock_order_ok(0, GV_LOCK_CHECKPOINT, 0) &&
                gv_lock_order_ok(0, GV_LOCK_STAT, 0) &&
-               gv_lock_order_ok(0, GV_LOCK_STATUS, 0),
+               gv_lock_order_ok(0, GV_LOCK_STATUS, 0) &&
+               gv_lock_order_ok(0, GV_LOCK_SCHED, 0),
                "lockdbg: every lock is allowed standalone");
         tcheck(gv_lock_order_ok(b_hit, GV_LOCK_STAT, 0) &&
                gv_lock_order_ok(b_chk, GV_LOCK_STAT, 0) &&
+               gv_lock_order_ok(b_sch, GV_LOCK_STAT, 0) &&
                gv_lock_order_ok(b_fin, GV_LOCK_CHECKPOINT, 0) &&
                gv_lock_order_ok(b_fin | b_chk, GV_LOCK_STAT, 0) &&
                gv_lock_order_ok(b_fin, GV_LOCK_STAT, 0),
@@ -3102,21 +3176,30 @@ static void det_unit_tests(void) {
         tcheck(!gv_lock_order_ok(b_sta, GV_LOCK_HIT, 0) &&
                !gv_lock_order_ok(b_sta, GV_LOCK_CHECKPOINT, 0) &&
                !gv_lock_order_ok(b_sta, GV_LOCK_FINISH, 0) &&
-               !gv_lock_order_ok(b_sta, GV_LOCK_STATUS, 0),
+               !gv_lock_order_ok(b_sta, GV_LOCK_STATUS, 0) &&
+               !gv_lock_order_ok(b_sta, GV_LOCK_SCHED, 0),
                "lockdbg: stat_lock cannot nest any lock on normal paths");
         tcheck(!gv_lock_order_ok(b_sts, GV_LOCK_STAT, 0) &&
                !gv_lock_order_ok(b_sts, GV_LOCK_HIT, 0) &&
                !gv_lock_order_ok(b_sts, GV_LOCK_CHECKPOINT, 0) &&
                !gv_lock_order_ok(b_sts, GV_LOCK_FINISH, 0) &&
+               !gv_lock_order_ok(b_sts, GV_LOCK_SCHED, 0) &&
                !gv_lock_order_ok(b_fin, GV_LOCK_STATUS, 0) &&
                !gv_lock_order_ok(b_hit, GV_LOCK_CHECKPOINT, 0) &&
-               !gv_lock_order_ok(b_chk, GV_LOCK_FINISH, 0),
+               !gv_lock_order_ok(b_chk, GV_LOCK_FINISH, 0) &&
+               !gv_lock_order_ok(b_sch, GV_LOCK_HIT, 0) &&
+               !gv_lock_order_ok(b_sch, GV_LOCK_CHECKPOINT, 0) &&
+               !gv_lock_order_ok(b_sch, GV_LOCK_FINISH, 0) &&
+               !gv_lock_order_ok(b_hit, GV_LOCK_SCHED, 0) &&
+               !gv_lock_order_ok(b_chk, GV_LOCK_SCHED, 0) &&
+               !gv_lock_order_ok(b_fin, GV_LOCK_SCHED, 0),
                "lockdbg: status_lock is standalone and reversed orders are forbidden");
         tcheck(!gv_lock_order_ok(b_fin, GV_LOCK_FINISH, 0) &&
                !gv_lock_order_ok(b_hit, GV_LOCK_HIT, 0) &&
                !gv_lock_order_ok(b_chk, GV_LOCK_CHECKPOINT, 0) &&
                !gv_lock_order_ok(b_sta, GV_LOCK_STAT, 0) &&
-               !gv_lock_order_ok(b_sts, GV_LOCK_STATUS, 0),
+               !gv_lock_order_ok(b_sts, GV_LOCK_STATUS, 0) &&
+               !gv_lock_order_ok(b_sch, GV_LOCK_SCHED, 0),
                "lockdbg: recursive re-lock is forbidden for every lock");
         tcheck(gv_lock_order_ok(b_sta, GV_LOCK_STATUS, 1) &&
                gv_lock_order_ok(b_fin | b_chk | b_sta, GV_LOCK_STATUS, 1) &&
@@ -3192,6 +3275,976 @@ static void det_unit_tests(void) {
             printf("     non-ASCII checkpoint selftest: fixture skipped (job dir invalid or file exists)\n");
         }
     }
+
+    // EN: 19. Direct child-process spawn via run_child_io (PR 0.1): verifies nonexistent binary
+    // EN: failure, direct execution of gramvanity --pattern-info without a shell, and (when
+    // EN: built) direct stdin/stdout pipe verification against verify-go/w5addr without MSYS2
+    // EN: bash or scratch files.
+    // RU: 19. Прямой запуск дочернего процесса через run_child_io (PR 0.1): проверяет отказ на
+    // RU: несуществующем файле, прямой запуск gramvanity --pattern-info без shell и (если
+    // RU: собран) прямой stdin/stdout-обмен с verify-go/w5addr без bash MSYS2 и временных файлов.
+    {
+        char out[4096];
+        size_t olen = 0;
+        int rc = 0;
+        int sp = run_child_io("/nonexistent/gramvanity-missing-bin", NULL, NULL, 0,
+                              out, sizeof out, &olen, 0, &rc);
+        tcheck(sp == -1, "run_child_io: nonexistent executable returns -1");
+
+        char self_exe[4096];
+        tcheck(exe_path(self_exe, sizeof self_exe) == 0 && self_exe[0] != 0,
+               "exe_path: resolves the running executable");
+        const char *av_null[7] = {self_exe, "--pattern-info", "--target", "my \"target\" \\1\\", "--suffix", "777", NULL};
+        sp = run_child_io(self_exe, av_null, NULL, 0, out, sizeof out, &olen, 5000, &rc);
+        tcheck(sp == 0 && rc == 0 && olen > 0 && strstr(out, "\"ok\":true") != NULL &&
+               strstr(out, "\"777\"") != NULL && strstr(out, "my \\\"target\\\" \\\\1\\\\") != NULL,
+               "run_child_io: direct self --pattern-info preserves spaces, quotes and backslashes");
+
+        char big_in[4097];
+        memset(big_in, 'a', sizeof big_in);
+        sp = run_child_io(self_exe, av_null, big_in, sizeof big_in, out, sizeof out, &olen, 5000, &rc);
+        tcheck(sp == -1 && olen == 0, "run_child_io: stdin_len > 4096 is rejected fail-closed");
+        sp = run_child_io(self_exe, av_null, NULL, 16, out, sizeof out, &olen, 5000, &rc);
+        tcheck(sp == -1 && olen == 0, "run_child_io: NULL stdin_data with non-zero len is rejected");
+
+        char tiny[16];
+        sp = run_child_io(self_exe, av_null, NULL, 0, tiny, sizeof tiny, &olen, 5000, &rc);
+        tcheck(sp == 0 && rc == 0 && olen == sizeof tiny - 1 && tiny[sizeof tiny - 1] == 0 &&
+               strncmp(tiny, "{\"ok\":true", 10) == 0,
+               "run_child_io: small out_cap truncates cleanly and drains remaining stdout");
+
+        char v_exe[4200];
+#ifdef _WIN32
+        snprintf(v_exe, sizeof v_exe, "%s%cverify-go%cw5addr.exe", root_dir, PATH_SEP, PATH_SEP);
+#else
+        snprintf(v_exe, sizeof v_exe, "%s%cverify-go%cw5addr", root_dir, PATH_SEP, PATH_SEP);
+#endif
+        FILE *vf = fopen(v_exe, "rb");
+        if (vf) {
+            fclose(vf);
+            const char *v_av[2] = {v_exe, NULL};
+            const char *req = "{\"words\":\"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\"}\n";
+            sp = run_child_io(v_exe, v_av, req, strlen(req), out, sizeof out, &olen, 0, &rc);
+            tcheck(sp == 0 && rc == 0 &&
+                   strstr(out, "\"uq\":\"UQBHyu-oZVDHRYQ1-rKlGqpHy5yAqanPBirEQNMNOmfHLtaT\"") != NULL &&
+                   strstr(out, "\"as\":\"bip39\"") != NULL,
+                   "run_child_io: direct w5addr stdin/stdout pipe verifies known vector");
+        } else {
+            printf("     run_child_io w5addr selftest: fixture skipped (w5addr binary not built)\n");
+        }
+    }
+
+    // EN: 20. Dynamic OpenCL loader (PR 0.2): verifies dynlib_open failure, missing-library
+    // EN: probe failure, and incomplete-symbol rejection against an unrelated system library
+    // EN: without requiring an OpenCL runtime or GPU.
+    // RU: 20. Динамический загрузчик OpenCL (PR 0.2): проверяет отказ dynlib_open, отказ
+    // RU: ocl_probe_library на несуществующей библиотеке и отклонение посторонней системной
+    // RU: библиотеки с неполным набором символов без требования рантайма OpenCL или GPU.
+    {
+        char oerr[256];
+        tcheck(dynlib_open("/nonexistent/gramvanity-missing-lib.so") == NULL,
+               "dynlib: missing library returns NULL");
+        tcheck(ocl_probe_library("", oerr, sizeof oerr) == 0 && oerr[0] != 0,
+               "ocl_loader: empty library name fails with diagnostic");
+        tcheck(ocl_probe_library("/nonexistent/libOpenCL-missing.so", oerr, sizeof oerr) == 0 && oerr[0] != 0,
+               "ocl_loader: missing library fails with diagnostic");
+#ifdef _WIN32
+        const char *unrelated = "kernel32.dll";
+#else
+        const char *unrelated = "libc.so.6";
+#endif
+        dynlib_t probe_h = dynlib_open(unrelated);
+        if (probe_h) {
+            dynlib_close(probe_h);
+            tcheck(ocl_probe_library(unrelated, oerr, sizeof oerr) == 0 &&
+                   strstr(oerr, "missing required OpenCL 1.2 symbol") != NULL,
+                   "ocl_loader: library missing OpenCL 1.2 symbols is rejected cleanly");
+        } else {
+            printf("     ocl_loader unrelated-lib selftest: fixture skipped (%s not loadable)\n", unrelated);
+        }
+    }
+
+    // EN: 21. F2 cursor synchronization stress test (PR 0.3): concurrent det_alloc/det_commit
+    // EN: against checkpoint_save() and stat_lock reads under GV_LOCK_DEBUG.
+    // RU: 21. Стресс-тест синхронизации курсоров F2 (PR 0.3): конкурентные det_alloc/det_commit
+    // RU: против checkpoint_save() и чтений под stat_lock при GV_LOCK_DEBUG.
+    {
+        char f2path[4096];
+        snprintf(f2path, sizeof f2path, "%s%cf2-stress.checkpoint", job_dir, PATH_SEP);
+        if (ctrl_jd_valid && ctrl_absent(f2path) && n_targets > 0) {
+            char save_cp[4096];
+            snprintf(save_cp, sizeof save_cp, "%s", det.checkpoint_path);
+            int save_en = det.enabled, save_he = det.has_end, save_mode = opt.mode, save_net = opt.testnet;
+            int save_iv = opt.checkpoint_interval, save_dump = opt.dump;
+            double save_bench = opt.bench, save_ls;
+            uint64_t save_st, save_cu, save_nx, save_s1, save_end;
+
+            mutex_lock(&stat_lock);
+            save_st = det.start; save_cu = det.cursor; save_nx = det.next;
+            save_s1 = det.s1_next; save_end = det.end; save_ls = det.last_save;
+            det.enabled = 1;
+            det.start = det.cursor = det.next = det.s1_next = 0;
+            det.has_end = 0;
+            det.end = 0;
+            det.last_save = 0;
+            mutex_unlock(&stat_lock);
+            opt.mode = BIP12;
+            opt.testnet = 0;
+            opt.checkpoint_interval = 0; // EN: also exercises concurrent autosave from tid 0 | RU: проверяет и конкурентный autosave из tid 0
+            opt.dump = 0;
+            opt.bench = 0;
+            snprintf(det.checkpoint_path, sizeof det.checkpoint_path, "%s", f2path);
+
+            F2StressCtx f2 = {0, 1, 0};
+            parallel(2, f2_stress_fn, &f2);
+
+            struct Checkpoint in;
+            char err[256] = "";
+            int lrc = checkpoint_load(f2path, &in, err, sizeof err);
+            tcheck(f2.mono_ok && f2.save_fails == 0 && lrc == 0 &&
+                   in.next == 6400 && in.s1_next == 6400 &&
+                   gv_lock_held_mask() == 0u,
+                   "F2 stress: concurrent cursor commits and checkpoint saves stay monotonic and valid");
+            if (lrc == 0) checkpoint_free(&in);
+
+            remove(f2path);
+            status_remove_tmp(job_dir, "f2-stress.checkpoint.tmp.");
+            mutex_lock(&stat_lock);
+            det.enabled = save_en;
+            det.start = save_st;
+            det.cursor = save_cu;
+            det.next = save_nx;
+            det.s1_next = save_s1;
+            det.has_end = save_he;
+            det.end = save_end;
+            det.last_save = save_ls;
+            mutex_unlock(&stat_lock);
+            opt.mode = save_mode;
+            opt.testnet = save_net;
+            opt.checkpoint_interval = save_iv;
+            opt.dump = save_dump;
+            opt.bench = save_bench;
+            snprintf(det.checkpoint_path, sizeof det.checkpoint_path, "%s", save_cp);
+        } else {
+            printf("     F2 stress selftest: fixture skipped (job dir invalid or file exists)\n");
+        }
+    }
+    // EN: 22. address form "both" (UQ/EQ on mainnet, 0Q/kQ on testnet)
+    // RU: 22. форма адреса "both" (UQ/EQ в mainnet, 0Q/kQ в testnet)
+    {
+        int sv_mode = opt.mode, sv_form = opt.form, sv_net = opt.testnet;
+        int sv_verify = opt.verify, sv_dump = opt.dump;
+        int sv_en = det.enabled;
+        int sv_hits = hits_found, sv_ver = verified, sv_skip = skipped;
+        int sv_nhf = n_hit_files, sv_uhp = unverified_hint_printed;
+        double sv_ls;
+        char sv_cp[4096];
+        snprintf(sv_cp, sizeof sv_cp, "%s", det.checkpoint_path);
+        mutex_lock(&stat_lock);
+        sv_ls = det.last_save;
+        mutex_unlock(&stat_lock);
+        int sv_nt = n_targets;
+        Target *sv_t = sv_nt > 0 ? malloc((size_t)sv_nt * sizeof *sv_t) : NULL;
+        if (sv_t) memcpy(sv_t, targets, (size_t)sv_nt * sizeof *sv_t);
+
+        opt.testnet = 0; opt.form = FORM_UQ;
+        tcheck(!strcmp(form_id(), "uq") && !strcmp(form_name(), "UQ"), "form: mainnet uq label/id");
+        opt.form = FORM_EQ;
+        tcheck(!strcmp(form_id(), "eq") && !strcmp(form_name(), "EQ"), "form: mainnet eq label/id");
+        opt.form = FORM_BOTH;
+        tcheck(!strcmp(form_id(), "both") && !strcmp(form_name(), "UQ/EQ"), "form: mainnet both label/id");
+        opt.testnet = 1; opt.form = FORM_UQ;
+        tcheck(!strcmp(form_id(), "uq") && !strcmp(form_name(), "0Q"), "form: testnet uq label/id");
+        opt.form = FORM_EQ;
+        tcheck(!strcmp(form_id(), "eq") && !strcmp(form_name(), "kQ"), "form: testnet eq label/id");
+        opt.form = FORM_BOTH;
+        tcheck(!strcmp(form_id(), "both") && !strcmp(form_name(), "0Q/kQ"), "form: testnet both label/id");
+        tcheck(form_from_flags(0) == FORM_UQ && form_from_flags(1) == FORM_EQ &&
+               form_from_flags(4) == FORM_BOTH && !strcmp(form_id_from_flags(4), "both") &&
+               !strcmp(form_name_from_flags(4), "UQ/EQ") && !strcmp(form_name_from_flags(6), "0Q/kQ"),
+               "form: flag decoding helpers");
+
+        // EN: Verify GF(2) CRC16 XOR constant (0x5dc5) -> exact 6-bit Base64url masks 0x05, 0x37, 0x05
+        // RU: Проверка XOR-константы CRC16 (0x5dc5) -> точные 6-битные маски Base64url 0x05, 0x37, 0x05
+        static const char B64_T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        uint8_t fid[32];
+        for (int i = 0; i < 32; i++) fid[i] = (uint8_t)(i * 7 + 3);
+        char fu[49], fe[49];
+        int tail_ok = 1;
+        opt.testnet = 0;
+        friendly(fid, 0, fu);
+        friendly(fid, 1, fe);
+        for (int p = 45; p <= 47; p++) {
+            const char *pu = strchr(B64_T, fu[p]), *pe = strchr(B64_T, fe[p]);
+            int want = (p == 46) ? 0x37 : 0x05;
+            if (!pu || !pe || (((pu - B64_T) ^ (pe - B64_T)) != want)) tail_ok = 0;
+        }
+        tcheck(strncmp(fu, "UQ", 2) == 0 && strncmp(fe, "EQ", 2) == 0 &&
+               memcmp(fu + 1, fe + 1, 44) == 0 && tail_ok,
+               "form: mainnet UQ/EQ share chars 1..44 and CRC tail XORs are 0x05/0x37/0x05");
+        tail_ok = 1;
+        opt.testnet = 1;
+        friendly(fid, 0, fu);
+        friendly(fid, 1, fe);
+        for (int p = 45; p <= 47; p++) {
+            const char *pu = strchr(B64_T, fu[p]), *pe = strchr(B64_T, fe[p]);
+            int want = (p == 46) ? 0x37 : 0x05;
+            if (!pu || !pe || (((pu - B64_T) ^ (pe - B64_T)) != want)) tail_ok = 0;
+        }
+        tcheck(strncmp(fu, "0Q", 2) == 0 && strncmp(fe, "kQ", 2) == 0 &&
+               memcmp(fu + 1, fe + 1, 44) == 0 && tail_ok,
+               "form: testnet 0Q/kQ share chars 1..44 and CRC tail XORs are 0x05/0x37/0x05");
+
+        // EN: Probability math: prefix-only = 1x, literal suffix = 2x, full-alphabet = 1.0, AND/OR
+        // RU: Вероятности: только префикс = 1x, литеральный суффикс = 2x, полный алфавит = 1.0, AND/OR
+        opt.testnet = 0; opt.mode = TG;
+        n_targets = 0;
+        Target *bp = new_target();
+        target_add_patterns(bp, 1, "ATON");
+        target_compile(bp);
+        double p1 = target_probability_ex(bp, 0), p2 = target_probability_ex(bp, 1);
+        tcheck(fabs(p1 - p2) < 1e-18, "form both: prefix-only probability stays 1x");
+
+        n_targets = 0;
+        Target *bs = new_target();
+        target_add_patterns(bs, 0, "HELLO");
+        target_compile(bs);
+        p1 = target_probability_ex(bs, 0);
+        p2 = target_probability_ex(bs, 1);
+        tcheck(fabs(p2 - 2.0 * p1) < 1e-18, "form both: literal suffix probability is exact 2x");
+
+        n_targets = 0;
+        Target *bf = new_target();
+        target_add_patterns(bf, 0, "[A-Za-z0-9_-]");
+        target_compile(bf);
+        p2 = target_probability_ex(bf, 1);
+        tcheck(fabs(p2 - 1.0) < 1e-15, "form both: full-alphabet suffix probability is exact 1.0");
+
+        // EN: Partial overlap in pattern_overlap_both(): pos 47 mask 0x05, pos 46 mask 0x37
+        // RU: Частичное перекрытие в pattern_overlap_both(): поз. 47 маска 0x05, поз. 46 маска 0x37
+        n_targets = 0;
+        Target *bo1 = new_target();
+        target_add_patterns(bo1, 0, "[AF]"); // A(0)^0x05=F(5): 100% overlap
+        target_compile(bo1);
+        p1 = target_probability_ex(bo1, 0);
+        p2 = target_probability_ex(bo1, 1);
+        tcheck(fabs(p2 - p1) < 1e-18 && fabs(p2 - (2.0 / 64.0)) < 1e-18,
+               "form both: [AF] at pos 47 has full overlap (1x)");
+
+        n_targets = 0;
+        Target *bo2 = new_target();
+        target_add_patterns(bo2, 0, "[ABF]"); // A/F overlap (2/64), B(1)^5=E(4) disjoint -> 4/64
+        target_compile(bo2);
+        p2 = target_probability_ex(bo2, 1);
+        tcheck(fabs(p2 - (4.0 / 64.0)) < 1e-18,
+               "form both: [ABF] at pos 47 has partial overlap (4/64)");
+
+        n_targets = 0;
+        Target *bo3 = new_target();
+        target_add_patterns(bo3, 0, "[AB3][AF]"); // pos 46: A(0)^0x37=3(55) overlap 2/64; pos 47: 2/64
+        target_compile(bo3);
+        p2 = target_probability_ex(bo3, 1);
+        tcheck(fabs(p2 - (8.0 / 4096.0)) < 1e-18,
+               "form both: [AB3][AF] at pos 46-47 has partial overlap (8/4096)");
+
+        n_targets = 0;
+        Target *bc = new_target();
+        target_add_patterns(bc, 1, "A");
+        target_add_patterns(bc, 0, "HELLO");
+        target_compile(bc);
+        p1 = target_probability_ex(bc, 0);
+        p2 = target_probability_ex(bc, 1);
+        tcheck(fabs(p2 - 2.0 * p1) < 1e-18, "form both: AND prefix+literal-suffix is exact 2x");
+
+        bc->match_or = 1;
+        double pp = 0.25; // prefix "A" = 1/4
+        double ps = 1.0 / (64.0 * 64.0 * 64.0 * 64.0 * 64.0);
+        double exp_or = pp + 2.0 * ps - pp * 2.0 * ps;
+        tcheck(fabs(target_probability_ex(bc, 1) - exp_or) < 1e-15,
+               "form both: OR prefix+literal-suffix matches formula");
+
+        // EN: --all-patterns under both: prefix counted once, overlapping suffix counted once
+        // RU: --all-patterns в режиме both: префикс и перекрывающийся суффикс считаются по одному разу
+        opt.testnet = 0;
+        friendly(fid, 0, fu);
+        friendly(fid, 1, fe);
+        n_targets = 0;
+        Target *bap = new_target();
+        bap->count_given = 1; bap->count = 1; bap->all_patterns = 1;
+        char sfx_u[5], sfx_e[5], pfx_u[5];
+        memcpy(sfx_u, fu + 44, 4); sfx_u[4] = 0;
+        memcpy(sfx_e, fe + 44, 4); sfx_e[4] = 0;
+        memcpy(pfx_u, fu + 2, 4); pfx_u[4] = 0;
+        target_add_patterns(bap, 1, pfx_u);
+        target_add_patterns(bap, 0, sfx_u);
+        target_add_patterns(bap, 0, sfx_e);
+        target_compile(bap);
+        mutex_lock(&stat_lock);
+        int bap_fills = target_fills_pattern_locked(bap, fu) || target_fills_pattern_locked(bap, fe);
+        target_count_pattern_hits_locked_both(bap, fu, fe);
+        int bap_done = target_done_locked(bap);
+        uint64_t ph0 = bap->pre_hits[0], sh0 = bap->suf_hits[0], sh1 = bap->suf_hits[1];
+        mutex_unlock(&stat_lock);
+        tcheck(bap_fills && bap_done && ph0 == 1 && sh0 == 1 && sh1 == 1,
+               "form both: all-patterns counts prefix once and both UQ/EQ suffixes once each");
+
+        // EN: targets_have_suffix() reports 0 for prefix-only after build, 1 with suffixes
+        // RU: targets_have_suffix() возвращает 0 для только-префиксов после сборки и 1 с суффиксами
+        n_targets = 0;
+        Target *po = new_target();
+        target_add_patterns(po, 1, "ATON");
+        target_compile(po);
+        targets_match_build();
+        int has_suf_po = targets_have_suffix();
+        target_add_patterns(po, 0, "ZZ");
+        target_compile(po);
+        targets_match_build();
+        int has_suf_yes = targets_have_suffix();
+        tcheck(!has_suf_po && has_suf_yes, "form both: targets_have_suffix() reflects compiled matcher");
+
+        // EN: checkpoint round-trip for form = both, conflict checks, and fix normalization
+        // RU: round-trip checkpoint для form = both, проверки конфликтов и нормализация fix
+        {
+            char bp1[4200], bp2[4200], bp3[4200], cerr[256] = "";
+            snprintf(bp1, sizeof bp1, "%s%cselftest-both.checkpoint", job_dir, PATH_SEP);
+            snprintf(bp2, sizeof bp2, "%s%cselftest-both-bad.checkpoint", job_dir, PATH_SEP);
+            snprintf(bp3, sizeof bp3, "%s%cselftest-both-fix.checkpoint", job_dir, PATH_SEP);
+            remove(bp1); remove(bp2); remove(bp3);
+            opt.mode = TG; opt.form = FORM_BOTH; opt.testnet = 0;
+            n_targets = 0;
+            Target *bt = new_target();
+            snprintf(bt->name, sizeof bt->name, "B");
+            target_add_patterns(bt, 0, "HELLO");
+            target_compile(bt);
+            snprintf(det.checkpoint_path, sizeof det.checkpoint_path, "%s", bp1);
+            int sv_en = det.enabled; det.enabled = 1;
+            int src = checkpoint_save();
+            det.enabled = sv_en;
+            struct Checkpoint cin;
+            int lrc = checkpoint_load(bp1, &cin, cerr, sizeof cerr);
+            tcheck(src == 0 && lrc == 0 && (cin.flags & 4u) && !(cin.flags & 1u) &&
+                   form_from_flags(cin.flags) == FORM_BOTH && form_from_flags(cin.flags) != FORM_UQ,
+                   "form both: checkpoint saves and reloads with form = both");
+            if (lrc == 0) checkpoint_free(&cin);
+
+            // EN: merge refuses to mix both and uq
+            // RU: merge отклоняет смешивание both и uq
+            struct Checkpoint mout;
+            int drp = 0, ren = 0;
+            const char *m_both[2] = {bp1, bp1};
+            int m_ok = checkpoint_merge_build(m_both, 2, &mout, &drp, &ren, cerr, sizeof cerr);
+            tcheck(m_ok == 0 && (mout.flags & 4u), "form both: checkpoint merge accepts two both files");
+            if (m_ok == 0) checkpoint_free(&mout);
+
+            opt.form = FORM_UQ;
+            snprintf(det.checkpoint_path, sizeof det.checkpoint_path, "%s", bp3);
+            det.enabled = 1;
+            checkpoint_save();
+            det.enabled = sv_en;
+            const char *m_mix[2] = {bp1, bp3};
+            int m_bad = checkpoint_merge_build(m_mix, 2, &mout, &drp, &ren, cerr, sizeof cerr);
+            tcheck(m_bad != 0, "form both: checkpoint merge rejects mixing both and uq");
+
+            // EN: reject simultaneous bounceable + form in one file
+            // RU: отказ при одновременных bounceable и form в одном файле
+            FILE *fp = fopen(bp2, "wb");
+            if (fp) {
+                fputs("format = gramvanity-checkpoint\nversion = 1\nmode = tg-wallet\n"
+                      "bounceable = no\nform = both\nnet = mainnet\n"
+                      "start = 0\nnext = 0\ns1_next = 0\nend = 0\n"
+                      "done = 0\nunique_hits = 0\nverified = 0\n"
+                      "key = 0000000000000000000000000000000000000000000000000000000000000000\n"
+                      "[target]\nname = T\nsuffix = HELLO\nsuffix_hits = 0\n", fp);
+                fclose(fp);
+                struct Checkpoint fix_cp;
+                int c_bad = checkpoint_fix(bp2, &fix_cp, cerr, sizeof cerr);
+                if (c_bad == 0) checkpoint_free(&fix_cp);
+                tcheck(c_bad != 0, "form both: checkpoint rejects bounceable + form together");
+            }
+
+            // EN: reject form inside [target] section
+            // RU: отказ при указании form внутри секции [target]
+            fp = fopen(bp2, "wb");
+            if (fp) {
+                fputs("format = gramvanity-checkpoint\nversion = 1\nmode = tg-wallet\n"
+                      "bounceable = no\nnet = mainnet\n"
+                      "start = 0\nnext = 0\ns1_next = 0\nend = 0\n"
+                      "done = 0\nunique_hits = 0\nverified = 0\n"
+                      "key = 0000000000000000000000000000000000000000000000000000000000000000\n"
+                      "[target]\nname = T\nform = both\nsuffix = HELLO\nsuffix_hits = 0\n", fp);
+                fclose(fp);
+                struct Checkpoint fix_cp;
+                int t_bad = checkpoint_fix(bp2, &fix_cp, cerr, sizeof cerr);
+                if (t_bad == 0) checkpoint_free(&fix_cp);
+                tcheck(t_bad != 0, "form both: checkpoint rejects form inside [target]");
+            }
+
+            // EN: checkpoint_fix accepts hand-edited form = both and preserves form = both
+            // RU: checkpoint_fix принимает form = both и сохраняет form = both
+            fp = fopen(bp2, "wb");
+            if (fp) {
+                fputs("format = gramvanity-checkpoint\nversion = 1\nmode = tg-wallet\n"
+                      "form = both\nnet = mainnet\n"
+                      "start = 0\nnext = 0\ns1_next = 0\nend = 0\n"
+                      "done = 0\nunique_hits = 0\nverified = 0\n"
+                      "key = 0000000000000000000000000000000000000000000000000000000000000000\n"
+                      "[target]\nname = T\nsuffix = HELLO\nsuffix_hits = 0\n", fp);
+                fclose(fp);
+                struct Checkpoint fix_cp;
+                int fb_ok = checkpoint_fix(bp2, &fix_cp, cerr, sizeof cerr);
+                int fb_flag = (fb_ok == 0 && (fix_cp.flags & 4u) && !(fix_cp.flags & 1u));
+                if (fb_ok == 0) checkpoint_free(&fix_cp);
+                tcheck(fb_flag, "form both: checkpoint_fix accepts hand-edited form = both");
+            }
+
+            // EN: checkpoint_fix accepts hand-edited form = uq and normalizes to bounceable = no
+            // RU: checkpoint_fix принимает form = uq и нормализует обратно к bounceable = no
+            fp = fopen(bp2, "wb");
+            if (fp) {
+                fputs("format = gramvanity-checkpoint\nversion = 1\nmode = tg-wallet\n"
+                      "form = uq\nnet = mainnet\n"
+                      "start = 0\nnext = 0\ns1_next = 0\nend = 0\n"
+                      "done = 0\nunique_hits = 0\nverified = 0\n"
+                      "key = 0000000000000000000000000000000000000000000000000000000000000000\n"
+                      "[target]\nname = T\nsuffix = HELLO\nsuffix_hits = 0\n", fp);
+                fclose(fp);
+                struct Checkpoint fix_cp;
+                int f_ok = checkpoint_fix(bp2, &fix_cp, cerr, sizeof cerr);
+                tcheck(f_ok == 0, "form both: checkpoint_fix accepts hand-edited form = uq");
+                if (f_ok == 0) {
+                    checkpoint_free(&fix_cp);
+                    FILE *rf = fopen(bp2, "rb");
+                    char buf[2048] = "";
+                    if (rf) { size_t nr = fread(buf, 1, sizeof buf - 1, rf); buf[nr] = 0; fclose(rf); }
+                    tcheck(strstr(buf, "\nbounceable") != NULL && strstr(buf, "= no") != NULL &&
+                           strstr(buf, "\nform ") == NULL && strstr(buf, "\nform=") == NULL,
+                           "form both: checkpoint_fix normalizes form = uq to bounceable = no");
+                }
+            }
+            remove(bp1); remove(bp2); remove(bp3);
+        }
+
+        // EN: Direct matched form output checks (--all-patterns EQ-only and CPU mismatch -> none)
+        // RU: Прямая проверка вывода matched form (--all-patterns только EQ и расхождение CPU -> none)
+        {
+            int idx12[12] = {0};
+            char ph12[256];
+            size_t pl12 = phrase_bytes(idx12, 12, ph12);
+            uint8_t priv12[32], pub12[32], id12[32], pub_bad[32];
+            opt.mode = TG; opt.form = FORM_BOTH; opt.testnet = 0; opt.verify = 0; opt.dump = 0;
+            det.enabled = 0;
+            bip39_key(ph12, pl12, priv12);
+            ed25519_public(priv12, pub12);
+            account_id_for_mode(pub12, id12);
+            friendly(id12, 0, fu);
+            friendly(id12, 1, fe);
+            char su[5], se[5];
+            memcpy(su, fu + 44, 4); su[4] = 0;
+            memcpy(se, fe + 44, 4); se[4] = 0;
+
+            n_targets = 0;
+            Target *ht = new_target();
+            snprintf(ht->name, sizeof ht->name, "MF1");
+            snprintf(ht->out_dir, sizeof ht->out_dir, "%s", job_dir);
+            ht->count_given = 1; ht->count = 1; ht->all_patterns = 1;
+            target_add_patterns(ht, 0, su);
+            target_add_patterns(ht, 0, se);
+            target_compile(ht);
+            ht->suf_hits[0] = 1; // UQ suffix already full; only EQ suffix is still needed
+            ht->suf_hits[1] = 0;
+            targets_match_build();
+            int prev_nhf = n_hit_files;
+            finish(idx12, 12, priv12, pub12, 0);
+            int mf_eq_ok = 0;
+            if (n_hit_files > prev_nhf) {
+                char hfpath[300];
+                snprintf(hfpath, sizeof hfpath, "%s", hit_files[n_hit_files - 1]);
+                FILE *rf = fopen(hfpath, "rb");
+                char buf[4096] = "";
+                if (rf) { size_t nr = fread(buf, 1, sizeof buf - 1, rf); buf[nr] = 0; fclose(rf); }
+                mf_eq_ok = strstr(buf, "\nmatched form: EQ\n") != NULL;
+                remove(hfpath);
+            }
+            tcheck(mf_eq_ok, "form both: all-patterns hit file reports matched form: EQ (not UQ+EQ)");
+
+            // Mismatch path: GPU pub differs from CPU pub so neither form matches after re-derivation
+            memcpy(pub_bad, pub12, 32);
+            pub_bad[0] ^= 0xff;
+            uint8_t id_bad[32];
+            char fu_bad[49], su_bad[5];
+            account_id_for_mode(pub_bad, id_bad);
+            friendly(id_bad, 0, fu_bad);
+            memcpy(su_bad, fu_bad + 44, 4); su_bad[4] = 0;
+            n_targets = 0;
+            Target *hm = new_target();
+            snprintf(hm->name, sizeof hm->name, "MF2");
+            snprintf(hm->out_dir, sizeof hm->out_dir, "%s", job_dir);
+            target_add_patterns(hm, 0, su_bad);
+            target_compile(hm);
+            targets_match_build();
+            prev_nhf = n_hit_files;
+            finish(idx12, 12, priv12, pub_bad, 0);
+            int mf_none_ok = 0;
+            if (n_hit_files > prev_nhf) {
+                char hfpath[300];
+                snprintf(hfpath, sizeof hfpath, "%s", hit_files[n_hit_files - 1]);
+                FILE *rf = fopen(hfpath, "rb");
+                char buf[4096] = "";
+                if (rf) { size_t nr = fread(buf, 1, sizeof buf - 1, rf); buf[nr] = 0; fclose(rf); }
+                mf_none_ok = strstr(buf, "\nmatched form: none\n") != NULL;
+                remove(hfpath);
+            }
+            tcheck(mf_none_ok, "form both: mismatch hit file reports matched form: none");
+            crypto_wipe(priv12, sizeof priv12);
+            crypto_wipe(ph12, sizeof ph12);
+        }
+
+        // EN: Restore every mutated global so later selftest blocks see untouched state
+        // RU: Восстанавливаем все изменённые глобалы, чтобы следующие блоки видели исходное состояние
+        if (sv_t) {
+            memcpy(targets, sv_t, (size_t)sv_nt * sizeof *sv_t);
+            free(sv_t);
+        }
+        n_targets = sv_nt;
+        targets_match_build();
+        snprintf(det.checkpoint_path, sizeof det.checkpoint_path, "%s", sv_cp);
+        det.enabled = sv_en;
+        mutex_lock(&stat_lock);
+        det.last_save = sv_ls;
+        hits_found = sv_hits; verified = sv_ver; skipped = sv_skip;
+        n_hit_files = sv_nhf; unverified_hint_printed = sv_uhp;
+        mutex_unlock(&stat_lock);
+        opt.mode = sv_mode; opt.form = sv_form; opt.testnet = sv_net;
+        opt.verify = sv_verify; opt.dump = sv_dump;
+    }
+
+    // EN: Native CPU backend and SIMD SHA-512 verification (PR 1.2): compare every compiled
+    // EN: and CPUID-supported SIMD path bit-for-bit against Monocypher cpu_pbkdf2() on keys
+    // EN: spanning 40..200 bytes (including >128B pre-hashed keys) and all three salts.
+    // RU: Проверка нативного CPU-бэкенда и SIMD SHA-512 (PR 1.2): побитовая сверка каждого
+    // RU: доступного по CPUID SIMD-пути с эталонным cpu_pbkdf2() (Monocypher) на ключах
+    // RU: длиной 40..200 байт (включая >128 байт) и всех трёх солях.
+    {
+        // EN: 13 candidates exercise AVX-512F's 8 + 4 + 1 tiered tails in a single call.
+        // RU: 13 кандидатов покрывают все уровни хвостов AVX-512F (8 + 4 + 1) за один вызов.
+        enum { SIMD_N = 13 };
+        static const size_t boundary_lens[SIMD_N] = {
+            40, 63, 64, 127, 128, 129, 150, 175, 199, 200, 55, 111, 160
+        };
+        uint8_t pws[SIMD_N][200];
+        size_t lens[SIMD_N];
+        uint64_t keys[SIMD_N * 16];
+        uint64_t out_simd[SIMD_N * 8];
+        uint64_t salt_m[16], salt_tv[16], salt_td[16];
+        salt_block(SALT_MNEMONIC, 8, salt_m);
+        salt_block(SALT_TON_VERSION, 16, salt_tv);
+        salt_block(SALT_TON_DEFAULT, 16, salt_td);
+        for (int i = 0; i < SIMD_N; i++) {
+            lens[i] = boundary_lens[i];
+            random_bytes(pws[i], lens[i]);
+            key_block(pws[i], lens[i], keys + (size_t)i * 16);
+        }
+        struct { const uint64_t *sb; const uint8_t *raw; size_t slen; uint32_t iters; const char *name; } salts[3] = {
+            {salt_m,  SALT_MNEMONIC,    8,  2048,            "mnemonic"},
+            {salt_tv, SALT_TON_VERSION, 16, TON_BASIC_ITERS, "ton-version"},
+            {salt_td, SALT_TON_DEFAULT, 16, 17,              "ton-default"},
+        };
+        uint32_t mask = sha512_simd_available_mask();
+        tcheck((mask & (1u << SHA512_SIMD_SCALAR)) != 0, "cpu simd: scalar path available");
+        int cancel_all_ok = 1;
+        for (int k = 0; k < 4; k++) {
+            if (!(mask & (1u << (unsigned)k))) continue;
+            Sha512SimdKind kind = (Sha512SimdKind)k;
+            int all_ok = 1;
+            for (int si = 0; si < 3; si++) {
+                int rc = pbkdf2_sha512_dispatch(kind, keys, SIMD_N, salts[si].sb,
+                                                salts[si].iters, 700, NULL, out_simd);
+                if (rc != 0) { all_ok = 0; break; }
+                for (int i = 0; i < SIMD_N; i++) {
+                    uint8_t ref[64], got[64];
+                    cpu_pbkdf2(pws[i], lens[i], salts[si].raw, salts[si].slen, salts[si].iters, ref);
+                    words_to_bytes(out_simd + (size_t)i * 8, 8, got);
+                    if (memcmp(ref, got, 64) != 0) { all_ok = 0; break; }
+                }
+                if (!all_ok) break;
+            }
+            char msg[128];
+            snprintf(msg, sizeof msg, "cpu simd: %s matches Monocypher across 3 salts (40..200B boundary keys, n=%d)",
+                     sha512_simd_name(kind), SIMD_N);
+            tcheck(all_ok, msg);
+            volatile sig_atomic_t cancel = 1;
+            if (pbkdf2_sha512_dispatch(kind, keys, SIMD_N, salt_m, 1, 64, &cancel, out_simd) != GV_JOB_CANCELLED ||
+                pbkdf2_sha512_dispatch(kind, keys, SIMD_N, salt_m, 2048, 64, &cancel, out_simd) != GV_JOB_CANCELLED)
+                cancel_all_ok = 0;
+        }
+        tcheck(cancel_all_ok, "cpu simd: cancel flag interrupts PBKDF2 cleanly on all paths (iters=1 and 2048)");
+        // EN: Check slip10_words() against cpu_slip10()
+        // RU: Проверяем slip10_words() против cpu_slip10()
+        {
+            uint8_t seed_ref[64], priv_ref[32], priv_got[32];
+            uint64_t seed_w[8], mkey_kb[16], mkey_st[16], priv_w[4];
+            random_bytes(seed_ref, 64);
+            for (int w = 0; w < 8; w++) {
+                uint64_t v = 0;
+                for (int b = 0; b < 8; b++) v = (v << 8) | seed_ref[w * 8 + b];
+                seed_w[w] = v;
+            }
+            key_block((const uint8_t *)"ed25519 seed", 12, mkey_kb);
+            sha512_hmac_precompute(mkey_kb, mkey_st);
+            slip10_words(seed_w, mkey_st, priv_w);
+            words_to_bytes(priv_w, 4, priv_got);
+            cpu_slip10(seed_ref, priv_ref);
+            tcheck(memcmp(priv_ref, priv_got, 32) == 0, "cpu simd: slip10_words matches cpu_slip10");
+        }
+        // EN: End-to-end backend_cpu vtable + full self_test()
+        // RU: Сквозной тест backend_cpu vtable + полный self_test()
+        {
+            char diag[128] = "", cerr[256] = "";
+            BackendDeviceDesc cdev;
+            int ncpu = g_backend_cpu.enumerate(&cdev, 1);
+            tcheck(g_backend_cpu.probe(diag, sizeof diag) == 1 && ncpu == 1 &&
+                   cdev.backend == BACKEND_CPU && cdev.kind == DEV_TYPE_CPU,
+                   "backend_cpu: probe and enumerate return Host CPU");
+            ComputeContext *cctx = ncpu == 1 ? g_backend_cpu.ctx_create(&cdev, 2, cerr, sizeof cerr) : NULL;
+            tcheck(cctx != NULL, "backend_cpu: ctx_create succeeds");
+            if (cctx) {
+                uint32_t init_n = 0, max_n = 0;
+                g_backend_cpu.batch_bounds(cctx, TG, &init_n, &max_n);
+                tcheck(init_n >= 256 && init_n <= 512 && max_n == 8192,
+                       "backend_cpu: batch_bounds keeps CPU batches responsive");
+                self_test(&g_backend_cpu, cctx);
+                tcheck(1, "backend_cpu: full self_test() passed");
+                g_backend_cpu.ctx_destroy(cctx);
+            }
+        }
+    }
+
+    // EN: CUDA Driver API loader negative tests (GPU-free, PR 1.3).
+    // RU: Негативные тесты загрузчика CUDA Driver API (без GPU, PR 1.3).
+    {
+        char cerr[256] = "";
+        tcheck(cuda_probe_library("", cerr, sizeof cerr) == 0 && cerr[0] != 0,
+               "cuda_loader: empty library name fails with diagnostic");
+        cerr[0] = 0;
+        tcheck(cuda_probe_library("gramvanity_nonexistent_cuda_lib.dll", cerr, sizeof cerr) == 0 && cerr[0] != 0,
+               "cuda_loader: missing library fails with diagnostic");
+        cerr[0] = 0;
+#ifdef _WIN32
+        tcheck(cuda_probe_library("kernel32.dll", cerr, sizeof cerr) == 0 && strstr(cerr, "missing required symbol") != NULL,
+               "cuda_loader: library missing CUDA symbols is rejected cleanly");
+#else
+        tcheck(cuda_probe_library("libc.so.6", cerr, sizeof cerr) == 0 && cerr[0] != 0,
+               "cuda_loader: library missing CUDA symbols is rejected cleanly");
+#endif
+    }
+
+    // EN: Physical device deduplication, scoring and probe JSON parser tests (PR 1.4).
+    // RU: Тесты дедупликации физических устройств, сортировки и JSON-парсера probe (PR 1.4).
+    {
+        BackendDeviceDesc raw[5];
+        memset(raw, 0, sizeof raw);
+        // 0: Host CPU
+        raw[0].backend = BACKEND_CPU; raw[0].kind = DEV_TYPE_CPU; raw[0].compute_units = 16;
+        snprintf(raw[0].name, sizeof raw[0].name, "Host CPU");
+        // 1: Weak AMD iGPU (gfx1036)
+        raw[1].backend = BACKEND_OPENCL; raw[1].kind = DEV_TYPE_IGPU; raw[1].vendor_id = 0x1002;
+        raw[1].compute_units = 1; raw[1].has_pci = 1; raw[1].pci_bus = 0x0c;
+        snprintf(raw[1].name, sizeof raw[1].name, "gfx1036");
+        // 2: OpenCL view of NVIDIA RTX (same PCI + UUID as entry 3)
+        raw[2].backend = BACKEND_OPENCL; raw[2].kind = DEV_TYPE_DGPU; raw[2].vendor_id = 0x10DE;
+        raw[2].compute_units = 66; raw[2].global_mem = 16ULL << 30;
+        raw[2].has_pci = 1; raw[2].pci_bus = 1;
+        raw[2].has_uuid = 1; raw[2].uuid[0] = 0xab; raw[2].uuid[15] = 0xcd;
+        snprintf(raw[2].name, sizeof raw[2].name, "RTX OpenCL");
+        // 3: CUDA view of the exact same NVIDIA RTX
+        raw[3].backend = BACKEND_CUDA; raw[3].kind = DEV_TYPE_DGPU; raw[3].vendor_id = 0x10DE;
+        raw[3].compute_units = 66; raw[3].global_mem = 16ULL << 30;
+        raw[3].has_pci = 1; raw[3].pci_bus = 1;
+        raw[3].has_uuid = 1; raw[3].uuid[0] = 0xab; raw[3].uuid[15] = 0xcd;
+        snprintf(raw[3].name, sizeof raw[3].name, "RTX CUDA");
+        // 4: OpenCL CPU ICD (must be filtered out so it does not duplicate native CPU)
+        raw[4].backend = BACKEND_OPENCL; raw[4].kind = DEV_TYPE_CPU; raw[4].compute_units = 16;
+        snprintf(raw[4].name, sizeof raw[4].name, "OpenCL CPU ICD");
+
+        PhysicalDevice pds[8];
+        int np = device_dedup_and_sort(raw, 5, pds, 8);
+        tcheck(np == 3, "device: dedup merges CUDA+OpenCL RTX and drops OpenCL CPU ICD");
+        tcheck(np == 3 && pds[0].kind == DEV_TYPE_DGPU && pds[1].kind == DEV_TYPE_IGPU && pds[2].kind == DEV_TYPE_CPU,
+               "device: sort orders dGPU -> iGPU -> CPU");
+        tcheck(np == 3 && pds[0].n_backends == 2 &&
+               pds[0].backends[0].backend == BACKEND_CUDA && pds[0].backends[1].backend == BACKEND_OPENCL,
+               "device: NVIDIA device prefers cuda over opencl");
+        tcheck(np == 3 && strncmp(pds[0].device_key, "uuid:ab", 7) == 0 &&
+               strstr(pds[0].device_key, "cuda") == NULL && strstr(pds[0].device_key, "opencl") == NULL,
+               "device: canonical device_key is backend-independent");
+        tcheck(np == 3 && strcmp(pds[1].warning, "low_cu_igpu") == 0,
+               "device: low-CU iGPU gets low_cu_igpu warning");
+        tcheck(np == 3 && strcmp(pds[2].device_key, "cpu:host") == 0,
+               "device: native CPU key is cpu:host");
+
+        // PCI-only dedup test (when one backend lacks UUID)
+        BackendDeviceDesc pci_raw[2];
+        memset(pci_raw, 0, sizeof pci_raw);
+        pci_raw[0].backend = BACKEND_OPENCL; pci_raw[0].kind = DEV_TYPE_DGPU; pci_raw[0].vendor_id = 0x10DE;
+        pci_raw[0].has_pci = 1; pci_raw[0].pci_domain = 0; pci_raw[0].pci_bus = 2; pci_raw[0].pci_device = 0;
+        pci_raw[1].backend = BACKEND_CUDA; pci_raw[1].kind = DEV_TYPE_DGPU; pci_raw[1].vendor_id = 0x10DE;
+        pci_raw[1].has_pci = 1; pci_raw[1].pci_domain = 0; pci_raw[1].pci_bus = 2; pci_raw[1].pci_device = 0;
+        pci_raw[1].has_uuid = 1; pci_raw[1].uuid[0] = 0x11;
+        np = device_dedup_and_sort(pci_raw, 2, pds, 8);
+        tcheck(np == 1 && pds[0].n_backends == 2 && pds[0].has_uuid == 1,
+               "device: PCI-only dedup merges and propagates UUID");
+
+        // Probe JSON parser checks (valid + malformed)
+        ProbeStatus ps;
+        const char *good = "{\"v\":1,\"backend\":\"cuda\",\"available\":true,\"error\":\"\",\"devices\":[{\"ordinal\":0,\"type\":\"dgpu\",\"name\":\"RTX\",\"runtime_ver\":\"CUDA 13.1\",\"vendor_id\":4318,\"global_mem\":17179869184,\"compute_units\":66,\"flags\":0,\"has_uuid\":true,\"uuid\":\"0123456789abcdef0123456789abcdef\",\"has_pci\":true,\"pci_domain\":0,\"pci_bus\":1,\"pci_device\":0,\"pci_function\":0}]}";
+        tcheck(device_parse_probe_json(good, BACKEND_CUDA, &ps) == 1 && ps.available == 1 &&
+               ps.n_devices == 1 && ps.devices[0].compute_units == 66 && ps.devices[0].has_uuid == 1,
+               "device: parse valid probe JSON");
+        tcheck(device_parse_probe_json("{broken", BACKEND_OPENCL, &ps) == 0,
+               "device: reject malformed probe JSON");
+        tcheck(device_parse_probe_json("{\"v\":1,\"available\":true,\"devices\":[]} trailing", BACKEND_OPENCL, &ps) == 0,
+               "device: reject trailing garbage in probe JSON");
+        tcheck(device_parse_probe_json("{\"v\":1,\"available\":true,\"devices\":[],}", BACKEND_OPENCL, &ps) == 0,
+               "device: reject trailing comma in probe JSON");
+        // All-zero UUID/PCI must NOT merge two distinct GPUs.
+        {
+            BackendDeviceDesc z[2];
+            memset(z, 0, sizeof z);
+            z[0].backend = BACKEND_OPENCL; z[0].kind = DEV_TYPE_DGPU; z[0].vendor_id = 0x10DE;
+            z[0].has_uuid = 1; z[0].has_pci = 1; snprintf(z[0].name, sizeof z[0].name, "GPU A");
+            z[1].backend = BACKEND_CUDA; z[1].kind = DEV_TYPE_DGPU; z[1].vendor_id = 0x10DE;
+            z[1].has_uuid = 1; z[1].has_pci = 1; snprintf(z[1].name, sizeof z[1].name, "GPU B");
+            PhysicalDevice zp[4];
+            tcheck(device_dedup_and_sort(z, 2, zp, 4) == 2,
+                   "device: all-zero UUID/PCI do not merge distinct GPUs");
+        }
+        // Probe JSON with escaped unicode and all-zero uuid sanitization
+        {
+            const char *uj = "{\"v\":1,\"available\":true,\"error\":\"\",\"devices\":[{\"ordinal\":0,\"type\":\"dgpu\",\"name\":\"A\\u0042\",\"has_uuid\":true,\"uuid\":\"00000000000000000000000000000000\",\"has_pci\":true,\"pci_domain\":0,\"pci_bus\":0,\"pci_device\":0,\"pci_function\":0}]}";
+            tcheck(device_parse_probe_json(uj, BACKEND_CUDA, &ps) == 1 &&
+                   strcmp(ps.devices[0].name, "AB") == 0 &&
+                   ps.devices[0].has_uuid == 0 && ps.devices[0].has_pci == 0,
+                   "device: probe JSON decodes \\uXXXX and clears all-zero uuid/pci");
+        }
+
+        // Isolated child --probe-backend cpu --json smoke test
+        char self_exe[4096] = "";
+        if (exe_path(self_exe, sizeof self_exe) == 0 && self_exe[0]) {
+            const char *argv[5] = {self_exe, "--probe-backend", "cpu", "--json", NULL};
+            char pbuf[4096] = "";
+            size_t plen = 0;
+            int ec = -1;
+            int rc = run_child_io(self_exe, argv, NULL, 0, pbuf, sizeof pbuf, &plen, 5000, &ec);
+            tcheck(rc == 0 && ec == 0 && device_parse_probe_json(pbuf, BACKEND_CPU, &ps) == 1 &&
+                   ps.available == 1 && ps.n_devices == 1,
+                   "device: isolated --probe-backend cpu --json succeeds");
+        }
+    }
+
+    // EN: PR 2.1 tests: strong CPU vs low_cu_igpu ranking, --devices selector, g_ctrl_stop cancel,
+    // EN: gpulock_order_targets() and atomic all-or-nothing gpulock_acquire_many() rollback.
+    // RU: Тесты PR 2.1: ранжирование сильного CPU против low_cu_igpu, разбор --devices, отмена по
+    // RU: g_ctrl_stop, gpulock_order_targets() и атомарный откат gpulock_acquire_many().
+    {
+        BackendDeviceDesc raw[4];
+        memset(raw, 0, sizeof raw);
+        raw[0].backend = BACKEND_CPU; raw[0].kind = DEV_TYPE_CPU;
+        raw[0].compute_units = 16; raw[0].flags = DEV_FLAG_STRONG_CPU;
+        snprintf(raw[0].name, sizeof raw[0].name, "Strong CPU");
+        raw[1].backend = BACKEND_OPENCL; raw[1].kind = DEV_TYPE_IGPU;
+        raw[1].vendor_id = 0x1002; raw[1].compute_units = 1; raw[1].global_mem = 16ULL << 30;
+        raw[1].has_pci = 1; raw[1].pci_bus = 0x0c;
+        snprintf(raw[1].name, sizeof raw[1].name, "gfx1036");
+        raw[2].backend = BACKEND_OPENCL; raw[2].kind = DEV_TYPE_IGPU;
+        raw[2].vendor_id = 0x8086; raw[2].compute_units = 24; raw[2].global_mem = 8ULL << 30;
+        raw[2].has_pci = 1; raw[2].pci_bus = 0x02;
+        snprintf(raw[2].name, sizeof raw[2].name, "Intel Iris");
+        raw[3].backend = BACKEND_CUDA; raw[3].kind = DEV_TYPE_DGPU;
+        raw[3].vendor_id = 0x10DE; raw[3].compute_units = 66; raw[3].global_mem = 16ULL << 30;
+        raw[3].has_pci = 1; raw[3].pci_bus = 0x01;
+        snprintf(raw[3].name, sizeof raw[3].name, "RTX");
+
+        PhysicalDevice pds[8];
+        int np = device_dedup_and_sort(raw, 4, pds, 8);
+        tcheck(np == 4 &&
+               strcmp(pds[0].name, "RTX") == 0 &&
+               strcmp(pds[1].name, "Intel Iris") == 0 &&
+               strcmp(pds[2].name, "Strong CPU") == 0 &&
+               strcmp(pds[3].name, "gfx1036") == 0,
+               "device: ranking orders dGPU -> normal iGPU -> strong CPU -> low_cu_igpu");
+
+        int sel[8];
+        char derr[256] = "";
+        tcheck(device_select_spec(pds, np, "0,1", sel, 8, derr, sizeof derr) == 2 && sel[0] == 0 && sel[1] == 1,
+               "devices: parses 0,1");
+        tcheck(device_select_spec(pds, np, "0,cpu", sel, 8, derr, sizeof derr) == 2 && sel[0] == 0 && sel[1] == 2,
+               "devices: parses 0,cpu");
+        tcheck(device_select_spec(pds, np, "all-dgpu", sel, 8, derr, sizeof derr) == 1 && sel[0] == 0,
+               "devices: all-dgpu selects only discrete GPUs");
+        tcheck(device_select_spec(pds, np, "all-gpu", sel, 8, derr, sizeof derr) == 3 &&
+               sel[0] == 0 && sel[1] == 1 && sel[2] == 3,
+               "devices: all-gpu selects dGPUs and iGPUs without CPU");
+        tcheck(device_select_spec(pds, np, "all", sel, 8, derr, sizeof derr) == 4,
+               "devices: all selects every device");
+        tcheck(device_select_spec(pds, np, "0,0", sel, 8, derr, sizeof derr) == -1,
+               "devices: rejects duplicate index");
+        tcheck(device_select_spec(pds, np, "2,cpu", sel, 8, derr, sizeof derr) == -1,
+               "devices: rejects duplicate device via cpu alias");
+        tcheck(device_select_spec(pds, np, "99", sel, 8, derr, sizeof derr) == -1,
+               "devices: rejects out-of-range index");
+        tcheck(device_select_spec(pds, np, "0,", sel, 8, derr, sizeof derr) == -1,
+               "devices: rejects trailing comma");
+        tcheck(device_select_spec(pds, np, "", sel, 8, derr, sizeof derr) == -1,
+               "devices: rejects empty spec");
+        tcheck(device_select_spec(pds, np, " 0", sel, 8, derr, sizeof derr) == -1 &&
+               device_select_spec(pds, np, "-0", sel, 8, derr, sizeof derr) == -1 &&
+               device_select_spec(pds, np, "+0", sel, 8, derr, sizeof derr) == -1,
+               "devices: rejects leading whitespace and signed zero tokens");
+        tcheck(device_select_spec(&pds[2], 1, "all-dgpu", sel, 8, derr, sizeof derr) == -1,
+               "devices: all-dgpu fails when no dGPU exists");
+
+        // Explicit cancel flag interrupts CPU PBKDF2 cleanly across all available SIMD paths
+        // and backend_cpu.set_cancel wires a scheduler stop flag into CPU jobs.
+        {
+            uint64_t kbuf[8 * 16], sbuf[16] = {0}, obuf[8 * 8];
+            memset(kbuf, 0, sizeof kbuf);
+            volatile sig_atomic_t cancel_now = 1;
+            uint32_t mask = sha512_simd_available_mask();
+            int cancel_ok = 1;
+            for (int sk = 0; sk <= 3; sk++) {
+                if ((mask & (1u << (unsigned)sk)) == 0) continue;
+                int crc = pbkdf2_sha512_dispatch((Sha512SimdKind)sk, kbuf, 8, sbuf, 2048, 64, &cancel_now, obuf);
+                if (crc != GV_JOB_CANCELLED) cancel_ok = 0;
+            }
+            tcheck(cancel_ok, "cpu simd: explicit cancel flag interrupts PBKDF2 cleanly on all available paths");
+
+            BackendDeviceDesc cdesc;
+            memset(&cdesc, 0, sizeof cdesc);
+            int cnd = g_backend_cpu.enumerate(&cdesc, 1);
+            int cb_ok = 0;
+            if (cnd == 1 && g_backend_cpu.set_cancel) {
+                char cerr[256] = "";
+                ComputeContext *cctx = g_backend_cpu.ctx_create(&cdesc, 2, cerr, sizeof cerr);
+                if (cctx) {
+                    volatile sig_atomic_t sched_stop = 1;
+                    g_backend_cpu.set_cancel(cctx, &sched_stop);
+                    uint64_t out_priv[8 * 4] = {0};
+                    uint8_t out_pub[8 * 32] = {0};
+                    ComputeJob *cj = NULL;
+                    if (g_backend_cpu.job_submit(cctx, &cj, kbuf, 8, SALT_KIND_MNEMONIC, 2048, 1, 0, out_priv, out_pub) == 0) {
+                        int wrc = g_backend_cpu.job_wait(cctx, cj, NULL);
+                        g_backend_cpu.job_release(cctx, cj);
+                        cb_ok = (wrc == GV_JOB_CANCELLED);
+                    }
+                    g_backend_cpu.ctx_destroy(cctx);
+                }
+            }
+            tcheck(cb_ok, "backend_cpu: set_cancel interrupts submitted job with GV_JOB_CANCELLED");
+        }
+
+        // Post-sort fallback device_key uses final sorted index (0..n-1)
+        {
+            BackendDeviceDesc fb_raw[2];
+            memset(fb_raw, 0, sizeof fb_raw);
+            fb_raw[0].backend = BACKEND_OPENCL; fb_raw[0].kind = DEV_TYPE_IGPU;
+            fb_raw[0].vendor_id = 0x1002; fb_raw[0].compute_units = 2; fb_raw[0].global_mem = 2ULL << 30;
+            snprintf(fb_raw[0].name, sizeof fb_raw[0].name, "SlowGPU");
+            fb_raw[1].backend = BACKEND_OPENCL; fb_raw[1].kind = DEV_TYPE_DGPU;
+            fb_raw[1].vendor_id = 0x10DE; fb_raw[1].compute_units = 60; fb_raw[1].global_mem = 12ULL << 30;
+            snprintf(fb_raw[1].name, sizeof fb_raw[1].name, "FastGPU");
+            PhysicalDevice fb_pds[4];
+            int fnp = device_dedup_and_sort(fb_raw, 2, fb_pds, 4);
+            tcheck(fnp == 2 &&
+                   strstr(fb_pds[0].device_key, ":0:FastGPU") != NULL &&
+                   strstr(fb_pds[1].device_key, ":1:SlowGPU") != NULL,
+                   "device: fallback device_key uses post-sort index 0..n-1");
+        }
+
+#ifdef _WIN32
+        // CWD DLL hijack resistance (CWE-427): bare filename must not load from CWD
+        {
+            const char *fake_dll = "gramvanity_fake_cwd_test.dll";
+            FILE *fp = fopen(fake_dll, "wb");
+            if (fp) {
+                fputs("not-a-dll", fp);
+                fclose(fp);
+                dynlib_t dl = dynlib_open(fake_dll);
+                int blocked = (dl == NULL);
+                if (dl) dynlib_close(dl);
+                remove(fake_dll);
+                tcheck(blocked, "platform: dynlib_open refuses bare DLL from CWD (System32-only)");
+            }
+        }
+#endif
+
+        // gpulock_order_targets & gpulock_acquire_many rollback
+        {
+            GpuLockTarget tg[3] = {
+                {"pci:0000:0b:00.0", 0, "Dev B"},
+                {"pci:0000:01:00.0", 1, "Dev A"},
+                {"pci:0000:0c:00.0", 2, "Dev C"},
+            };
+            int ord[3] = {-1, -1, -1};
+            tcheck(gpulock_order_targets(tg, 3, ord) == 0 && ord[0] == 1 && ord[1] == 0 && ord[2] == 2,
+                   "gpulock: orders targets lexicographically by device_key");
+            GpuLockTarget dup[2] = {
+                {"cpu:host", 0, "CPU 0"},
+                {"cpu:host", 1, "CPU 1"},
+            };
+            tcheck(gpulock_order_targets(dup, 2, ord) == -1,
+                   "gpulock: rejects duplicate device_key");
+
+            char lroot[4096];
+            snprintf(lroot, sizeof lroot, "%s%cmultilock-test", job_dir, PATH_SEP);
+            if (gpulock_path_ascii(lroot)) {
+                GpuLock held = {-1}, ml[2] = {{-1}, {-1}}, probe_a = {-1};
+                char pheld[4096] = "", mp[2][4096] = {"", ""}, pa[4096] = "";
+                GpuLockTarget pair[2] = {
+                    {"test:ml:aaa", 0, "Mock A"},
+                    {"test:ml:bbb", 1, "Mock B"},
+                };
+                int rc_hold = gpulock_acquire(lroot, pair[1].device_key, 1, "Mock B", &held, pheld, sizeof pheld);
+                tcheck(rc_hold == 0, "gpulock: fixture lock acquired for rollback test");
+                if (rc_hold == 0) {
+                    int rc_many = gpulock_acquire_many(lroot, pair, 2, ml, mp);
+                    tcheck(rc_many == -1 && ml[0].handle < 0 && ml[1].handle < 0,
+                           "gpulock_acquire_many: fails when one target is busy");
+                    int rc_a = gpulock_acquire(lroot, pair[0].device_key, 0, "Mock A", &probe_a, pa, sizeof pa);
+                    tcheck(rc_a == 0,
+                           "gpulock_acquire_many: rolls back earlier lock so other device stays free");
+                    if (rc_a == 0) gpulock_release(&probe_a);
+                    gpulock_release(&held);
+
+                    // Both free: reversed order [B, A] succeeds and keeps caller index order.
+                    GpuLockTarget rev[2] = {pair[1], pair[0]};
+                    int rc_ok = gpulock_acquire_many(lroot, rev, 2, ml, mp);
+                    tcheck(rc_ok == 0 && ml[0].handle >= 0 && ml[1].handle >= 0 &&
+                           strcmp(mp[0], pheld) == 0 && strcmp(mp[1], pa) == 0,
+                           "gpulock_acquire_many: acquires all free locks and preserves caller order");
+                    if (rc_ok == 0) {
+                        gpulock_release(&ml[0]);
+                        gpulock_release(&ml[1]);
+                    }
+                    // Clean up synthetic test files under job_dir/multilock-test.
+                    remove(pa);
+                    remove(pheld);
+                    char d1[4096], d2[4096];
+                    snprintf(d1, sizeof d1, "%s%cdata%clocks", lroot, PATH_SEP, PATH_SEP);
+                    snprintf(d2, sizeof d2, "%s%cdata", lroot, PATH_SEP);
+#ifdef _WIN32
+                    RemoveDirectoryA(d1);
+                    RemoveDirectoryA(d2);
+                    RemoveDirectoryA(lroot);
+#else
+                    rmdir(d1);
+                    rmdir(d2);
+                    rmdir(lroot);
+#endif
+                }
+            }
+        }
+    }
+
     printf("%s: %d failure(s)\n", fails ? "SELF-TEST FAILED" : "deterministic-search self-test passed", fails);
     if (!fails) {
 #ifdef _WIN32
@@ -3202,7 +4255,511 @@ static void det_unit_tests(void) {
     }
 }
 
+// ---------------------------------------------------------------- PR 2.2 test helpers
+
+typedef struct { HostPool *pool; int hits[16]; int ok; } HpTestCtx;
+
+static void hp_test_slice(void *p, int tid, int nt) {
+    int *arr = (int *)p;
+    for (int i = tid; i < 16; i += nt)
+        __atomic_fetch_add(&arr[i], 1, __ATOMIC_RELAXED);
+}
+
+static void hp_test_caller(void *p) {
+    HpTestCtx *c = (HpTestCtx *)p;
+    for (int r = 0; r < 10; r++) hostpool_run(c->pool, 8, hp_test_slice, c->hits);
+    c->ok = 1;
+    for (int i = 0; i < 16; i++)
+        if (c->hits[i] != 10) c->ok = 0;
+}
+
+typedef struct {
+    RangeScheduler *rs;
+    int slow;
+    uint8_t *seen;
+    int dup;
+    uint64_t count;
+} SchedStressArg;
+
+static void sched_stress_fn(void *p) {
+    SchedStressArg *a = (SchedStressArg *)p;
+    int step = 0;
+    for (;;) {
+        int slot = -1; uint64_t base = 0; uint32_t got = 0;
+        if (!sched_alloc_bip(a->rs, a->slow ? 5 : 20, &slot, &base, &got)) break;
+        if (a->slow && (step % 2 == 0)) sleep_ms(10);
+        else sleep_ms(0);
+        for (uint32_t i = 0; i < got; i++) {
+            if (__atomic_exchange_n(&a->seen[base + i], 1, __ATOMIC_RELAXED) != 0)
+                a->dup = 1;
+        }
+        a->count += got;
+        sched_complete_bip(a->rs, slot, got);
+        step++;
+    }
+}
+
+typedef struct {
+    RangeScheduler *rs;
+    int is_gpu;
+    uint32_t surv_count;
+} TonStressArg;
+
+static void ton_stress_fn(void *p) {
+    TonStressArg *a = (TonStressArg *)p;
+    for (;;) {
+        int did = 0;
+        int s2_slot = -1; TonCand *s2_out = NULL; uint32_t s2_n = 0;
+        if (sched_alloc_ton_s2(a->rs, 4, a->is_gpu, 0, &s2_slot, &s2_out, &s2_n) > 0) {
+            did = 1;
+            sleep_ms(a->is_gpu ? 1 : 0);
+            sched_complete_ton_s2(a->rs, s2_slot, s2_n);
+            free(s2_out);
+        }
+        int s1_slot = -1, is_bf = 0; uint64_t s1_base = 0; uint32_t s1_got = 0;
+        if (sched_alloc_ton_s1(a->rs, 10, &s1_slot, &s1_base, &s1_got, &is_bf)) {
+            did = 1;
+            TonCand *sv = NULL;
+            uint32_t ns = 0;
+            if (s1_got > 0 && (s1_base % 20 == 0)) {
+                sv = calloc(1, sizeof(TonCand));
+                if (sv) { sv->index = s1_base + (s1_got / 2); ns = 1; }
+                __atomic_fetch_add(&a->surv_count, ns, __ATOMIC_RELAXED);
+            }
+            sleep_ms(a->is_gpu ? 0 : 2);
+            sched_complete_ton_s1(a->rs, s1_slot, sv, ns);
+        }
+        if (!did) {
+            if (sched_ton_check_exhausted(a->rs)) break;
+            if (sched_is_exhausted(a->rs)) break;
+            sleep_ms(1);
+        }
+    }
+}
+
 int selftest_det(void) {
     det_unit_tests();
+    if (fails) return 1;
+
+    // EN: PR 2.2 tests: HostPool budget + concurrent dispatch, RangeScheduler out-of-order
+    // EN: monotonic watermarks, cancel safety, ton-24 FIFO merge + backfill + Stage-2 GPU
+    // EN: preference, and a 2-thread heterogeneous stress test under GV_LOCK_DEBUG.
+    // RU: Тесты PR 2.2: бюджет HostPool + конкурентный запуск, RangeScheduler (out-of-order
+    // RU: отметки, отмена, ton-24 FIFO слияние + backfill + приоритет GPU на стадии 2) и
+    // RU: стресс-тест 2 гетерогенных потоков под GV_LOCK_DEBUG.
+    int ft = 0, ct = 0;
+    hostpool_compute_budget(16, 1, 0, 0, &ft, &ct);
+    tcheck(ft == 16 && ct == 0, "hostpool: GPU-only gives all cores to feeders");
+    hostpool_compute_budget(16, 1, 1, 0, &ft, &ct);
+    tcheck(ft == 4 && ct == 12, "hostpool: 1 GPU + CPU reserves max(2*gpu, cores/4) feeder threads");
+    hostpool_compute_budget(16, 2, 1, 0, &ft, &ct);
+    tcheck(ft == 4 && ct == 12, "hostpool: 2 GPUs + CPU reserves 4 feeder threads");
+    hostpool_compute_budget(8, 8, 1, 0, &ft, &ct);
+    tcheck(ft == 4 && ct == 4, "hostpool: feeder share clamps at half of cores");
+    hostpool_compute_budget(16, 1, 1, 3, &ft, &ct);
+    tcheck(ft == 4 && ct == 3, "hostpool: explicit cpu_threads overrides CPU share");
+    hostpool_compute_budget(12, 0, 1, 0, &ft, &ct);
+    tcheck(ft == 12 && ct == 12, "hostpool: CPU-only uses all cores");
+
+    HostPool *hp = hostpool_create(4, 0);
+    tcheck(hp != NULL && hostpool_size(hp) == 4, "hostpool: creates 4 persistent worker threads");
+    if (hp) {
+        HpTestCtx c1, c2;
+        memset(&c1, 0, sizeof c1); memset(&c2, 0, sizeof c2);
+        c1.pool = hp; c2.pool = hp;
+        thread_t t1, t2;
+        int s1 = thread_start(&t1, hp_test_caller, &c1, 0);
+        int s2 = thread_start(&t2, hp_test_caller, &c2, 0);
+        if (s1 == 0) thread_join(&t1);
+        if (s2 == 0) thread_join(&t2);
+        tcheck(s1 == 0 && s2 == 0 && c1.ok && c2.ok,
+               "hostpool: concurrent callers execute every slice exactly once");
+        hostpool_destroy(hp);
+    }
+
+    DetSearch saved_det = det;
+    double saved_total = total_done;
+    memset(&det, 0, sizeof det);
+    det.enabled = 1;
+    det.has_end = 1; det.end = 60;
+    total_done = 0;
+    RangeScheduler rs;
+    sched_init(&rs, 0, 1, 1, 0, 0);
+    int sl[4]; uint64_t bs[4]; uint32_t gt[4];
+    int aok = 1;
+    for (int i = 0; i < 4; i++) aok &= sched_alloc_bip(&rs, 10, &sl[i], &bs[i], &gt[i]);
+    sched_complete_bip(&rs, sl[3], 10);
+    sched_complete_bip(&rs, sl[2], 10);
+    sched_complete_bip(&rs, sl[1], 10);
+    mutex_lock(&stat_lock); uint64_t mid_next = det.next; mutex_unlock(&stat_lock);
+    tcheck(aok && mid_next == 0, "scheduler bip: watermark holds at 0 until head span finishes");
+    sched_complete_bip(&rs, sl[0], 10);
+    mutex_lock(&stat_lock); uint64_t after_next = det.next; mutex_unlock(&stat_lock);
+    tcheck(after_next == 40, "scheduler bip: watermark jumps atomically to 40 on head completion");
+
+    int cs0 = -1, cs1 = -1; uint64_t cb0 = 0, cb1 = 0; uint32_t cg0 = 0, cg1 = 0;
+    int cok = sched_alloc_bip(&rs, 10, &cs0, &cb0, &cg0) && sched_alloc_bip(&rs, 10, &cs1, &cb1, &cg1);
+    sched_cancel_bip(&rs, cs0);
+    sched_complete_bip(&rs, cs1, 10);
+    mutex_lock(&stat_lock); uint64_t cancel_next = det.next; mutex_unlock(&stat_lock);
+    tcheck(cok && cancel_next == 40, "scheduler bip: cancelled head blocks watermark from skipping unchecked indices");
+    sched_destroy(&rs);
+
+    // Ordered hit commit regression (F-03): out-of-order hit behind a cancelled head must NOT
+    // invoke finish() or advance det.next; sched_destroy() wipes and frees buffered hits.
+    {
+        memset(&det, 0, sizeof det);
+        det.enabled = 1; det.has_end = 1; det.end = 40; total_done = 0;
+        int prev_hits = hits_found;
+        sched_init(&rs, 0, 1, 1, 0, 0);
+        int hs0 = -1, hs1 = -1; uint64_t hb0 = 0, hb1 = 0; uint32_t hg0 = 0, hg1 = 0;
+        int haok = sched_alloc_bip(&rs, 10, &hs0, &hb0, &hg0) &&
+                   sched_alloc_bip(&rs, 10, &hs1, &hb1, &hg1);
+        PendingHit *ghost = calloc(1, sizeof(PendingHit));
+        if (ghost) { ghost->index = 15; ghost->nw = 12; }
+        sched_cancel_bip(&rs, hs0);
+        sched_complete_bip_hits(&rs, hs1, hg1, ghost, ghost ? 1 : 0);
+        mutex_lock(&stat_lock);
+        uint64_t gn = det.next;
+        int gh = hits_found;
+        mutex_unlock(&stat_lock);
+        tcheck(haok && gn == 0 && gh == prev_hits,
+               "scheduler bip: out-of-order hit behind cancelled head is never committed");
+        sched_destroy(&rs);
+    }
+
+    // Sticky targets_completed guard (audit finding #1): once targets_completed is set,
+    // a subsequent empty span completing on another worker must NOT jump det.next past the
+    // mid-span boundary, and sched_ton_check_exhausted() must NOT overwrite det.next = det.end.
+    {
+        memset(&det, 0, sizeof det);
+        det.enabled = 1; det.has_end = 1; det.end = 200; total_done = 0;
+        sched_init(&rs, 0, 1, 1, 0, 0);
+        int ts0 = -1, ts1 = -1; uint64_t tb0 = 0, tb1 = 0; uint32_t tg0 = 0, tg1 = 0;
+        int taok = sched_alloc_bip(&rs, 100, &ts0, &tb0, &tg0) &&
+                   sched_alloc_bip(&rs, 100, &ts1, &tb1, &tg1);
+        // Simulate mid-span completion at index 50 -> det.next = 51 and targets_completed = 1
+        mutex_lock(&rs.mu);
+        rs.s1_watermark = 51;
+        rs.targets_completed = 1;
+        rs.stop_alloc = 1;
+        mutex_lock(&stat_lock);
+        det.next = 51; det.s1_next = 51;
+        mutex_unlock(&stat_lock);
+        rs.s1_ring[ts0].in_use = 0;
+        rs.s1_head = (rs.s1_head + 1) % SCHED_RING_CAP;
+        rs.s1_count--;
+        mutex_unlock(&rs.mu);
+        // Worker B finishes Span 1 [100, 200) with 0 hits
+        sched_complete_bip_hits(&rs, ts1, tg1, NULL, 0);
+        mutex_lock(&stat_lock);
+        uint64_t guarded_next = det.next;
+        mutex_unlock(&stat_lock);
+        tcheck(taok && guarded_next == 51,
+               "scheduler bip: sticky targets_completed blocks later empty span from advancing det.next");
+        sched_destroy(&rs);
+
+        // ton-24 exhaustion check must not overwrite det.next = det.end when targets_completed == 1
+        memset(&det, 0, sizeof det);
+        det.enabled = 1; det.has_end = 1; det.end = 200; det.cursor = 200; det.next = 51; det.s1_next = 200;
+        sched_init(&rs, 1, 1, 1, 0, 0);
+        mutex_lock(&rs.mu);
+        rs.targets_completed = 1;
+        rs.stop_alloc = 1;
+        mutex_unlock(&rs.mu);
+        int ex_rc = sched_ton_check_exhausted(&rs);
+        mutex_lock(&stat_lock);
+        uint64_t ton_guarded_next = det.next;
+        mutex_unlock(&stat_lock);
+        tcheck(ex_rc == 0 && ton_guarded_next == 51,
+               "scheduler ton: sched_ton_check_exhausted does not overwrite det.next after targets_completed");
+        sched_destroy(&rs);
+    }
+
+    // --random ring bypass regression (F-13): > SCHED_RING_CAP allocations without completing
+    // an earlier slow span must never stall when det_enabled == 0.
+    {
+        memset(&det, 0, sizeof det);
+        det.enabled = 0; total_done = 0;
+        sched_init(&rs, 0, 0, 1, 0, 0);
+        int slow_slot = -1; uint64_t sb = 0; uint32_t sg = 0;
+        int rok = sched_alloc_bip(&rs, 10, &slow_slot, &sb, &sg);
+        for (int i = 0; i < SCHED_RING_CAP + 50 && rok; i++) {
+            int fsl = -1; uint64_t fb = 0; uint32_t fg = 0;
+            if (!sched_alloc_bip(&rs, 10, &fsl, &fb, &fg)) { rok = 0; break; }
+            sched_complete_bip(&rs, fsl, fg);
+        }
+        tcheck(rok && rs.s1_committed == (uint64_t)(SCHED_RING_CAP + 50) * 10u,
+               "scheduler bip: --random mode bypasses s1_ring without stalling behind slow worker");
+        sched_destroy(&rs);
+    }
+
+    memset(&det, 0, sizeof det);
+    det.enabled = 1;
+    det.s1_next = 10; det.cursor = 10;
+    det.backfill_base = 0; det.backfill_end = 10;
+    det.has_end = 1; det.end = 30;
+    total_done = 0;
+    sched_init(&rs, 1, 1, 1, 0, 0);
+    int ts[3], bf[3]; uint64_t tb[3]; uint32_t tg[3];
+    int tok = sched_alloc_ton_s1(&rs, 10, &ts[0], &tb[0], &tg[0], &bf[0]) &&
+              sched_alloc_ton_s1(&rs, 10, &ts[1], &tb[1], &tg[1], &bf[1]) &&
+              sched_alloc_ton_s1(&rs, 10, &ts[2], &tb[2], &tg[2], &bf[2]);
+    tcheck(tok && bf[0] == 1 && bf[1] == 0 && bf[2] == 0 && tb[0] == 0 && tb[1] == 10 && tb[2] == 20,
+           "scheduler ton: backfill span drains before fresh cursor spans");
+    TonCand *sv2 = calloc(1, sizeof(TonCand)); sv2->index = 25;
+    TonCand *sv1 = calloc(1, sizeof(TonCand)); sv1->index = 15;
+    TonCand *sv0 = calloc(1, sizeof(TonCand)); sv0->index = 5;
+    sched_complete_ton_s1(&rs, ts[2], sv2, 1);
+    sched_complete_ton_s1(&rs, ts[1], sv1, 1);
+    mutex_lock(&stat_lock); uint64_t s1_mid = det.s1_next; mutex_unlock(&stat_lock);
+    tcheck(sched_ton_fifo_len(&rs) == 0 && s1_mid == 10,
+           "scheduler ton: out-of-order stage-1 survivors wait at ring head");
+    sched_complete_ton_s1(&rs, ts[0], sv0, 1);
+    mutex_lock(&stat_lock); uint64_t s1_end = det.s1_next; mutex_unlock(&stat_lock);
+    tcheck(sched_ton_fifo_len(&rs) == 3 && s1_end == 30,
+           "scheduler ton: FIFO merges all 3 survivors and advances s1_next to 30");
+    int s2_slot = -1; TonCand *s2_out = NULL; uint32_t s2_n = 0;
+    tcheck(sched_alloc_ton_s2(&rs, 16, 0, 1, &s2_slot, &s2_out, &s2_n) == 0,
+           "scheduler ton: CPU worker skips stage 2 when GPU worker is present");
+    tcheck(sched_alloc_ton_s2(&rs, 16, 1, 1, &s2_slot, &s2_out, &s2_n) == 1 && s2_n == 3 &&
+           s2_out[0].index == 5 && s2_out[1].index == 15 && s2_out[2].index == 25,
+           "scheduler ton: GPU stage 2 pops survivors in exact ascending FIFO order");
+    if (s2_out) {
+        sched_complete_ton_s2(&rs, s2_slot, s2_n);
+        free(s2_out);
+    }
+    mutex_lock(&stat_lock); uint64_t n_after_s2 = det.next; mutex_unlock(&stat_lock);
+    tcheck(n_after_s2 == 26, "scheduler ton: stage-2 completion advances det.next to last_index + 1");
+    sched_destroy(&rs);
+
+    // ton-24 cancel safety (s1 backfill rewind + cancelled s2 head blocking det.next)
+    memset(&det, 0, sizeof det);
+    det.enabled = 1; det.s1_next = 20; det.cursor = 20;
+    det.backfill_base = 0; det.backfill_end = 20;
+    det.has_end = 1; det.end = 40; total_done = 0;
+    sched_init(&rs, 1, 1, 1, 0, 0);
+    int bsl0 = -1, bsl1 = -1, bbf0 = 0, bbf1 = 0;
+    uint64_t bb0 = 0, bb1 = 0; uint32_t bg0 = 0, bg1 = 0;
+    sched_alloc_ton_s1(&rs, 10, &bsl0, &bb0, &bg0, &bbf0);
+    sched_alloc_ton_s1(&rs, 10, &bsl1, &bb1, &bg1, &bbf1);
+    sched_complete_ton_s1(&rs, bsl1, NULL, 0);
+    sched_cancel_ton_s1(&rs, bsl0);
+    mutex_lock(&stat_lock); uint64_t bf_after_cancel = det.backfill_base; mutex_unlock(&stat_lock);
+    tcheck(bf_after_cancel == 20, "scheduler ton: cancel does not rewind backfill_base past completed later span");
+    sched_destroy(&rs);
+
+    memset(&det, 0, sizeof det);
+    det.enabled = 1; det.has_end = 1; det.end = 20; total_done = 0;
+    sched_init(&rs, 1, 1, 1, 0, 0);
+    int ts1_slot = -1, cbf = 0; uint64_t cb = 0; uint32_t cg = 0;
+    sched_alloc_ton_s1(&rs, 20, &ts1_slot, &cb, &cg, &cbf);
+    TonCand *cs = calloc(2, sizeof(TonCand)); cs[0].index = 3; cs[1].index = 12;
+    sched_complete_ton_s1(&rs, ts1_slot, cs, 2);
+    int sc0 = -1, sc1 = -1; TonCand *so0 = NULL, *so1 = NULL; uint32_t sn0 = 0, sn1 = 0;
+    int a0 = sched_alloc_ton_s2(&rs, 1, 1, 1, &sc0, &so0, &sn0);
+    int a1 = sched_alloc_ton_s2(&rs, 1, 1, 1, &sc1, &so1, &sn1);
+    sched_cancel_ton_s2(&rs, sc0);
+    sched_complete_ton_s2(&rs, sc1, sn1);
+    free(so0); free(so1);
+    mutex_lock(&stat_lock); uint64_t s2_cancel_next = det.next; mutex_unlock(&stat_lock);
+    tcheck(a0 > 0 && a1 > 0 && s2_cancel_next == 0,
+           "scheduler ton: cancelled s2 head blocks det.next");
+    sched_destroy(&rs);
+
+    // ton-24 exhaustion with 0 survivors advances det.next == det.end
+    memset(&det, 0, sizeof det);
+    det.enabled = 1; det.has_end = 1; det.end = 50; total_done = 0;
+    sched_init(&rs, 1, 1, 1, 0, 0);
+    int zs = -1, zbf = 0; uint64_t zb = 0; uint32_t zg = 0;
+    sched_alloc_ton_s1(&rs, 50, &zs, &zb, &zg, &zbf);
+    sched_complete_ton_s1(&rs, zs, NULL, 0);
+    int zex = sched_ton_check_exhausted(&rs);
+    mutex_lock(&stat_lock); uint64_t znext = det.next; mutex_unlock(&stat_lock);
+    tcheck(zex == 1 && znext == 50, "scheduler ton: 0-survivor exhaustion advances det.next to det.end");
+    sched_destroy(&rs);
+
+    // Ring wraparound across SCHED_RING_CAP (max_lag = 0)
+    memset(&det, 0, sizeof det);
+    det.enabled = 1; det.has_end = 1; det.end = (uint64_t)(SCHED_RING_CAP + 40); total_done = 0;
+    sched_init(&rs, 0, 1, 1, 0, 0);
+    int wrap_ok = 1;
+    for (int i = 0; i < SCHED_RING_CAP + 40; i++) {
+        int ws = -1; uint64_t wb = 0; uint32_t wg = 0;
+        if (!sched_alloc_bip(&rs, 1, &ws, &wb, &wg)) { wrap_ok = 0; break; }
+        sched_complete_bip(&rs, ws, wg);
+    }
+    mutex_lock(&stat_lock); uint64_t wnext = det.next; mutex_unlock(&stat_lock);
+    tcheck(wrap_ok && wnext == (uint64_t)(SCHED_RING_CAP + 40),
+           "scheduler bip: ring wraps cleanly past SCHED_RING_CAP");
+    sched_destroy(&rs);
+
+    // HostPool edge cases: nt > nthreads+1, nt == 1, low_priority = 1
+    {
+        HostPool *lhp = hostpool_create(3, 1);
+        int edge_hits[16];
+        memset(edge_hits, 0, sizeof edge_hits);
+        hostpool_run(lhp, 32, hp_test_slice, edge_hits); // > nthreads+1
+        hostpool_run(lhp, 1, hp_test_slice, edge_hits);  // inline single slice
+        int edge_ok = lhp != NULL;
+        for (int i = 0; i < 16; i++) if (edge_hits[i] != 2) edge_ok = 0;
+        tcheck(edge_ok, "hostpool: low_priority pool handles nt > nthreads+1 and nt == 1");
+        hostpool_destroy(lhp);
+    }
+
+    // Multi-threaded ton-24 stress test (s1 + backfill + s2 + FIFO merge + exhausted)
+    {
+        memset(&det, 0, sizeof det);
+        det.enabled = 1; det.s1_next = 40; det.cursor = 40;
+        det.backfill_base = 0; det.backfill_end = 40;
+        det.has_end = 1; det.end = 400; total_done = 0;
+        sched_init(&rs, 1, 1, 1, 100, 0);
+        TonStressArg ta0 = {&rs, 1, 0}; // GPU
+        TonStressArg ta1 = {&rs, 0, 0}; // CPU (stage 1 only)
+        thread_t tt0, tt1;
+        int ts0 = thread_start(&tt0, ton_stress_fn, &ta0, 0);
+        int ts1 = thread_start(&tt1, ton_stress_fn, &ta1, 1);
+        if (ts0 == 0) thread_join(&tt0);
+        if (ts1 == 0) thread_join(&tt1);
+        mutex_lock(&stat_lock);
+        uint64_t tn = det.next, ts1n = det.s1_next;
+        double td = total_done;
+        mutex_unlock(&stat_lock);
+        uint32_t expected_surv = ta0.surv_count + ta1.surv_count;
+        tcheck(ts0 == 0 && ts1 == 0 && tn == 400 && ts1n == 400 &&
+               (uint32_t)td == expected_surv && sched_ton_fifo_len(&rs) == 0,
+               "scheduler ton stress: heterogeneous s1+backfill+s2 drains cleanly with exact survivor count");
+        sched_destroy(&rs);
+    }
+
+    const uint64_t STRESS_N = 1000;
+    uint8_t *seen = calloc((size_t)STRESS_N, 1);
+    memset(&det, 0, sizeof det);
+    det.enabled = 1; det.has_end = 1; det.end = STRESS_N;
+    total_done = 0;
+    sched_init(&rs, 0, 1, 1, 120, 0);
+    SchedStressArg sa0 = {&rs, 0, seen, 0, 0};
+    SchedStressArg sa1 = {&rs, 1, seen, 0, 0};
+    thread_t st0, st1;
+    int ss0 = thread_start(&st0, sched_stress_fn, &sa0, 0);
+    int ss1 = thread_start(&st1, sched_stress_fn, &sa1, 0);
+    if (ss0 == 0) thread_join(&st0);
+    if (ss1 == 0) thread_join(&st1);
+    int all_seen = 1;
+    for (uint64_t i = 0; i < STRESS_N; i++) if (!seen[i]) { all_seen = 0; break; }
+    mutex_lock(&stat_lock);
+    uint64_t final_next = det.next;
+    double final_done = total_done;
+    mutex_unlock(&stat_lock);
+    tcheck(ss0 == 0 && ss1 == 0 && all_seen && !sa0.dup && !sa1.dup &&
+           final_next == STRESS_N && (uint64_t)final_done == STRESS_N &&
+           sa0.count + sa1.count == STRESS_N,
+           "scheduler stress: 2 heterogeneous workers cover [0,1000) with zero gaps or duplicates");
+    sched_destroy(&rs);
+    free(seen);
+
+    det = saved_det;
+    total_done = saved_total;
+
+    printf("PR 2.2 scheduler/pool self-test %s: %d failure(s)\n", fails ? "FAILED" : "passed", fails);
+
+    // EN: PR 3.1 unit tests: hwprobe PCI ID parsing, vendor mapping, missing_deps[] rules.
+    // RU: Unit-тесты PR 3.1: разбор PCI ID, имена вендоров, правила missing_deps[].
+    int pr31_before = fails;
+    {
+        uint32_t vid = 0, did = 0;
+        tcheck(hwprobe_parse_win_pci_id("PCI\\VEN_10DE&DEV_2705&SUBSYS_00000000&REV_A1\\4&1234", &vid, &did) == 1 &&
+               vid == 0x10DEu && did == 0x2705u,
+               "hwprobe: parses uppercase Windows PCI VEN/DEV");
+        tcheck(hwprobe_parse_win_pci_id("pci\\ven_1002&dev_164e", &vid, &did) == 1 &&
+               vid == 0x1002u && did == 0x164Eu,
+               "hwprobe: parses lowercase Windows PCI VEN/DEV");
+        tcheck(hwprobe_parse_win_pci_id("ROOT\\BASICDISPLAY\\0000", &vid, &did) == 0,
+               "hwprobe: rejects non-PCI DeviceID");
+        tcheck(hwprobe_parse_win_pci_id("USB\\VID_1234&PID_5678&VEN_10DE&DEV_2705", &vid, &did) == 0,
+               "hwprobe: rejects non-PCI prefix with embedded VEN/DEV");
+        tcheck(hwprobe_parse_win_pci_id("PCI\\FOOVEN_10DE&DEV_2705", &vid, &did) == 0,
+               "hwprobe: rejects missing delimiter before VEN_");
+        tcheck(hwprobe_parse_win_pci_id("PCI\\VEN_10DE&DEV_27051", &vid, &did) == 0,
+               "hwprobe: rejects 5-digit DEV_ token");
+        tcheck(hwprobe_parse_win_pci_id("PCI\\VEN_10GG&DEV_2705", &vid, &did) == 0,
+               "hwprobe: rejects invalid hex digits");
+        tcheck(strcmp(hwprobe_vendor_name(0x10DEu), "nvidia") == 0 &&
+               strcmp(hwprobe_vendor_name(0x1002u), "amd") == 0 &&
+               strcmp(hwprobe_vendor_name(0x8086u), "intel") == 0 &&
+               strcmp(hwprobe_vendor_name(0x1414u), "microsoft") == 0 &&
+               strcmp(hwprobe_vendor_name(0x9999u), "unknown") == 0,
+               "hwprobe: vendor name mapping");
+
+        HwMissingDep deps[HWPROBE_MAX_DEPS];
+        HwPciGpu basic = {0x1414u, 0x008Cu, "microsoft", "Microsoft Basic Display Adapter", "", 1};
+        int nd = hwprobe_build_missing_deps(&basic, 1, 0, 0, 0, 0, 0, 0, 1, 0, deps, HWPROBE_MAX_DEPS);
+        tcheck(nd == 1 && strcmp(deps[0].code, "basic_display_adapter") == 0 && !deps[0].url[0],
+               "hwprobe: basic adapter emits basic_display_adapter without hardcoded vendor URL");
+
+        HwPciGpu nv = {0x10DEu, 0x2705u, "nvidia", "RTX", "0000:01:00.0", 0};
+        nd = hwprobe_build_missing_deps(&nv, 1, 0, 0, 0, 0, 0, 0, 0, 1, deps, HWPROBE_MAX_DEPS);
+        int has_w5 = 0, has_nv_miss = 0;
+        for (int i = 0; i < nd; i++) {
+            if (strcmp(deps[i].code, "w5addr_missing") == 0) has_w5 = 1;
+            if (strcmp(deps[i].code, "cuda_driver_missing") == 0 &&
+                strcmp(deps[i].severity, "warn") == 0 && !deps[i].pkg_apt[0]) has_nv_miss = 1;
+        }
+        tcheck(has_w5 && has_nv_miss,
+               "hwprobe: NVIDIA missing CUDA + missing w5addr emit expected recs without apt pkg");
+
+        nd = hwprobe_build_missing_deps(&nv, 1, 0, 0, 1, 0, 1, 0, 1, 1, deps, HWPROBE_MAX_DEPS);
+        tcheck(nd == 1 && strcmp(deps[0].code, "cuda_driver_missing") == 0 &&
+               strcmp(deps[0].severity, "info") == 0,
+               "hwprobe: NVIDIA with OpenCL available downgrades cuda_driver_missing to info");
+
+        HwPciGpu amd_intel[2] = {
+            {0x1002u, 0x164Eu, "amd", "Radeon", "0000:0a:00.0", 0},
+            {0x8086u, 0x56A0u, "intel", "Arc", "0000:0b:00.0", 0},
+        };
+        nd = hwprobe_build_missing_deps(amd_intel, 2, 0, 0, 0, 0, 0, 1, 1, 1, deps, HWPROBE_MAX_DEPS);
+        tcheck(nd == 1 && strcmp(deps[0].code, "dri_permission_denied") == 0,
+               "hwprobe: dri_eacces suppresses redundant ICD missing warnings");
+
+        nd = hwprobe_build_missing_deps(amd_intel, 2, 0, 0, 0, 0, 0, 0, 1, 1, deps, HWPROBE_MAX_DEPS);
+        int has_loader = 0, has_amd = 0, has_intel = 0;
+        for (int i = 0; i < nd; i++) {
+            if (strcmp(deps[i].code, "opencl_icd_loader_missing") == 0 && deps[i].pkg_apt[0]) has_loader = 1;
+            if (strcmp(deps[i].code, "amd_opencl_icd_missing") == 0 && deps[i].pkg_apt[0]) has_amd = 1;
+            if (strcmp(deps[i].code, "intel_opencl_icd_missing") == 0 && deps[i].pkg_apt[0]) has_intel = 1;
+        }
+        tcheck(has_loader && has_amd && has_intel,
+               "hwprobe: Linux AMD+Intel missing ICD emits distro packages");
+
+        nd = hwprobe_build_missing_deps(amd_intel, 2, 0, 0, 0, 0, 0, 0, 1, 0, deps, HWPROBE_MAX_DEPS);
+        int any_linux_pkg = 0;
+        for (int i = 0; i < nd; i++) {
+            if (deps[i].pkg_apt[0] || deps[i].pkg_dnf[0] || deps[i].pkg_pacman[0] || deps[i].pkg_zypper[0])
+                any_linux_pkg = 1;
+        }
+        tcheck(!any_linux_pkg, "hwprobe: Windows omits Linux distro package names");
+
+        nd = hwprobe_build_missing_deps(&nv, 1, 0, 1, 0, 1, 1, 0, 1, 1, deps, HWPROBE_MAX_DEPS);
+        int has_cc = 0, has_oc = 0;
+        for (int i = 0; i < nd; i++) {
+            if (strcmp(deps[i].code, "cuda_driver_crashed") == 0 &&
+                strstr(deps[i].summary, "CPU fallback") != NULL) has_cc = 1;
+            if (strcmp(deps[i].code, "opencl_driver_crashed") == 0) has_oc = 1;
+        }
+        tcheck(has_cc && has_oc, "hwprobe: crashed probes emit accurate fallback summaries");
+
+        // Hybrid NVIDIA + AMD system: working NVIDIA OpenCL must not suppress missing AMD ICD.
+        HwPciGpu hybrid[2] = {
+            {0x10DEu, 0x2705u, "nvidia", "RTX", "0000:01:00.0", 0},
+            {0x1002u, 0x164Eu, "amd", "Radeon", "0000:0a:00.0", 0},
+        };
+        nd = hwprobe_build_missing_deps_ex(hybrid, 2, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 1, deps, HWPROBE_MAX_DEPS);
+        int hybrid_amd = 0;
+        for (int i = 0; i < nd; i++)
+            if (strcmp(deps[i].code, "amd_opencl_icd_missing") == 0) hybrid_amd = 1;
+        tcheck(hybrid_amd == 1, "hwprobe: working NVIDIA OpenCL does not suppress missing AMD ICD on hybrid GPU");
+    }
+
+    printf("PR 3.1 hwprobe self-test %s: %d failure(s)\n", (fails - pr31_before) ? "FAILED" : "passed", fails - pr31_before);
     return fails ? 1 : 0;
 }
