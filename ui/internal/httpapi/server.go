@@ -410,6 +410,10 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON: " + err.Error()})
 		return
 	}
+	if err := s.validateMultiDeviceBackend(r, spec.Devices, spec.Backend); err != nil {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	v, err := s.supervisor.Start(spec)
 	if err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "view": v})
@@ -513,6 +517,133 @@ type patternEstimate struct {
 	Profile         *config.BenchProfile `json:"profile,omitempty"`
 }
 
+// resolveDeviceForBackend finds the device metadata entry matching C's device/backend
+// selection rules (including auto-remapping device 0 to Host CPU when backend == "cpu").
+// Runtime version and driver version are only attached when effBackend matches the device's
+// primary backend so a dual-backend GPU never attaches CUDA metadata to an OpenCL profile.
+func resolveDeviceForBackend(devs []search.DeviceInfo, reqDevice int, reqBackend string) (name, version, driver, effBackend string) {
+	effBackend = reqBackend
+	var matched *search.DeviceInfo
+	if reqBackend == "cpu" && reqDevice == 0 && len(devs) > 0 && devs[0].Type != "cpu" {
+		for i := range devs {
+			if devs[i].Type == "cpu" {
+				matched = &devs[i]
+				break
+			}
+		}
+	}
+	if matched == nil {
+		for i := range devs {
+			if devs[i].Index == reqDevice {
+				matched = &devs[i]
+				break
+			}
+		}
+	}
+	if matched == nil {
+		return "", "", "", effBackend
+	}
+	name = matched.Name
+	if effBackend == "" || effBackend == "auto" {
+		effBackend = matched.Backend
+	}
+	if effBackend == matched.Backend {
+		version = matched.Version
+		driver = matched.DriverVer
+	}
+	return name, version, driver, effBackend
+}
+
+// validateDevicesBackend enforces the unified multi-device contract (matching C main.c):
+// when selecting >1 devices with an explicit backend (not empty / "auto"), every selected
+// device must support that backend; heterogeneous selections (e.g. GPU + CPU) require "auto".
+func validateDevicesBackend(devs []search.DeviceInfo, selDevs []int, reqBackend string) error {
+	be := strings.ToLower(strings.TrimSpace(reqBackend))
+	if len(selDevs) <= 1 || be == "" || be == "auto" {
+		return nil
+	}
+	for _, idx := range selDevs {
+		var matched *search.DeviceInfo
+		for i := range devs {
+			if devs[i].Index == idx {
+				matched = &devs[i]
+				break
+			}
+		}
+		if matched == nil {
+			return fmt.Errorf("selected device %d was not found in available devices", idx)
+		}
+		supported := false
+		if len(matched.Backends) > 0 {
+			for _, b := range matched.Backends {
+				if strings.EqualFold(b, be) {
+					supported = true
+					break
+				}
+			}
+		} else if matched.Backend != "" && strings.EqualFold(matched.Backend, be) {
+			supported = true
+		}
+		if !supported {
+			return fmt.Errorf("backend %q is not supported by device %d (%s); select auto backend for mixed devices",
+				be, matched.Index, matched.Name)
+		}
+	}
+	return nil
+}
+
+func (s *Server) validateMultiDeviceBackend(r *http.Request, selDevs []int, reqBackend string) error {
+	be := strings.ToLower(strings.TrimSpace(reqBackend))
+	if len(selDevs) <= 1 || be == "" || be == "auto" || s.client == nil {
+		return nil
+	}
+	resp, err := s.getDevicesCached(r, false)
+	if err != nil || resp == nil {
+		return nil
+	}
+	return validateDevicesBackend(resp.Devices, selDevs, be)
+}
+
+// resolveDeviceExact looks up a device strictly by its index (used in multi-device mode)
+// and chooses reqBackend only when supported by that device, falling back to its primary backend.
+func resolveDeviceExact(devs []search.DeviceInfo, devIdx int, reqBackend string) (name, version, driver, effBackend, devType string) {
+	var matched *search.DeviceInfo
+	for i := range devs {
+		if devs[i].Index == devIdx {
+			matched = &devs[i]
+			break
+		}
+	}
+	if matched == nil {
+		return "", "", "", reqBackend, ""
+	}
+	name = matched.Name
+	devType = matched.Type
+	effBackend = reqBackend
+	if effBackend == "" || effBackend == "auto" {
+		effBackend = matched.Backend
+	} else if len(matched.Backends) > 0 {
+		ok := false
+		for _, b := range matched.Backends {
+			if b == effBackend {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			effBackend = matched.Backend
+		}
+	} else if matched.Backend != "" && effBackend != matched.Backend {
+		effBackend = matched.Backend
+	}
+	if effBackend == matched.Backend {
+		version = matched.Version
+		driver = matched.DriverVer
+	}
+	return name, version, driver, effBackend, devType
+}
+
+// handlePatternInfo continues below.
 func (s *Server) handlePatternInfo(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
@@ -537,35 +668,87 @@ func (s *Server) handlePatternInfo(w http.ResponseWriter, r *http.Request) {
 	est := patternEstimate{Quality: "unknown"}
 	if s.store != nil {
 		if settings, serr := s.store.LoadSettings(); serr == nil && len(settings.BenchProfiles) > 0 {
-			var gpuName, openclVer string
+			var devList []search.DeviceInfo
 			if devs, derr := s.getDevicesCached(r, false); derr == nil {
-				for _, d := range devs.Devices {
-					if d.Index == spec.Device {
-						gpuName = d.Name
-						openclVer = d.Version
-						break
-					}
+				devList = devs.Devices
+			}
+			selDevs := spec.Devices
+			if len(selDevs) == 0 {
+				selDevs = []int{spec.Device}
+			}
+			// Deduplicate device indices while preserving order.
+			seen := make(map[int]bool, len(selDevs))
+			uniqDevs := make([]int, 0, len(selDevs))
+			for _, di := range selDevs {
+				if !seen[di] {
+					seen[di] = true
+					uniqDevs = append(uniqDevs, di)
 				}
 			}
-			if gpuName != "" {
+			var sumRate float64
+			var matchedCount, exactCount, diffPowerCount int
+			var firstProf *config.BenchProfile
+			for _, devIdx := range uniqDevs {
+				var gpuName, openclVer, driverVer, effBackend, devType string
+				if len(uniqDevs) > 1 {
+					gpuName, openclVer, driverVer, effBackend, devType = resolveDeviceExact(devList, devIdx, spec.Backend)
+				} else {
+					gpuName, openclVer, driverVer, effBackend = resolveDeviceForBackend(devList, devIdx, spec.Backend)
+					for _, d := range devList {
+						if d.Name == gpuName && d.Backend == effBackend {
+							devType = d.Type
+							break
+						}
+					}
+				}
+				if gpuName == "" {
+					continue
+				}
+				qThreads := spec.Threads
+				if devType == "cpu" && spec.CPUThreads > 0 {
+					qThreads = spec.CPUThreads
+				}
 				prof, qual := config.MatchBenchProfile(settings.BenchProfiles, config.BenchQuery{
 					GPU:     gpuName,
+					Backend: effBackend,
 					OpenCL:  openclVer,
+					Driver:  driverVer,
 					Mode:    resp.Mode,
 					Form:    resp.Form,
 					Power:   spec.Power,
-					Threads: spec.Threads,
-					Device:  spec.Device,
+					Threads: qThreads,
+					Device:  devIdx,
 					Verify:  spec.Verify,
 				})
-				est.Quality = qual
 				if prof != nil && prof.Rate > 0 {
-					est.Rate = prof.Rate
-					est.Profile = prof
-					if resp.CombinedExpected != nil && *resp.CombinedExpected > 0 {
-						sec := *resp.CombinedExpected / prof.Rate
-						est.ExpectedSeconds = &sec
+					matchedCount++
+					sumRate += prof.Rate
+					if firstProf == nil {
+						firstProf = prof
 					}
+					if qual == "exact" {
+						exactCount++
+					} else if qual == "different_power" {
+						diffPowerCount++
+					}
+				}
+			}
+			if matchedCount > 0 {
+				switch {
+				case len(uniqDevs) > 1 && matchedCount < len(uniqDevs):
+					est.Quality = "partial"
+				case exactCount == len(uniqDevs):
+					est.Quality = "exact"
+				case diffPowerCount == len(uniqDevs):
+					est.Quality = "different_power"
+				default:
+					est.Quality = "rough"
+				}
+				est.Rate = sumRate
+				est.Profile = firstProf
+				if resp.CombinedExpected != nil && *resp.CombinedExpected > 0 {
+					sec := *resp.CombinedExpected / sumRate
+					est.ExpectedSeconds = &sec
 				}
 			}
 		}

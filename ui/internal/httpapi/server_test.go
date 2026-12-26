@@ -873,3 +873,130 @@ func TestQRAndActivateEndpoints(t *testing.T) {
 		t.Fatalf("POST /api/v1/activate traversal: got %d, want 400", rTrav.StatusCode)
 	}
 }
+
+func TestResolveDeviceForBackendDriverVerAndInvalidation(t *testing.T) {
+	devs := []search.DeviceInfo{
+		{
+			Index:     0,
+			Name:      "NVIDIA GeForce RTX 4070 Ti SUPER",
+			Type:      "dgpu",
+			Backend:   "cuda",
+			Backends:  []string{"cuda", "opencl"},
+			Version:   "CUDA 13.1",
+			DriverVer: "CUDA 13.1",
+		},
+		{
+			Index:     1,
+			Name:      "Host CPU",
+			Type:      "cpu",
+			Backend:   "cpu",
+			Backends:  []string{"cpu"},
+			Version:   "CPU AVX-512F (16 threads)",
+			DriverVer: "",
+		},
+	}
+
+	// Auto resolves primary backend and carries its DriverVer.
+	name, ver, drv, eff := resolveDeviceForBackend(devs, 0, "auto")
+	if name != devs[0].Name || eff != "cuda" || ver != "CUDA 13.1" || drv != "CUDA 13.1" {
+		t.Fatalf("auto gpu: got (%q, %q, %q, %q)", name, ver, drv, eff)
+	}
+
+	// Explicit secondary backend on a dual-backend GPU must NOT attach CUDA version/driver_ver.
+	name, ver, drv, eff = resolveDeviceForBackend(devs, 0, "opencl")
+	if name != devs[0].Name || eff != "opencl" || ver != "" || drv != "" {
+		t.Fatalf("opencl on dual-backend gpu: got (%q, %q, %q, %q), want empty version/driver", name, ver, drv, eff)
+	}
+
+	// Explicit cpu without device index remaps to Host CPU.
+	name, ver, drv, eff = resolveDeviceForBackend(devs, 0, "cpu")
+	if name != "Host CPU" || eff != "cpu" || drv != "" || ver != devs[1].Version {
+		t.Fatalf("cpu remap: got (%q, %q, %q, %q)", name, ver, drv, eff)
+	}
+
+	// BenchProfile.Driver change downgrades match quality from exact to rough.
+	store := config.NewStore(t.TempDir())
+	saved, err := store.UpsertBenchProfile(config.BenchProfile{
+		GPU:     devs[0].Name,
+		Backend: "cuda",
+		OpenCL:  "CUDA 13.1",
+		Driver:  "CUDA 13.1",
+		Mode:    "tg-wallet",
+		Form:    "uq",
+		Power:   65,
+		Threads: 16,
+		Device:  0,
+		Verify:  true,
+		Rate:    123456,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Driver != "CUDA 13.1" {
+		t.Fatalf("saved.Driver=%q, want CUDA 13.1", saved.Driver)
+	}
+	if _, q := config.MatchBenchProfile([]config.BenchProfile{saved}, config.BenchQuery{
+		GPU: devs[0].Name, Backend: "cuda", OpenCL: "CUDA 13.1", Driver: "CUDA 13.1",
+		Mode: "tg-wallet", Form: "uq", Power: 65, Threads: 16, Device: 0, Verify: true,
+	}); q != "exact" {
+		t.Fatalf("matching driver quality=%q, want exact", q)
+	}
+	if _, q := config.MatchBenchProfile([]config.BenchProfile{saved}, config.BenchQuery{
+		GPU: devs[0].Name, Backend: "cuda", OpenCL: "CUDA 13.1", Driver: "CUDA 13.2",
+		Mode: "tg-wallet", Form: "uq", Power: 65, Threads: 16, Device: 0, Verify: true,
+	}); q == "exact" {
+		t.Fatalf("changed driver quality=%q, must not be exact", q)
+	}
+}
+
+func TestResolveDeviceExactMixedGpuCpu(t *testing.T) {
+	devs := []search.DeviceInfo{
+		{Index: 0, Name: "RTX", Type: "dgpu", Backend: "cuda", Backends: []string{"cuda", "opencl"}, Version: "CUDA 13.1", DriverVer: "CUDA 13.1"},
+		{Index: 1, Name: "Host CPU", Type: "cpu", Backend: "cpu", Backends: []string{"cpu"}, Version: "CPU AVX-512F (16 threads)"},
+	}
+	// Explicit "cuda" on mixed [0, 1] keeps CUDA for GPU 0 and falls back to "cpu" for Host CPU.
+	n0, v0, d0, b0, t0 := resolveDeviceExact(devs, 0, "cuda")
+	if n0 != "RTX" || b0 != "cuda" || v0 != "CUDA 13.1" || d0 != "CUDA 13.1" || t0 != "dgpu" {
+		t.Fatalf("gpu 0 with cuda: got (%q, %q, %q, %q, %q)", n0, v0, d0, b0, t0)
+	}
+	n1, _, _, b1, t1 := resolveDeviceExact(devs, 1, "cuda")
+	if n1 != "Host CPU" || b1 != "cpu" || t1 != "cpu" {
+		t.Fatalf("cpu 1 with cuda: got (%q, %q, %q)", n1, b1, t1)
+	}
+	// Explicit "cpu" on GPU 0 does NOT remap GPU 0 to Host CPU; falls back to GPU 0's primary backend.
+	n0b, _, _, b0b, t0b := resolveDeviceExact(devs, 0, "cpu")
+	if n0b != "RTX" || b0b != "cuda" || t0b != "dgpu" {
+		t.Fatalf("gpu 0 with cpu: got (%q, %q, %q)", n0b, b0b, t0b)
+	}
+}
+
+func TestValidateDevicesBackend(t *testing.T) {
+	devs := []search.DeviceInfo{
+		{Index: 0, Name: "RTX", Type: "dgpu", Backend: "cuda", Backends: []string{"cuda", "opencl"}},
+		{Index: 1, Name: "Host CPU", Type: "cpu", Backend: "cpu", Backends: []string{"cpu"}},
+		{Index: 2, Name: "AMD GPU", Type: "igpu", Backend: "opencl", Backends: []string{"opencl"}},
+	}
+	// Mixed [0, 1] with auto is allowed.
+	if err := validateDevicesBackend(devs, []int{0, 1}, "auto"); err != nil {
+		t.Fatalf("mixed with auto: unexpected error: %v", err)
+	}
+	if err := validateDevicesBackend(devs, []int{0, 1}, ""); err != nil {
+		t.Fatalf("mixed with empty backend: unexpected error: %v", err)
+	}
+	// Mixed [0, 1] with explicit cuda must fail (Host CPU does not support cuda).
+	if err := validateDevicesBackend(devs, []int{0, 1}, "cuda"); err == nil {
+		t.Fatalf("mixed [0, 1] with cuda: expected error, got nil")
+	}
+	// Homogeneous [0, 2] with opencl is allowed (both support opencl).
+	if err := validateDevicesBackend(devs, []int{0, 2}, "opencl"); err != nil {
+		t.Fatalf("[0, 2] with opencl: unexpected error: %v", err)
+	}
+	// Single device is not blocked by multi-device guard.
+	if err := validateDevicesBackend(devs, []int{0}, "opencl"); err != nil {
+		t.Fatalf("single device with opencl: unexpected error: %v", err)
+	}
+	// Unknown device index in multi-device explicit backend must fail.
+	if err := validateDevicesBackend(devs, []int{0, 99}, "cuda"); err == nil {
+		t.Fatalf("unknown device index 99: expected error, got nil")
+	}
+}

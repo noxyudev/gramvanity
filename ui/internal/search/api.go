@@ -65,6 +65,21 @@ func (c *Client) ListDevices(ctx context.Context) (*DevicesResponse, error) {
 	return &resp, nil
 }
 
+// ProbeEnv runs --probe-env --json (no GPU lock, no files written, zero secrets).
+func (c *Client) ProbeEnv(ctx context.Context) (*ProbeEnvResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, err := c.runJSON(ctx, BuildProbeEnvArgs())
+	if err != nil {
+		return nil, err
+	}
+	var resp ProbeEnvResponse
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return nil, fmt.Errorf("decode probe-env: %w", err)
+	}
+	return &resp, nil
+}
+
 // CheckpointInfo runs --checkpoint-info FILE --json (CPU-only).
 func (c *Client) CheckpointInfo(ctx context.Context, path string) (*CheckpointInfoResponse, error) {
 	args, err := BuildCheckpointInfoArgs(path)
@@ -130,7 +145,12 @@ func (c *Client) SelftestDet(ctx context.Context) (string, error) {
 
 // RunBench runs --bench without --status or --control and returns combined output.
 func (c *Client) RunBench(ctx context.Context, mode, form, net string, sec, power, threads, device int) (string, error) {
-	args, err := BuildBenchArgs(mode, form, net, sec, power, threads, device)
+	return c.RunBenchWithBackend(ctx, mode, form, net, sec, power, threads, device, "")
+}
+
+// RunBenchWithBackend runs --bench with an optional backend selector.
+func (c *Client) RunBenchWithBackend(ctx context.Context, mode, form, net string, sec, power, threads, device int, backend string) (string, error) {
+	args, err := BuildBenchArgsWithBackend(mode, form, net, sec, power, threads, device, backend)
 	if err != nil {
 		return "", err
 	}

@@ -22,6 +22,7 @@ import (
 type BenchProfile struct {
 	Key        string  `json:"key"`
 	GPU        string  `json:"gpu"`
+	Backend    string  `json:"backend,omitempty"`
 	Driver     string  `json:"driver,omitempty"`
 	OpenCL     string  `json:"opencl,omitempty"`
 	Mode       string  `json:"mode"`
@@ -37,6 +38,7 @@ type BenchProfile struct {
 // BenchQuery specifies the parameters to match against saved benchmark profiles.
 type BenchQuery struct {
 	GPU     string
+	Backend string
 	Driver  string
 	OpenCL  string
 	Mode    string
@@ -47,10 +49,21 @@ type BenchQuery struct {
 	Verify  bool
 }
 
+func normalizeProfileBackend(b string) string {
+	b = strings.TrimSpace(strings.ToLower(b))
+	if b == "" {
+		return "opencl"
+	}
+	return b
+}
+
 // ProfileKey builds the canonical benchmark profile key per plan section 10.4.
+// Empty backends (legacy profiles saved before multi-backend support) normalize to "opencl"
+// so CUDA and OpenCL measurements on the same physical card never mix.
 func ProfileKey(q BenchQuery) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%s|p%d|t%d|d%d|v%t",
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|p%d|t%d|d%d|v%t",
 		strings.TrimSpace(q.GPU),
+		normalizeProfileBackend(q.Backend),
 		strings.TrimSpace(q.Driver),
 		strings.TrimSpace(q.OpenCL),
 		q.Mode,
@@ -65,6 +78,7 @@ func ProfileKey(q BenchQuery) string {
 func profileCanonicalKey(p BenchProfile) string {
 	return ProfileKey(BenchQuery{
 		GPU:     p.GPU,
+		Backend: p.Backend,
 		Driver:  p.Driver,
 		OpenCL:  p.OpenCL,
 		Mode:    p.Mode,
@@ -109,7 +123,9 @@ func MatchBenchProfile(profiles []BenchProfile, q BenchQuery) (*BenchProfile, st
 		if !isValidRate(p.Rate) {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(p.GPU), qGPU) && p.Mode == q.Mode {
+		if strings.EqualFold(strings.TrimSpace(p.GPU), qGPU) &&
+			normalizeProfileBackend(p.Backend) == normalizeProfileBackend(q.Backend) &&
+			p.Mode == q.Mode {
 			if p.Form == q.Form && p.Power != q.Power && diffPower == nil {
 				cp := p
 				cp.Key = profileCanonicalKey(p)
@@ -142,6 +158,9 @@ type Settings struct {
 	DefaultPower         int            `json:"default_power"`
 	DefaultThreads       int            `json:"default_threads"`
 	DefaultDevice        int            `json:"default_device"`
+	DefaultDevices       []string       `json:"default_devices,omitempty"` // stable device_key list for multi-device
+	DefaultCPUThreads    int            `json:"default_cpu_threads,omitempty"`
+	DefaultBackend       string         `json:"default_backend,omitempty"` // "auto" | "cuda" | "opencl" | "cpu"
 	DefaultVerify        bool           `json:"default_verify"`
 	NotificationsEnabled bool           `json:"notifications_enabled"`
 	SoundEnabled         bool           `json:"sound_enabled"` // default false per plan 11.1
@@ -161,6 +180,7 @@ func DefaultSettings() Settings {
 		DefaultPower:         65,
 		DefaultThreads:       0,
 		DefaultDevice:        0,
+		DefaultBackend:       "auto",
 		DefaultVerify:        true,
 		NotificationsEnabled: false,
 		SoundEnabled:         false,
@@ -197,7 +217,7 @@ func (s *Settings) Validate() error {
 	if s.DefaultForm == "" {
 		s.DefaultForm = "uq"
 	}
-	if s.DefaultForm != "uq" && s.DefaultForm != "eq" {
+	if s.DefaultForm != "uq" && s.DefaultForm != "eq" && s.DefaultForm != "both" {
 		return fmt.Errorf("unsupported default_form: %q", s.DefaultForm)
 	}
 	if s.DefaultNet == "" {
@@ -218,6 +238,32 @@ func (s *Settings) Validate() error {
 	if s.DefaultDevice < 0 || s.DefaultDevice > 64 {
 		return fmt.Errorf("default_device out of range: %d", s.DefaultDevice)
 	}
+	if s.DefaultCPUThreads < 0 || s.DefaultCPUThreads > 1024 {
+		return fmt.Errorf("default_cpu_threads out of range: %d", s.DefaultCPUThreads)
+	}
+	if len(s.DefaultDevices) > 0 {
+		seen := make(map[string]bool, len(s.DefaultDevices))
+		cleaned := make([]string, 0, len(s.DefaultDevices))
+		for _, k := range s.DefaultDevices {
+			k = strings.TrimSpace(k)
+			if k == "" || !lock.IsASCII(k) {
+				return fmt.Errorf("invalid default_devices key: %q", k)
+			}
+			if !seen[k] {
+				seen[k] = true
+				cleaned = append(cleaned, k)
+			}
+		}
+		s.DefaultDevices = cleaned
+	}
+	if s.DefaultBackend == "" {
+		s.DefaultBackend = "auto"
+	}
+	switch s.DefaultBackend {
+	case "auto", "cuda", "opencl", "cpu":
+	default:
+		return fmt.Errorf("unsupported default_backend: %q", s.DefaultBackend)
+	}
 	if s.BenchProfiles == nil {
 		s.BenchProfiles = []BenchProfile{}
 	}
@@ -235,12 +281,13 @@ func (s *Settings) Validate() error {
 		if p.Form == "" {
 			p.Form = "uq"
 		}
-		if p.Form != "uq" && p.Form != "eq" {
+		if p.Form != "uq" && p.Form != "eq" && p.Form != "both" {
 			return fmt.Errorf("bench_profiles[%d]: unsupported form %q", i, p.Form)
 		}
 		if p.Power < 1 || p.Power > 100 {
 			return fmt.Errorf("bench_profiles[%d]: power out of range: %d", i, p.Power)
 		}
+		p.Backend = normalizeProfileBackend(p.Backend)
 		if !isValidRate(p.Rate) {
 			return fmt.Errorf("bench_profiles[%d]: rate must be finite and positive", i)
 		}
@@ -321,6 +368,7 @@ func (st *Store) UpsertBenchProfile(p BenchProfile) (BenchProfile, error) {
 	if p.Form == "" {
 		p.Form = "uq"
 	}
+	p.Backend = normalizeProfileBackend(p.Backend)
 	if p.Power < 1 || p.Power > 100 {
 		return BenchProfile{}, fmt.Errorf("invalid benchmark profile power: %d", p.Power)
 	}

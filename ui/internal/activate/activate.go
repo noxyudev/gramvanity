@@ -90,7 +90,7 @@ func Run(ctx context.Context, searchClient *search.Client, verifierBin string, r
 		args = append(args, "--send")
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	runCtx, cancel := context.WithTimeout(ctx, actionTimeout(action))
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, verifierBin, args...)
@@ -115,4 +115,14 @@ func Run(ctx context.Context, searchClient *search.Client, verifierBin string, r
 		res.Error = strings.ReplaceAll(runErr.Error(), phrase, "[REDACTED]")
 	}
 	return res, nil
+}
+
+// actionTimeout returns the execution budget for w5addr activate:
+// --send polls on-chain confirmation for up to ~3 minutes in verify-go/tgactivate.go,
+// so 240s avoids premature SIGKILL/context-deadline cancellation mid-broadcast.
+func actionTimeout(action string) time.Duration {
+	if action == "send" {
+		return 240 * time.Second
+	}
+	return 45 * time.Second
 }

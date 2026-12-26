@@ -34,6 +34,22 @@ type StatusHit struct {
 	TS                 string   `json:"ts"`
 }
 
+// StatusDevice is one entry of status.json devices[] (additive multi-device telemetry).
+// Never contains a phrase or search key.
+type StatusDevice struct {
+	Index     int     `json:"index"`
+	DeviceKey string  `json:"device_key"`
+	Type      string  `json:"type"`
+	Backend   string  `json:"backend"`
+	Name      string  `json:"name"`
+	Runtime   string  `json:"runtime"`
+	Power     int     `json:"power"`
+	Rate      float64 `json:"rate"`
+	Phrases   string  `json:"phrases"`
+	BatchN    uint32  `json:"batch_n"`
+	State     string  `json:"state"`
+}
+
 // Status is the tolerant decoder for C's status.json v1 contract (docs/ui.md section 3).
 // Unknown fields are ignored by encoding/json so additive v1 fields remain forward-compatible.
 type Status struct {
@@ -53,6 +69,8 @@ type Status struct {
 	Device           int            `json:"device"`
 	GPU              string         `json:"gpu"`
 	OpenCL           string         `json:"opencl"`
+	Backend          string         `json:"backend,omitempty"`
+	Devices          []StatusDevice `json:"devices,omitempty"`
 	Verify           bool           `json:"verify"`
 	Phrases          string         `json:"phrases"`
 	Rate             float64        `json:"rate"`
@@ -102,21 +120,34 @@ func ReadStatusFile(path string) (*Status, error) {
 	return ParseStatus(b)
 }
 
+// RunLockDevice is one entry of <job>/run.lock devices[] (additive multi-device metadata).
+type RunLockDevice struct {
+	Index     int    `json:"index"`
+	DeviceKey string `json:"device_key"`
+	Type      string `json:"type"`
+	Backend   string `json:"backend"`
+	Name      string `json:"name"`
+	Runtime   string `json:"runtime"`
+}
+
 // RunLock is the diagnostic <job>/run.lock snapshot written by C (docs/ui.md section 2).
 type RunLock struct {
-	V         int     `json:"v"`
-	PID       int     `json:"pid"`
-	ProcStart string  `json:"proc_start"`
-	Run       string  `json:"run"`
-	Started   float64 `json:"started"`
-	Mode      string  `json:"mode"`
-	Form      string  `json:"form"`
-	Net       string  `json:"net"`
-	Device    int     `json:"device"`
-	DeviceKey string  `json:"device_key"`
-	GPU       string  `json:"gpu"`
-	JobDir    string  `json:"job_dir"`
-	Control   *string `json:"control"`
+	V         int             `json:"v"`
+	PID       int             `json:"pid"`
+	ProcStart string          `json:"proc_start"`
+	Run       string          `json:"run"`
+	Started   float64         `json:"started"`
+	Mode      string          `json:"mode"`
+	Form      string          `json:"form"`
+	Net       string          `json:"net"`
+	Device    int             `json:"device"`
+	DeviceKey string          `json:"device_key"`
+	GPU       string          `json:"gpu"`
+	Backend   string          `json:"backend,omitempty"`
+	Runtime   string          `json:"runtime,omitempty"`
+	Devices   []RunLockDevice `json:"devices,omitempty"`
+	JobDir    string          `json:"job_dir"`
+	Control   *string         `json:"control"`
 }
 
 // ReadRunLock reads and decodes <job>/run.lock without blocking atomic replacement.
@@ -159,20 +190,37 @@ type PatternInfoResponse struct {
 	CombinedExpected *float64            `json:"combined_expected"`
 }
 
+// ProbeStatus summarizes an isolated backend probe in --list-devices --json.
+type ProbeStatus struct {
+	Available   bool   `json:"available"`
+	Crashed     bool   `json:"crashed"`
+	Error       string `json:"error,omitempty"`
+	DeviceCount int    `json:"device_count"`
+}
+
 // DeviceInfo is one entry returned by --list-devices --json.
 type DeviceInfo struct {
-	Index        int    `json:"index"`
-	Name         string `json:"name"`
-	Version      string `json:"version"`
-	ComputeUnits uint32 `json:"compute_units"`
-	DeviceKey    string `json:"device_key"`
-	LockFile     string `json:"lock_file"`
+	Index            int      `json:"index"`
+	Name             string   `json:"name"`
+	Version          string   `json:"version"`
+	DriverVer        string   `json:"driver_ver,omitempty"`
+	ComputeUnits     uint32   `json:"compute_units"`
+	DeviceKey        string   `json:"device_key"`
+	LockFile         string   `json:"lock_file"`
+	Type             string   `json:"type,omitempty"`
+	Backend          string   `json:"backend,omitempty"`
+	Backends         []string `json:"backends,omitempty"`
+	VendorID         uint32   `json:"vendor_id,omitempty"`
+	GlobalMem        uint64   `json:"global_mem,omitempty"`
+	RecommendedScore int      `json:"recommended_score,omitempty"`
+	Warning          string   `json:"warning,omitempty"`
 }
 
 // DevicesResponse is the JSON response from --list-devices --json.
 type DevicesResponse struct {
-	V       int          `json:"v"`
-	Devices []DeviceInfo `json:"devices"`
+	V       int                    `json:"v"`
+	Devices []DeviceInfo           `json:"devices"`
+	Probes  map[string]ProbeStatus `json:"probes,omitempty"`
 }
 
 // CheckpointPattern is one pattern entry in --checkpoint-info --json.
@@ -224,4 +272,60 @@ type RevealResponse struct {
 	UQ     string  `json:"uq"`
 	EQ     string  `json:"eq"`
 	Net    string  `json:"net"`
+}
+
+// ProbeEnvCPU summarizes CPU threads and SIMD capability from --probe-env --json.
+type ProbeEnvCPU struct {
+	Cores    int    `json:"cores"`
+	BestSIMD string `json:"best_simd"`
+	SIMDMask uint32 `json:"simd_mask"`
+}
+
+// ProbeEnvPCIGPU is one PCI display adapter detected directly via OS APIs.
+type ProbeEnvPCIGPU struct {
+	VendorID     uint32 `json:"vendor_id"`
+	DeviceID     uint32 `json:"device_id"`
+	Vendor       string `json:"vendor"`
+	Name         string `json:"name"`
+	Slot         string `json:"slot"`
+	BasicAdapter bool   `json:"basic_adapter"`
+}
+
+// ProbeEnvW5Addr reports verifier binary presence.
+type ProbeEnvW5Addr struct {
+	OK   bool   `json:"ok"`
+	Path string `json:"path"`
+}
+
+// ProbeEnvPackages lists distro-specific user-space package hints for one missing dep.
+type ProbeEnvPackages struct {
+	Apt    string `json:"apt"`
+	Dnf    string `json:"dnf"`
+	Pacman string `json:"pacman"`
+	Zypper string `json:"zypper"`
+}
+
+// ProbeEnvMissingDep is one structured recommendation from --probe-env --json.
+type ProbeEnvMissingDep struct {
+	Code     string           `json:"code"`
+	Severity string           `json:"severity"`
+	Packages ProbeEnvPackages `json:"packages"`
+	URL      string           `json:"url"`
+	Command  string           `json:"command"`
+	Summary  string           `json:"summary"`
+}
+
+// ProbeEnvResponse is the redacted JSON response from --probe-env --json.
+type ProbeEnvResponse struct {
+	V                   int                    `json:"v"`
+	OS                  string                 `json:"os"`
+	CPU                 ProbeEnvCPU            `json:"cpu"`
+	PCIGPUs             []ProbeEnvPCIGPU       `json:"pci_gpus"`
+	ICDCount            int                    `json:"icd_count"`
+	DRIPermissionDenied bool                   `json:"dri_permission_denied"`
+	W5Addr              ProbeEnvW5Addr         `json:"w5addr"`
+	Probes              map[string]ProbeStatus `json:"probes"`
+	DeviceCount         int                    `json:"device_count"`
+	Devices             []DeviceInfo           `json:"devices,omitempty"`
+	MissingDeps         []ProbeEnvMissingDep   `json:"missing_deps"`
 }

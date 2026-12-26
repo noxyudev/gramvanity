@@ -301,3 +301,111 @@ func TestUtilityArgBuildersNeverEmitDeriveOrStatusOnBench(t *testing.T) {
 		}
 	}
 }
+
+func TestFormBothArgs(t *testing.T) {
+	sa, err := BuildSearchArgs(SearchSpec{
+		Mode: "tg-wallet", Form: "both", Net: "mainnet", Power: 65, Device: 0, Verify: true,
+		Targets: []TargetSpec{{Label: "H", Suffixes: []string{"HELLO"}}},
+	})
+	if err != nil {
+		t.Fatalf("BuildSearchArgs(both): %v", err)
+	}
+	if !slices.Contains(sa, "both") {
+		t.Fatalf("expected --form both in search args: %v", sa)
+	}
+	pi, err := BuildPatternInfoArgs(SearchSpec{
+		Mode: "tg-wallet", Form: "both", Net: "mainnet", Power: 65,
+		Targets: []TargetSpec{{Label: "H", Suffixes: []string{"HELLO"}}},
+	})
+	if err != nil {
+		t.Fatalf("BuildPatternInfoArgs(both): %v", err)
+	}
+	if !slices.Contains(pi, "both") {
+		t.Fatalf("expected --form both in pattern-info args: %v", pi)
+	}
+	bench, err := BuildBenchArgs("tg-wallet", "both", "mainnet", 15, 65, 0, 0)
+	if err != nil {
+		t.Fatalf("BuildBenchArgs(both): %v", err)
+	}
+	if !slices.Contains(bench, "both") {
+		t.Fatalf("expected --form both in bench args: %v", bench)
+	}
+	if _, err := BuildBenchArgs("tg-wallet", "invalid", "mainnet", 15, 65, 0, 0); err == nil {
+		t.Fatal("expected error for invalid form")
+	}
+}
+
+func TestBuildArgsBackend(t *testing.T) {
+	args, err := BuildSearchArgs(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Device: 0, Backend: "cuda",
+		Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+	})
+	if err != nil {
+		t.Fatalf("BuildSearchArgs(cuda): %v", err)
+	}
+	if !slices.Contains(args, "--backend") || !slices.Contains(args, "cuda") {
+		t.Fatalf("expected --backend cuda in args: %v", args)
+	}
+	if _, err := BuildSearchArgs(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Device: 0, Backend: "bogus",
+		Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+	}); err == nil {
+		t.Fatal("expected error for invalid backend")
+	}
+	bench, err := BuildBenchArgsWithBackend("tg-wallet", "uq", "mainnet", 15, 65, 0, 0, "cpu")
+	if err != nil {
+		t.Fatalf("BuildBenchArgsWithBackend(cpu): %v", err)
+	}
+	if !slices.Contains(bench, "--backend") || !slices.Contains(bench, "cpu") {
+		t.Fatalf("expected --backend cpu in bench args: %v", bench)
+	}
+}
+
+func TestBuildArgsMultiDevice(t *testing.T) {
+	// Single element in Devices emits --device N.
+	single, err := BuildSearchArgs(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Devices: []int{2},
+		Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+	})
+	if err != nil {
+		t.Fatalf("single Devices: %v", err)
+	}
+	if !slices.Contains(single, "--device") || slices.Contains(single, "--devices") {
+		t.Fatalf("expected --device 2, got %v", single)
+	}
+
+	// Multiple elements emit --devices and optional --cpu-threads.
+	multi, err := BuildSearchArgs(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Devices: []int{0, 1}, CPUThreads: 8,
+		Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+	})
+	if err != nil {
+		t.Fatalf("multi Devices: %v", err)
+	}
+	if !slices.Contains(multi, "--devices") || !slices.Contains(multi, "0,1") ||
+		!slices.Contains(multi, "--cpu-threads") || !slices.Contains(multi, "8") {
+		t.Fatalf("unexpected multi-device args: %v", multi)
+	}
+
+	// Duplicates and negative indices rejected.
+	if _, err := BuildSearchArgs(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Devices: []int{0, 0},
+		Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+	}); err == nil {
+		t.Fatal("expected error for duplicate device index")
+	}
+	if _, err := BuildSearchArgs(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Devices: []int{-1, 0},
+		Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+	}); err == nil {
+		t.Fatal("expected error for negative device index")
+	}
+}
+
+func TestBuildProbeEnvArgs(t *testing.T) {
+	got := BuildProbeEnvArgs()
+	want := []string{"--probe-env", "--json"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("BuildProbeEnvArgs() = %v, want %v", got, want)
+	}
+}

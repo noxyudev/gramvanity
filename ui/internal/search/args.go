@@ -29,11 +29,14 @@ type TargetSpec struct {
 // Random mode and --derive are intentionally absent from v1 UI specs.
 type SearchSpec struct {
 	Mode               string       `json:"mode"` // tg-wallet | bip39-12 | bip39-24 | ton-24
-	Form               string       `json:"form"` // uq | eq
+	Form               string       `json:"form"` // uq | eq | both
 	Net                string       `json:"net"`  // mainnet | testnet
 	Power              int          `json:"power"`
 	Threads            int          `json:"threads"`
 	Device             int          `json:"device"`
+	Devices            []int        `json:"devices,omitempty"`
+	CPUThreads         int          `json:"cpu_threads,omitempty"`
+	Backend            string       `json:"backend,omitempty"` // auto | cuda | opencl | cpu
 	Verify             bool         `json:"verify"`
 	OutDir             string       `json:"out_dir"`
 	StatusPath         string       `json:"status_path"`
@@ -85,6 +88,16 @@ func validatePatternList(list []string, kind string) error {
 	return nil
 }
 
+// IsValidBackend reports whether b is a supported backend selector.
+func IsValidBackend(b string) bool {
+	return b == "auto" || b == "cuda" || b == "opencl" || b == "cpu"
+}
+
+// IsValidForm reports whether f is a supported address form selector.
+func IsValidForm(f string) bool {
+	return f == "uq" || f == "eq" || f == "both"
+}
+
 func validateTarget(t TargetSpec) error {
 	if t.Label != "" {
 		if !lock.IsASCII(t.Label) {
@@ -132,6 +145,27 @@ func BuildSearchArgs(spec SearchSpec) ([]string, error) {
 	}
 	if spec.Device < 0 {
 		return nil, fmt.Errorf("device must be >= 0, got %d", spec.Device)
+	}
+	if spec.CPUThreads < 0 || spec.CPUThreads > 1024 {
+		return nil, fmt.Errorf("cpu_threads must be 0..1024, got %d", spec.CPUThreads)
+	}
+	if len(spec.Devices) > 32 {
+		return nil, fmt.Errorf("too many devices selected (max 32), got %d", len(spec.Devices))
+	}
+	if len(spec.Devices) > 0 {
+		seenDev := make(map[int]bool, len(spec.Devices))
+		for _, d := range spec.Devices {
+			if d < 0 {
+				return nil, fmt.Errorf("devices entry must be >= 0, got %d", d)
+			}
+			if seenDev[d] {
+				return nil, fmt.Errorf("duplicate device index in devices: %d", d)
+			}
+			seenDev[d] = true
+		}
+	}
+	if spec.Backend != "" && !IsValidBackend(spec.Backend) {
+		return nil, fmt.Errorf("invalid backend: %q", spec.Backend)
 	}
 	if spec.StatusPath != "" {
 		if err := validateASCIIPath(spec.StatusPath, "status_path"); err != nil {
@@ -195,7 +229,7 @@ func BuildSearchArgs(spec SearchSpec) ([]string, error) {
 		if form == "" {
 			form = "uq"
 		}
-		if form != "uq" && form != "eq" {
+		if !IsValidForm(form) {
 			return nil, fmt.Errorf("invalid form: %q", form)
 		}
 		net := spec.Net
@@ -240,7 +274,23 @@ func BuildSearchArgs(spec SearchSpec) ([]string, error) {
 	if spec.Threads > 0 {
 		args = append(args, "--threads", strconv.Itoa(spec.Threads))
 	}
-	args = append(args, "--device", strconv.Itoa(spec.Device))
+	if len(spec.Devices) > 1 {
+		parts := make([]string, len(spec.Devices))
+		for i, d := range spec.Devices {
+			parts[i] = strconv.Itoa(d)
+		}
+		args = append(args, "--devices", strings.Join(parts, ","))
+	} else if len(spec.Devices) == 1 {
+		args = append(args, "--device", strconv.Itoa(spec.Devices[0]))
+	} else {
+		args = append(args, "--device", strconv.Itoa(spec.Device))
+	}
+	if spec.CPUThreads > 0 {
+		args = append(args, "--cpu-threads", strconv.Itoa(spec.CPUThreads))
+	}
+	if spec.Backend != "" {
+		args = append(args, "--backend", spec.Backend)
+	}
 	if spec.Verify {
 		args = append(args, "--verify")
 	} else {
@@ -307,7 +357,7 @@ func BuildPatternInfoArgs(spec SearchSpec) ([]string, error) {
 	if form == "" {
 		form = "uq"
 	}
-	if form != "uq" && form != "eq" {
+	if !IsValidForm(form) {
 		return nil, fmt.Errorf("invalid form: %q", form)
 	}
 	net := spec.Net
@@ -416,6 +466,11 @@ func BuildMergeArgs(inputs []string, outDir string) ([]string, error) {
 
 // BuildBenchArgs returns argv for --bench (never passes --status or --control).
 func BuildBenchArgs(mode, form, net string, sec, power, threads, device int) ([]string, error) {
+	return BuildBenchArgsWithBackend(mode, form, net, sec, power, threads, device, "")
+}
+
+// BuildBenchArgsWithBackend builds argv for --bench with an optional backend selector.
+func BuildBenchArgsWithBackend(mode, form, net string, sec, power, threads, device int, backend string) ([]string, error) {
 	if mode == "" {
 		mode = "tg-wallet"
 	}
@@ -425,7 +480,7 @@ func BuildBenchArgs(mode, form, net string, sec, power, threads, device int) ([]
 	if form == "" {
 		form = "uq"
 	}
-	if form != "uq" && form != "eq" {
+	if !IsValidForm(form) {
 		return nil, fmt.Errorf("invalid form: %q", form)
 	}
 	if net == "" {
@@ -446,6 +501,9 @@ func BuildBenchArgs(mode, form, net string, sec, power, threads, device int) ([]
 	if device < 0 {
 		return nil, fmt.Errorf("device must be >= 0, got %d", device)
 	}
+	if backend != "" && !IsValidBackend(backend) {
+		return nil, fmt.Errorf("invalid backend: %q", backend)
+	}
 	args := []string{
 		"--lang", "en",
 		"--mode", mode,
@@ -454,6 +512,9 @@ func BuildBenchArgs(mode, form, net string, sec, power, threads, device int) ([]
 		"--bench", strconv.Itoa(sec),
 		"--power", strconv.Itoa(power),
 		"--device", strconv.Itoa(device),
+	}
+	if backend != "" {
+		args = append(args, "--backend", backend)
 	}
 	if threads > 0 {
 		args = append(args, "--threads", strconv.Itoa(threads))
@@ -464,4 +525,9 @@ func BuildBenchArgs(mode, form, net string, sec, power, threads, device int) ([]
 // BuildSelftestArgs returns argv for --selftest-det.
 func BuildSelftestArgs() []string {
 	return []string{"--selftest-det"}
+}
+
+// BuildProbeEnvArgs returns argv for --probe-env --json.
+func BuildProbeEnvArgs() []string {
+	return []string{"--probe-env", "--json"}
 }

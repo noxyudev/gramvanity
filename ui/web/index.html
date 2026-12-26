@@ -196,10 +196,12 @@
                 <div class="seg-control" data-seg-for="fForm">
                   <button type="button" class="seg-opt active" data-val="uq">UQ</button>
                   <button type="button" class="seg-opt" data-val="eq">EQ</button>
+                  <button type="button" class="seg-opt" data-val="both">UQ/EQ</button>
                 </div>
                 <select id="fForm" class="hidden" aria-hidden="true">
                   <option value="uq">UQ</option>
                   <option value="eq">EQ</option>
+                  <option value="both">UQ/EQ</option>
                 </select>
               </div>
             </div>
@@ -218,6 +220,35 @@
                 <div class="device-menu hidden" role="listbox"></div>
                 <input id="fDevice" type="hidden" value="0">
               </div>
+            </div>
+
+            <div class="setting-row">
+              <span class="setting-name-row">
+                <span class="setting-name" data-i18n="field_backend">Backend</span>
+                <button type="button" class="info-btn" data-info="backend" data-i18n-aria="aria_info" aria-label="Info"><svg class="ic ic-xs" aria-hidden="true"><use href="#ic-info"/></svg></button>
+              </span>
+              <div class="inline-controls-wrap">
+                <div class="seg-control" data-seg-for="fBackend">
+                  <button type="button" class="seg-opt active" data-val="auto" data-label="Auto">Auto</button>
+                  <button type="button" class="seg-opt" data-val="cuda" data-label="CUDA">CUDA</button>
+                  <button type="button" class="seg-opt" data-val="opencl" data-label="OpenCL">OpenCL</button>
+                  <button type="button" class="seg-opt" data-val="cpu" data-label="CPU">CPU</button>
+                </div>
+                <select id="fBackend" class="hidden" aria-hidden="true">
+                  <option value="auto">Auto</option>
+                  <option value="cuda">CUDA</option>
+                  <option value="opencl">OpenCL</option>
+                  <option value="cpu">CPU</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="fDevicesRow" class="setting-row hidden">
+              <span class="setting-name-row">
+                <span class="setting-name" data-i18n="field_devices_multi">Parallel devices</span>
+                <button type="button" class="info-btn" data-info="devices" data-i18n-aria="aria_info" aria-label="Info"><svg class="ic ic-xs" aria-hidden="true"><use href="#ic-info"/></svg></button>
+              </span>
+              <div id="fDevicesPills" class="multi-dev-row"></div>
             </div>
 
             <details id="searchAdvancedDetails" class="clean-acc">
@@ -312,6 +343,7 @@
             </div>
           </div>
           <progress id="chanceProgress" class="thin-progress" max="100" value="0"></progress>
+          <div id="mDevicesStrip" class="mon-dev-strip tabular hidden"></div>
           <div id="mPositionRow" class="inst-pos-row muted tabular hidden"></div>
         </div>
 
@@ -479,6 +511,7 @@
                 </div>
               </div>
               <div id="doctorChecksBox" class="hidden"></div>
+              <div id="envProbeBox" class="env-probe-box hidden"></div>
               <div id="selftestResultBanner" class="banner ok hidden"></div>
               <details id="diagLogDetails" class="log-details hidden">
                 <summary data-i18n="diag_show_log">Output log</summary>
@@ -593,10 +626,12 @@
                   <div class="seg-control" data-seg-for="sForm">
                     <button type="button" class="seg-opt active" data-val="uq">UQ</button>
                     <button type="button" class="seg-opt" data-val="eq">EQ</button>
+                    <button type="button" class="seg-opt" data-val="both">UQ/EQ</button>
                   </div>
                   <select id="sForm" class="hidden" aria-hidden="true">
                     <option value="uq">UQ</option>
                     <option value="eq">EQ</option>
+                    <option value="both">UQ/EQ</option>
                   </select>
                 </div>
 
@@ -639,6 +674,27 @@
                     </button>
                     <div class="device-menu hidden" role="listbox"></div>
                     <input id="sDevice" type="hidden" value="0">
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <span class="setting-name-row">
+                    <span class="setting-name" data-i18n="field_backend">Backend</span>
+                    <button type="button" class="info-btn" data-info="backend" data-i18n-aria="aria_info" aria-label="Info"><svg class="ic ic-xs" aria-hidden="true"><use href="#ic-info"/></svg></button>
+                  </span>
+                  <div class="inline-controls-wrap">
+                    <div class="seg-control" data-seg-for="sBackend">
+                      <button type="button" class="seg-opt active" data-val="auto" data-label="Auto">Auto</button>
+                      <button type="button" class="seg-opt" data-val="cuda" data-label="CUDA">CUDA</button>
+                      <button type="button" class="seg-opt" data-val="opencl" data-label="OpenCL">OpenCL</button>
+                      <button type="button" class="seg-opt" data-val="cpu" data-label="CPU">CPU</button>
+                    </div>
+                    <select id="sBackend" class="hidden" aria-hidden="true">
+                      <option value="auto">Auto</option>
+                      <option value="cuda">CUDA</option>
+                      <option value="opencl">OpenCL</option>
+                      <option value="cpu">CPU</option>
+                    </select>
                   </div>
                 </div>
               </div>

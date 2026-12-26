@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"gramvanity/ui/internal/search"
 )
@@ -29,6 +30,15 @@ func buildStubBin(t *testing.T, src, name string) string {
 		t.Fatalf("build %s: %v\n%s", name, err, string(out))
 	}
 	return exe
+}
+
+func TestActionTimeout(t *testing.T) {
+	if got := actionTimeout("check"); got != 45*time.Second {
+		t.Fatalf("actionTimeout(check) = %v, want 45s", got)
+	}
+	if got := actionTimeout("send"); got != 240*time.Second {
+		t.Fatalf("actionTimeout(send) = %v, want 240s", got)
+	}
 }
 
 func TestActivatePipesPhraseViaStdinOnlyAndNeverReturnsPhrase(t *testing.T) {

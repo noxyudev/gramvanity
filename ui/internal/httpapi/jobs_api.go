@@ -58,6 +58,9 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		Power       int    `json:"power"`
 		Threads     int    `json:"threads"`
 		Device      int    `json:"device"`
+		Devices     []int  `json:"devices,omitempty"`
+		CPUThreads  int    `json:"cpu_threads,omitempty"`
+		Backend     string `json:"backend,omitempty"`
 		Verify      *bool  `json:"verify"`
 		Lang        string `json:"lang"`
 	}
@@ -92,8 +95,15 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		Power:       power,
 		Threads:     req.Threads,
 		Device:      req.Device,
+		Devices:     req.Devices,
+		CPUThreads:  req.CPUThreads,
+		Backend:     req.Backend,
 		Verify:      verify,
 		Lang:        req.Lang,
+	}
+	if err := s.validateMultiDeviceBackend(r, spec.Devices, spec.Backend); err != nil {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
 	}
 	v, err := s.supervisor.Start(spec)
 	if err != nil {

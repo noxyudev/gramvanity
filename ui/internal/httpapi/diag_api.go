@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,7 @@ import (
 
 	"gramvanity/ui/internal/config"
 	"gramvanity/ui/internal/diag"
+	"gramvanity/ui/internal/search"
 )
 
 func (s *Server) verifierBinPath() string {
@@ -79,6 +81,7 @@ func (s *Server) handleBench(w http.ResponseWriter, r *http.Request) {
 		Power   int    `json:"power"`
 		Threads int    `json:"threads"`
 		Device  int    `json:"device"`
+		Backend string `json:"backend"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
 	if err := dec.Decode(&req); err != nil {
@@ -112,6 +115,10 @@ func (s *Server) handleBench(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "threads or device out of range"})
 		return
 	}
+	if req.Backend != "" && !search.IsValidBackend(req.Backend) {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid backend: %q", req.Backend)})
+		return
+	}
 
 	if s.supervisor != nil && s.supervisor.View().Active {
 		WriteJSON(w, http.StatusConflict, map[string]any{"error": "cannot run benchmark while a search is active; stop it first"})
@@ -134,7 +141,7 @@ func (s *Server) handleBench(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(req.Seconds+60)*time.Second)
 	defer cancel()
-	out, err := s.client.RunBench(ctx, req.Mode, req.Form, req.Net, req.Seconds, req.Power, req.Threads, req.Device)
+	out, err := s.client.RunBenchWithBackend(ctx, req.Mode, req.Form, req.Net, req.Seconds, req.Power, req.Threads, req.Device, req.Backend)
 	if err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{
 			"ok":     false,
@@ -149,18 +156,22 @@ func (s *Server) handleBench(w http.ResponseWriter, r *http.Request) {
 	if hasRate && s.store != nil {
 		gpuName := "Unknown GPU"
 		openclVer := ""
+		driverVer := ""
+		effBackend := req.Backend
 		if devs, derr := s.getDevicesCached(r, false); derr == nil {
-			for _, d := range devs.Devices {
-				if d.Index == req.Device {
-					gpuName = d.Name
-					openclVer = d.Version
-					break
-				}
+			n, v, drv, eb := resolveDeviceForBackend(devs.Devices, req.Device, req.Backend)
+			if n != "" {
+				gpuName = n
 			}
+			openclVer = v
+			driverVer = drv
+			effBackend = eb
 		}
 		if prof, perr := s.store.UpsertBenchProfile(config.BenchProfile{
 			GPU:     gpuName,
+			Backend: effBackend,
 			OpenCL:  openclVer,
+			Driver:  driverVer,
 			Mode:    req.Mode,
 			Form:    req.Form,
 			Power:   req.Power,

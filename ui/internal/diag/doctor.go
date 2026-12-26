@@ -36,8 +36,9 @@ type DoctorReport struct {
 	Arch      string              `json:"arch"`
 	AppRoot   string              `json:"app_root"`
 	RootASCII bool                `json:"root_ascii"`
-	Checks    []CheckItem         `json:"checks"`
-	Devices   []search.DeviceInfo `json:"devices"`
+	Checks    []CheckItem              `json:"checks"`
+	Devices   []search.DeviceInfo      `json:"devices"`
+	EnvReport *search.ProbeEnvResponse `json:"env_report,omitempty"`
 }
 
 var (
@@ -124,7 +125,11 @@ func RunDoctor(ctx context.Context, appRoot, searchBin, verifierBin, version str
 
 	// 3. Verifier binary (verify-go/w5addr)
 	if fi, err := os.Stat(verifierBin); err == nil && !fi.IsDir() {
-		add("verifier_binary", "ok", fmt.Sprintf("%s (%d bytes)", verifierBin, fi.Size()))
+		if runtime.GOOS != "windows" && fi.Mode()&0o111 == 0 {
+			add("verifier_binary", "warn", "w5addr verifier is not executable: "+verifierBin)
+		} else {
+			add("verifier_binary", "ok", fmt.Sprintf("%s (%d bytes)", verifierBin, fi.Size()))
+		}
 	} else {
 		add("verifier_binary", "warn", "missing w5addr verifier (hits will be marked UNVERIFIED): "+verifierBin)
 	}
@@ -154,24 +159,72 @@ func RunDoctor(ctx context.Context, appRoot, searchBin, verifierBin, version str
 		add("config_settings", "ok", store.SettingsPath())
 	}
 
-	// 6. OpenCL devices (non-fatal if no GPU is present)
+	// 6. Single-pass hardware & runtime probe (--probe-env --json includes devices[]),
+	// falling back to --list-devices --json only if the binary does not support --probe-env.
 	if searchFound {
 		cli := &search.Client{BinPath: searchBin}
-		devs, err := cli.ListDevices(ctx)
-		if err != nil {
-			add("opencl_devices", "warn", "could not query OpenCL devices: "+err.Error())
-		} else if len(devs.Devices) == 0 {
-			add("opencl_devices", "warn", "no OpenCL GPU devices detected")
-		} else {
-			rep.Devices = devs.Devices
-			names := make([]string, 0, len(devs.Devices))
-			for _, d := range devs.Devices {
-				names = append(names, fmt.Sprintf("[%d] %s (%d CU)", d.Index, d.Name, d.ComputeUnits))
+		var devList []search.DeviceInfo
+		var listErr error
+		gotDevices := false
+
+		envRep, envErr := cli.ProbeEnv(ctx)
+		if envErr == nil && envRep != nil {
+			rep.EnvReport = envRep
+			if len(envRep.MissingDeps) == 0 {
+				add("env_probe", "ok", fmt.Sprintf("PCI GPUs: %d, ICDs: %d, SIMD: %s", len(envRep.PCIGPUs), envRep.ICDCount, envRep.CPU.BestSIMD))
+			} else {
+				var warnCodes, infoCodes []string
+				for _, d := range envRep.MissingDeps {
+					if d.Severity == "warn" || d.Severity == "error" {
+						warnCodes = append(warnCodes, d.Code)
+					} else {
+						infoCodes = append(infoCodes, d.Code)
+					}
+				}
+				if len(warnCodes) > 0 {
+					add("env_probe", "warn", strings.Join(warnCodes, ", "))
+				} else {
+					add("env_probe", "ok", fmt.Sprintf("PCI GPUs: %d; info: %s", len(envRep.PCIGPUs), strings.Join(infoCodes, ", ")))
+				}
 			}
-			add("opencl_devices", "ok", strings.Join(names, "; "))
+			if envRep.Devices != nil {
+				devList = envRep.Devices
+				gotDevices = true
+			}
+		} else if envErr != nil {
+			add("env_probe", "warn", "probe-env unavailable, using list-devices fallback: "+envErr.Error())
+		}
+
+		if !gotDevices {
+			devs, err := cli.ListDevices(ctx)
+			listErr = err
+			if err == nil && devs != nil {
+				devList = devs.Devices
+			}
+		}
+
+		if listErr != nil {
+			add("compute_devices", "warn", "could not query compute devices: "+listErr.Error())
+		} else if len(devList) == 0 {
+			add("compute_devices", "warn", "no compute devices detected")
+		} else {
+			rep.Devices = devList
+			names := make([]string, 0, len(devList))
+			for _, d := range devList {
+				be := d.Backend
+				if len(d.Backends) > 0 {
+					be = strings.Join(d.Backends, ",")
+				}
+				if be != "" {
+					names = append(names, fmt.Sprintf("[%d] %s (%s, %d CU)", d.Index, d.Name, be, d.ComputeUnits))
+				} else {
+					names = append(names, fmt.Sprintf("[%d] %s (%d CU)", d.Index, d.Name, d.ComputeUnits))
+				}
+			}
+			add("compute_devices", "ok", strings.Join(names, "; "))
 		}
 	} else {
-		add("opencl_devices", "warn", "skipped because search binary is missing")
+		add("compute_devices", "warn", "skipped because search binary is missing")
 	}
 
 	return rep
@@ -185,6 +238,20 @@ func FormatDoctorText(rep DoctorReport, lang i18n.Lang) string {
 	for _, c := range rep.Checks {
 		tag := strings.ToUpper(c.Status)
 		fmt.Fprintf(&b, "  [%-4s] %-16s %s\n", tag, c.Name, c.Detail)
+	}
+	if rep.EnvReport != nil {
+		er := rep.EnvReport
+		fmt.Fprintf(&b, "  PCI GPUs: %d, OpenCL ICDs: %d, SIMD: %s, w5addr: %v\n",
+			len(er.PCIGPUs), er.ICDCount, er.CPU.BestSIMD, er.W5Addr.OK)
+		for _, d := range er.MissingDeps {
+			fmt.Fprintf(&b, "    [%s] %s: %s\n", strings.ToUpper(d.Severity), d.Code, d.Summary)
+			if d.Command != "" {
+				fmt.Fprintf(&b, "      cmd: %s\n", d.Command)
+			}
+			if d.URL != "" {
+				fmt.Fprintf(&b, "      url: %s\n", d.URL)
+			}
+		}
 	}
 	if rep.OK {
 		fmt.Fprintf(&b, "%s\n", lang.Tr("Doctor: OK", "Диагностика: OK"))

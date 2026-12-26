@@ -356,7 +356,7 @@ func runStopInstances(root string, lang i18n.Lang) error {
 }
 
 func runDoctor(root string, lang i18n.Lang, asJSON bool) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	rep := diag.RunDoctor(ctx, root, SearchBinPath(root), VerifierBinPath(root), Version)
 	if asJSON {

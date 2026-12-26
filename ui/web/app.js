@@ -366,9 +366,23 @@
     chip.classList.toggle("hidden", v !== 0);
   }
 
+  function formatFormLabel(form, net) {
+    var f = String(form || "uq").toLowerCase();
+    var tn = String(net || "mainnet").toLowerCase() === "testnet";
+    if (f === "both" || f === "uq/eq") return tn ? "0Q/kQ" : "UQ/EQ";
+    if (f === "0q/kq") return "0Q/kQ";
+    if (tn) return (f === "eq" || f === "kq") ? "kQ" : "0Q";
+    return (f === "eq" || f === "kq") ? "EQ" : "UQ";
+  }
+
+  function formatPrefixBase(form, net) {
+    var lbl = formatFormLabel(form, net);
+    return lbl.indexOf("/") >= 0 ? (lbl + " ") : lbl;
+  }
+
   function updateRailSummary() {
     var mode = $("fMode").value || "tg-wallet";
-    var form = ($("fForm").value || "uq").toUpperCase();
+    var form = formatFormLabel($("fForm").value);
     var dev = $("fDevice").value || "0";
     var st = currentView && currentView.status ? currentView.status : null;
     var isActive = !!(currentView && currentView.active);
@@ -384,9 +398,14 @@
       prim.textContent = tr("hero_idle_hint");
     }
 
+    var devLabel = "GPU " + dev;
+    var selDevs = resolveSelectedDeviceIndices();
+    if (selDevs.length > 1) {
+      devLabel = String(selDevs.length) + " dev";
+    }
     $("heroSubText").textContent = isActive
-      ? ("GPU " + dev + " · " + mode)
-      : ("GPU " + dev + " · " + mode + " · " + form);
+      ? (devLabel + " · " + mode)
+      : (devLabel + " · " + mode + " · " + form);
   }
 
   function updatePowerLabel() {
@@ -519,11 +538,14 @@
     renderDevicePicker(inputId);
     closeAllDeviceMenus();
     if (inputId === "fDevice") {
+      selectedDeviceKeys = [];
+      renderMultiDeviceSelector();
       renderDevicesTable();
       updateDeviceWarning();
       updateBenchGpuLabel();
       updateRailSummary();
       scheduleEstimate();
+      if (currentSettings) saveSettings(true);
     } else if (inputId === "sDevice") {
       if (currentSettings) saveSettings(true);
     }
@@ -579,15 +601,113 @@
     }
   }
 
+  var selectedDeviceKeys = [];
+
+  function resolveSelectedDeviceIndices() {
+    if (!selectedDeviceKeys.length || !currentDevices.length) return [];
+    var out = [];
+    for (var i = 0; i < currentDevices.length; i++) {
+      var d = currentDevices[i];
+      if (d.device_key && selectedDeviceKeys.indexOf(d.device_key) >= 0) {
+        out.push(d.index);
+      }
+    }
+    return out;
+  }
+
+  function deviceSupportsBackend(dev, be) {
+    if (!be || be === "auto") return true;
+    if (!dev) return false;
+    if (dev.backends && dev.backends.length) {
+      return dev.backends.indexOf(be) >= 0;
+    }
+    return dev.backend === be;
+  }
+
+  function ensureBackendCompatibleWithSelectedDevices(silent) {
+    var selIdxs = resolveSelectedDeviceIndices();
+    if (selIdxs.length < 2) return false;
+    var beEl = $("fBackend");
+    if (!beEl) return false;
+    var curBe = beEl.value || "auto";
+    if (curBe === "auto") return false;
+    for (var k = 0; k < selIdxs.length; k++) {
+      for (var i = 0; i < currentDevices.length; i++) {
+        if (currentDevices[i].index === selIdxs[k]) {
+          if (!deviceSupportsBackend(currentDevices[i], curBe)) {
+            beEl.value = "auto";
+            syncSegControls("fBackend");
+            if ($("sBackend") && $("sBackend").value === curBe) {
+              $("sBackend").value = "auto";
+              syncSegControls("sBackend");
+            }
+            updateRailSummary();
+            if (!silent) showOk(tr("warn_backend_auto_mixed"));
+            return true;
+          }
+          break;
+        }
+      }
+    }
+    return false;
+  }
+
+  function renderMultiDeviceSelector() {
+    var row = $("fDevicesRow");
+    var box = $("fDevicesPills");
+    if (!row || !box) return;
+    clearEl(box);
+    if (currentDevices.length < 2) {
+      row.classList.add("hidden");
+      return;
+    }
+    row.classList.remove("hidden");
+    for (var i = 0; i < currentDevices.length; i++) {
+      (function (d) {
+        var isOn = d.device_key && selectedDeviceKeys.indexOf(d.device_key) >= 0;
+        var btn = el("button", "multi-dev-pill" + (isOn ? " active" : ""));
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", isOn ? "true" : "false");
+        btn.appendChild(el("span", "tabular", "#" + String(d.index)));
+        btn.appendChild(el("span", "", d.name));
+        if (d.warning === "low_cu_igpu") {
+          btn.appendChild(el("span", "chip warn", tr("device_warn_low_cu")));
+        }
+        btn.addEventListener("click", function () {
+          if (!d.device_key) return;
+          var pos = selectedDeviceKeys.indexOf(d.device_key);
+          if (pos >= 0) {
+            selectedDeviceKeys.splice(pos, 1);
+          } else {
+            selectedDeviceKeys.push(d.device_key);
+          }
+          var idxs = resolveSelectedDeviceIndices();
+          if (idxs.length >= 1) {
+            $("fDevice").value = String(idxs[0]);
+            renderDevicePicker("fDevice");
+          }
+          ensureBackendCompatibleWithSelectedDevices();
+          renderMultiDeviceSelector();
+          updateDeviceWarning();
+          scheduleEstimate();
+          if (currentSettings) saveSettings(true);
+        });
+        box.appendChild(btn);
+      })(currentDevices[i]);
+    }
+  }
+
   function renderAllDevicePickers() {
     renderDevicePicker("fDevice");
     renderDevicePicker("sDevice");
+    renderMultiDeviceSelector();
   }
 
   async function loadDevices(forceRefresh) {
     try {
       var data = await api("GET", "/api/v1/devices" + (forceRefresh ? "?refresh=1" : ""));
       currentDevices = data.devices || [];
+      ensureBackendCompatibleWithSelectedDevices(true);
       renderAllDevicePickers();
       renderDevicesTable();
       updateDeviceWarning();
@@ -599,13 +719,30 @@
 
   function updateDeviceWarning() {
     var warn = $("deviceWarn");
-    var idx = parseInt($("fDevice").value, 10) || 0;
-    var found = null;
-    for (var i = 0; i < currentDevices.length; i++) {
-      if (currentDevices[i].index === idx) { found = currentDevices[i]; break; }
+    var selIdxs = resolveSelectedDeviceIndices();
+    var checkList = selIdxs.length > 0 ? selIdxs : [parseInt($("fDevice").value, 10) || 0];
+    var lowDev = null;
+    var hasFastDgpu = false;
+    var hasCpu = false;
+    for (var k = 0; k < checkList.length; k++) {
+      for (var i = 0; i < currentDevices.length; i++) {
+        var dev = currentDevices[i];
+        if (dev.index === checkList[k]) {
+          var isCpu = dev.kind === "cpu" || dev.type === "cpu";
+          if (isCpu) hasCpu = true;
+          else if ((dev.kind === "dgpu" || dev.type === "dgpu") && dev.compute_units >= 20) hasFastDgpu = true;
+          if (!isCpu && dev.compute_units > 0 && dev.compute_units <= 2 && !lowDev) {
+            lowDev = dev;
+          }
+          break;
+        }
+      }
     }
-    if (found && found.compute_units > 0 && found.compute_units <= 2) {
-      warn.textContent = tr("warn_low_cu", { cu: found.compute_units });
+    if (lowDev) {
+      warn.textContent = tr("warn_low_cu", { cu: lowDev.compute_units });
+      warn.classList.remove("hidden");
+    } else if (selIdxs.length >= 2 && hasFastDgpu && hasCpu) {
+      warn.textContent = tr("warn_mixed_dgpu_cpu");
       warn.classList.remove("hidden");
     } else {
       warn.textContent = "";
@@ -638,6 +775,14 @@
         var title = el("div", "row-title");
         title.appendChild(el("span", "", d.name));
         title.appendChild(el("span", "chip", String(d.compute_units) + " CU"));
+        if (d.backends && d.backends.length) {
+          title.appendChild(el("span", "chip quiet", d.backends.join(" / ").toUpperCase()));
+        } else if (d.backend) {
+          title.appendChild(el("span", "chip quiet", String(d.backend).toUpperCase()));
+        }
+        if (d.warning === "low_cu_igpu") {
+          title.appendChild(el("span", "chip warn", tr("device_warn_low_cu")));
+        }
         txt.appendChild(title);
         var sub = el("div", "row-sub");
         sub.appendChild(document.createTextNode((d.version || "OpenCL") + " · "));
@@ -924,7 +1069,7 @@
 
   function fillAddressPreview(codeNode, target) {
     clearEl(codeNode);
-    var formTag = ($("fForm").value || "uq").toUpperCase();
+    var formTag = formatPrefixBase($("fForm").value);
     var pref = splitPatterns(target.prefixes)[0] || "";
     var suf = splitPatterns(target.suffixes)[0] || "";
     codeNode.appendChild(el("span", "base", formTag));
@@ -938,7 +1083,7 @@
 
   function fillVariantPattern(node, v) {
     clearEl(node);
-    var formTag = ($("fForm").value || "uq").toUpperCase();
+    var formTag = formatPrefixBase($("fForm").value);
     if (v.kind === "prefix") {
       node.appendChild(el("span", "base", formTag));
       node.appendChild(el("span", "hl", v.prefix));
@@ -963,8 +1108,9 @@
     }
     var p0 = prefs[0] || "";
     var s0 = sufs[0] || "";
+    var formPref = formatPrefixBase(formTag);
     if (p0) {
-      pill.appendChild(el("span", "base", (formTag || "UQ").toUpperCase()));
+      pill.appendChild(el("span", "base", formPref));
       pill.appendChild(el("span", "hl", p0));
     }
     pill.appendChild(document.createTextNode("\u00B7\u00B7\u00B7"));
@@ -972,7 +1118,7 @@
       pill.appendChild(el("span", "hl", s0));
     }
     var fullParts = [];
-    if (prefs.length) fullParts.push((formTag || "UQ").toUpperCase() + prefs.join(", "));
+    if (prefs.length) fullParts.push(formPref + prefs.join(", "));
     if (sufs.length) fullParts.push("\u2026" + sufs.join(", "));
     if (fullParts.length) pill.title = fullParts.join("  |  ");
     return pill;
@@ -1082,7 +1228,7 @@
   }
 
   function refreshAllTargetPreviews() {
-    var formTag = ($("fForm").value || "uq").toUpperCase();
+    var formTag = formatFormLabel($("fForm").value);
     var tags = document.querySelectorAll("[data-prefix-form-tag]");
     for (var i = 0; i < tags.length; i++) tags[i].textContent = formTag;
     var previews = document.querySelectorAll("[data-target-preview-idx]");
@@ -1100,7 +1246,7 @@
   function renderTargets() {
     var wrap = $("targetsList");
     clearEl(wrap);
-    var formTag = ($("fForm").value || "uq").toUpperCase();
+    var formTag = formatFormLabel($("fForm").value);
 
     for (var i = 0; i < targetsState.length; i++) {
       (function (idx) {
@@ -1178,7 +1324,7 @@
         var inpSuf = el("input", "affix-field");
         inpSuf.type = "text";
         inpSuf.value = t.suffixes;
-        inpSuf.placeholder = "TON, 777";
+        inpSuf.placeholder = "VIBE,DOGS,_777,----";
         sufWrap.appendChild(inpSuf);
         sufCol.appendChild(sufWrap);
         patGrid.appendChild(sufCol);
@@ -1384,19 +1530,24 @@
     lastSpecMeta = meta;
     var tries = parseInt($("fTries").value, 10) || 0;
     var stopAfter = parseInt($("fStopAfter").value, 10) || 0;
-    return {
+    var selIdxs = resolveSelectedDeviceIndices();
+    var primaryDev = selIdxs.length > 0 ? selIdxs[0] : (parseInt($("fDevice").value, 10) || 0);
+    var specObj = {
       mode: $("fMode").value,
       form: $("fForm").value,
       net: "mainnet",
       power: parseInt($("fPower").value, 10) || 65,
       threads: parseInt($("fThreads").value, 10) || 0,
-      device: parseInt($("fDevice").value, 10) || 0,
+      device: primaryDev,
+      backend: $("fBackend") ? $("fBackend").value : "auto",
       verify: true,
       tries: tries > 0 ? tries : 0,
       stop_after: stopAfter > 0 ? stopAfter : 0,
       lang: currentLang,
       targets: targets
     };
+    if (selIdxs.length > 1) specObj.devices = selIdxs;
+    return specObj;
   }
 
   /* ==================== LIVE ESTIMATE CAPSULE V2 (350ms DEBOUNCE) ==================== */
@@ -1486,7 +1637,7 @@
     // Collapsible breakdown (V2): click capsule to expand/collapse real patterns (no HELLO_1 / HELLO_2)
     var canExpand = tlist.length >= 2 || hasImpossible;
     if (canExpand) {
-      var formTag = ($("fForm").value || "uq").toUpperCase();
+      var formTag = formatFormLabel($("fForm").value);
       if (hasImpossible) estimateOpen = true;
 
       var toggleItem = el("span", "est-item");
@@ -1886,7 +2037,7 @@
       box.appendChild(makeEmptyState("ic-search", "empty_targets_title", "empty_targets_sub"));
       return;
     }
-    var formTag = ((v && v.spec && v.spec.form) || $("fForm").value || "uq").toUpperCase();
+    var formTag = formatFormLabel((v && v.spec && v.spec.form) || $("fForm").value, v && v.spec && v.spec.net);
     var listEl = el("div", "grouped-list");
     for (var i = 0; i < tlist.length; i++) {
       var t = tlist[i];
@@ -1969,7 +2120,10 @@
     }
     var ckpt = (st && st.checkpoint) || "";
     var jobDir = (st && st.job_dir) || (v && v.job_dir) || "";
-    var primaryForm = ($("fForm").value || "uq").toLowerCase();
+    var primaryForm = ((v && v.spec && v.spec.form) || (st && st.form) || $("fForm").value || "uq").toLowerCase();
+    var hitNet = ((st && st.net) || (v && v.spec && v.spec.net) || "mainnet").toLowerCase();
+    var uqTag = hitNet === "testnet" ? "0Q" : "UQ";
+    var eqTag = hitNet === "testnet" ? "kQ" : "EQ";
 
     for (var i = 0; i < hits.length; i++) {
       (function (h) {
@@ -1998,10 +2152,10 @@
         card.appendChild(head);
 
         // Primary clickable copy bar (click address directly to copy with inline flash)
-        var primLabel = primaryForm === "eq" && h.eq ? "EQ" : "UQ";
+        var primLabel = primaryForm === "eq" && h.eq ? eqTag : uqTag;
         var primAddr = (primaryForm === "eq" && h.eq) ? h.eq : (h.uq || h.eq || "");
-        var secLabel = primLabel === "UQ" ? "EQ" : "UQ";
-        var secAddr = primLabel === "UQ" ? h.eq : h.uq;
+        var secLabel = primLabel === uqTag ? eqTag : uqTag;
+        var secAddr = primLabel === uqTag ? h.eq : h.uq;
 
         if (primAddr) {
           var pBtn = el("button", "addr-copy-btn");
@@ -2134,9 +2288,26 @@
     var verChip = $("mVerifiedChip");
     var skipChip = $("mSkippedChip");
     var posRow = $("mPositionRow");
+    var devStrip = $("mDevicesStrip");
     var rateEl = $("mRate");
 
     if (st) {
+      if (devStrip) {
+        clearEl(devStrip);
+        if (st.devices && st.devices.length >= 1) {
+          var rateUnit = tr("unit_per_sec_short");
+          for (var di = 0; di < st.devices.length; di++) {
+            var sd = st.devices[di];
+            var chip = el("span", "mon-dev-chip");
+            chip.appendChild(el("span", "", "#" + String(sd.index) + " " + String(sd.backend || "").toUpperCase()));
+            chip.appendChild(el("strong", "", (sd.rate ? formatNumber(sd.rate) : "0") + rateUnit));
+            devStrip.appendChild(chip);
+          }
+          devStrip.classList.remove("hidden");
+        } else {
+          devStrip.classList.add("hidden");
+        }
+      }
       rateEl.textContent = st.rate ? formatNumber(st.rate) : "0";
       rateEl.classList.toggle("idle-muted", !st.rate && !isActive);
       $("mHits").textContent = formatNumber(hitsCount);
@@ -2222,6 +2393,7 @@
       setTeleValue("mEta", EM_DASH, true);
       setTeleValue("mCkptAge", EM_DASH, true);
       posRow.classList.add("hidden");
+      if (devStrip) { clearEl(devStrip); devStrip.classList.add("hidden"); }
       renderDashTargets(v, null);
       renderDashHits(v, null);
     }
@@ -2260,8 +2432,8 @@
   function jobCompatKey(j) {
     var sp = (j && j.ui_job && j.ui_job.spec) ? j.ui_job.spec : null;
     var mode = (sp && sp.mode) || (j && j.mode) || "";
-    var form = (sp && sp.form) || "uq";
-    var net = (sp && sp.net) || "mainnet";
+    var form = (sp && sp.form) || (j && j.status && j.status.form) || "uq";
+    var net = (sp && sp.net) || (j && j.status && j.status.net) || "mainnet";
     return mode + "|" + form.toLowerCase() + "|" + net.toLowerCase();
   }
 
@@ -2326,7 +2498,7 @@
       var info = await api("GET", "/api/v1/jobs/checkpoint-info?path=" + encodeURIComponent(j.checkpoint_path));
       var meta = $("ckptMetaRow");
       clearEl(meta);
-      var formUp = (info.form || "uq").toUpperCase();
+      var formUp = formatFormLabel(info.form, info.net);
       meta.appendChild(el("strong", "accent-txt", (info.mode || "") + " · " + formUp));
       var metaText = " · " + tr("metric_phrases") + " " + formatIntString(info.done || "0") +
         " · " + tr("metric_hits") + " " + formatIntString(info.unique_hits || "0");
@@ -2349,8 +2521,9 @@
           txt.appendChild(title);
 
           var pats = [];
+          var formPref = formatPrefixBase(info.form, info.net);
           var pi;
-          for (pi = 0; t.prefix && pi < t.prefix.length; pi++) pats.push(formUp + t.prefix[pi].pattern);
+          for (pi = 0; t.prefix && pi < t.prefix.length; pi++) pats.push(formPref + t.prefix[pi].pattern);
           for (pi = 0; t.suffix && pi < t.suffix.length; pi++) pats.push("\u2026" + t.suffix[pi].pattern);
           txt.appendChild(el("div", "row-sub mono", pats.join(", ") || EM_DASH));
           left.appendChild(txt);
@@ -2376,16 +2549,20 @@
     if (!targetJob || !targetJob.checkpoint_path) return;
     var triesVal = triesOverride !== undefined ? triesOverride : (parseInt($("rTries").value, 10) || 0);
     var countVal = countOverride !== undefined ? countOverride : (parseInt($("rCount").value, 10) || 0);
+    var selIdxs = resolveSelectedDeviceIndices();
+    var primaryDev = selIdxs.length > 0 ? selIdxs[0] : (parseInt($("fDevice").value, 10) || 0);
     var payload = {
       checkpoint: targetJob.checkpoint_path,
       tries: triesVal > 0 ? triesVal : 0,
       resume_count: countVal > 0 ? countVal : 0,
       power: parseInt($("fPower").value, 10) || 65,
       threads: parseInt($("fThreads").value, 10) || 0,
-      device: parseInt($("fDevice").value, 10) || 0,
+      device: primaryDev,
+      backend: $("fBackend") ? $("fBackend").value : "auto",
       verify: true,
       lang: currentLang
     };
+    if (selIdxs.length > 1) payload.devices = selIdxs;
     try {
       suppressFirstResumeHit = true;
       var v = await api("POST", "/api/v1/jobs/resume", payload);
@@ -2503,7 +2680,7 @@
 
     var spec = (j.ui_job && j.ui_job.spec) ? j.ui_job.spec : null;
     var specTargets = (spec && spec.targets && spec.targets.length) ? spec.targets : null;
-    var formTag = (spec && spec.form ? spec.form : "uq").toUpperCase();
+    var formTag = formatFormLabel(spec && spec.form ? spec.form : "uq", spec && spec.net);
     var busy = !!(currentView && currentView.active && !currentView.read_only);
     var stateText = j.live ? tr("status_running") : (j.state ? tr("status_" + j.state) : EM_DASH);
 
@@ -2563,7 +2740,8 @@
       var hCkpt = j.checkpoint_path || (j.status && j.status.checkpoint) || "";
       var hMode = (j.status && j.status.mode) || j.mode || "";
       var hNet = (j.status && j.status.net) || (spec && spec.net) || "mainnet";
-      var hForm = formTag.toLowerCase();
+      var hFormRaw = ((spec && spec.form) || (j.status && j.status.form) || "uq").toLowerCase();
+      var hForm = hFormRaw === "eq" ? "eq" : "uq";
 
       for (var hi = 0; hi < recentHits.length; hi++) {
         (function (h) {
@@ -2582,8 +2760,12 @@
           hHead.appendChild(el("span", "muted tabular", "#" + formatIntString(h.index || "0")));
           hBox.appendChild(hHead);
 
-          var pLbl = hForm === "eq" && h.eq ? "EQ" : "UQ";
+          var hUqTag = String(hNet).toLowerCase() === "testnet" ? "0Q" : "UQ";
+          var hEqTag = String(hNet).toLowerCase() === "testnet" ? "kQ" : "EQ";
+          var pLbl = hForm === "eq" && h.eq ? hEqTag : hUqTag;
           var pAddr = (hForm === "eq" && h.eq) ? h.eq : (h.uq || h.eq || "");
+          var sLbl = pLbl === hEqTag ? hUqTag : hEqTag;
+          var sAddr = pLbl === hEqTag ? (h.uq || "") : (h.eq || "");
           if (pAddr) {
             var aBtn = el("button", "addr-copy-btn");
             aBtn.type = "button";
@@ -2593,6 +2775,16 @@
             aBtn.appendChild(el("span", "addr-copy-hint", tr("btn_copy")));
             aBtn.addEventListener("click", function () { copyText(pAddr, aBtn); });
             hBox.appendChild(aBtn);
+          }
+          if (sAddr && sAddr !== pAddr) {
+            var sBtn = el("button", "addr-copy-btn");
+            sBtn.type = "button";
+            sBtn.title = sAddr;
+            sBtn.appendChild(el("span", "addr-tag", sLbl));
+            sBtn.appendChild(el("span", "addr-val secondary-addr", sAddr));
+            sBtn.appendChild(el("span", "addr-copy-hint", tr("btn_copy")));
+            sBtn.addEventListener("click", function () { copyText(sAddr, sBtn); });
+            hBox.appendChild(sBtn);
           }
 
           var hAct = el("div", "hit-actions");
@@ -2769,7 +2961,7 @@
         var title = el("div", "row-title");
         var spec = (j.ui_job && j.ui_job.spec) ? j.ui_job.spec : null;
         var specTargets = (spec && spec.targets && spec.targets.length) ? spec.targets : null;
-        var formTag = (spec && spec.form ? spec.form : "uq").toUpperCase();
+        var formTag = formatFormLabel(spec && spec.form ? spec.form : "uq", spec && spec.net);
 
         if (specTargets) {
           var shown = Math.min(2, specTargets.length);
@@ -2848,9 +3040,115 @@
     if (ru) {
       s = s.replace(/^found\b/i, "Найден");
       s = s.replace(/^missing\b/i, "Не найден");
-      s = s.replace(/(\d+)\s+OpenCL device\(s\)/i, "Найдено видеокарт: $1");
+      s = s.replace(/^no compute devices detected$/i, "Вычислительные устройства не обнаружены");
+      s = s.replace(/^could not query compute devices:/i, "Не удалось опросить вычислительные устройства:");
+      s = s.replace(/(\d+)\s+(?:OpenCL|compute)\s+device\(s\)/i, "Найдено устройств: $1");
     }
     return s;
+  }
+
+  function renderEnvProbe(envRep) {
+    var box = $("envProbeBox");
+    if (!box) return;
+    clearEl(box);
+    if (!envRep) {
+      box.classList.add("hidden");
+      return;
+    }
+
+    // PCI GPUs
+    if (envRep.pci_gpus && envRep.pci_gpus.length) {
+      box.appendChild(el("div", "env-section-label", tr("env_pci_gpus")));
+      var gpuRow = el("div", "env-pill-row");
+      for (var i = 0; i < envRep.pci_gpus.length; i++) {
+        var g = envRep.pci_gpus[i];
+        var label = (g.name || g.vendor || "GPU");
+        if (g.basic_adapter) label += " (" + tr("env_basic_adapter") + ")";
+        var chip = el("span", "chip " + (g.basic_adapter ? "warn" : ""), label);
+        gpuRow.appendChild(chip);
+      }
+      box.appendChild(gpuRow);
+    }
+
+    // Backend probes + ICD count + w5addr
+    box.appendChild(el("div", "env-section-label", tr("env_backends")));
+    var probeRow = el("div", "env-pill-row");
+    var probeNames = ["cuda", "opencl", "cpu"];
+    for (var j = 0; j < probeNames.length; j++) {
+      var bn = probeNames[j];
+      var ps = envRep.probes && envRep.probes[bn];
+      var cls = "chip";
+      var stText = tr("env_probe_unavailable");
+      if (ps && ps.available) {
+        cls = "chip ok";
+        stText = tr("env_probe_ok");
+      } else if (ps && ps.crashed) {
+        cls = "chip danger";
+        stText = tr("env_probe_crashed");
+      }
+      probeRow.appendChild(el("span", cls, bn.toUpperCase() + ": " + stText));
+    }
+    var w5Ok = envRep.w5addr && envRep.w5addr.ok;
+    probeRow.appendChild(el("span", "chip " + (w5Ok ? "ok" : "warn"),
+      tr("env_w5addr") + ": " + (w5Ok ? tr("doc_status_ok") : tr("doc_status_warn"))));
+    probeRow.appendChild(el("span", "chip tabular",
+      tr("env_icd_count") + ": " + formatNumber(envRep.icd_count || 0)));
+    box.appendChild(probeRow);
+
+    // Copyable recommendations (never runs sudo/installs from browser)
+    if (envRep.missing_deps && envRep.missing_deps.length) {
+      box.appendChild(el("div", "env-section-label", tr("env_missing_deps")));
+      for (var k = 0; k < envRep.missing_deps.length; k++) {
+        var d = envRep.missing_deps[k];
+        var card = el("div", "env-dep-card");
+        var head = el("div", "env-dep-head");
+        var depKey = "env_dep_" + (d.code || "");
+        head.appendChild(el("span", "row-title", dict[depKey] ? tr(depKey) : (d.code || "dependency")));
+        var dCls = d.severity === "error" ? "danger" : (d.severity === "info" ? "" : "warn");
+        var sk = "doc_status_" + (d.severity === "error" ? "fail" : (d.severity === "info" ? "info" : "warn"));
+        head.appendChild(el("span", "chip " + dCls, dict[sk] ? tr(sk) : String(d.severity || "warn")));
+        card.appendChild(head);
+        if (d.summary) card.appendChild(el("div", "row-sub", d.summary));
+
+        var cmdText = d.command || "";
+        if (cmdText) {
+          var cmdRow = el("div", "env-cmd-row");
+          var codeEl = el("code", "env-cmd-code", cmdText);
+          var cBtn = el("button", "btn sm", tr("env_copy_cmd"));
+          cBtn.type = "button";
+          (function (txt) {
+            cBtn.addEventListener("click", function () {
+              copyText(txt);
+            });
+          })(cmdText);
+          cmdRow.appendChild(codeEl);
+          cmdRow.appendChild(cBtn);
+          card.appendChild(cmdRow);
+        } else if (d.packages) {
+          var pkgHints = [];
+          if (d.packages.apt) pkgHints.push("apt: " + d.packages.apt);
+          if (d.packages.dnf) pkgHints.push("dnf: " + d.packages.dnf);
+          if (d.packages.pacman) pkgHints.push("pacman: " + d.packages.pacman);
+          if (d.packages.zypper) pkgHints.push("zypper: " + d.packages.zypper);
+          if (pkgHints.length) card.appendChild(el("div", "row-sub mono", pkgHints.join(" · ")));
+        }
+        if (d.url && /^https:\/\//i.test(d.url)) {
+          var linkRow = el("div", "env-cmd-row");
+          var a = document.createElement("a");
+          a.href = d.url;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.className = "env-dep-link";
+          a.textContent = d.url;
+          linkRow.appendChild(a);
+          card.appendChild(linkRow);
+        }
+        box.appendChild(card);
+      }
+      box.appendChild(el("div", "env-note", tr("env_no_sudo_note")));
+    }
+
+    box.classList.remove("hidden");
   }
 
   function renderDoctorChecks(rep) {
@@ -2859,6 +3157,7 @@
     clearEl(box);
     if (!rep || !rep.checks || !rep.checks.length) {
       box.classList.add("hidden");
+      renderEnvProbe(null);
       if (copyBtn) copyBtn.classList.add("hidden");
       return;
     }
@@ -2882,6 +3181,7 @@
     }
     box.appendChild(gl);
     box.classList.remove("hidden");
+    renderEnvProbe(rep.env_report || null);
     if (copyBtn) copyBtn.classList.remove("hidden");
   }
 
@@ -2949,7 +3249,8 @@
         seconds: parseInt($("bSec").value, 10) || 30,
         power: parseInt($("bPower").value, 10) || 65,
         threads: parseInt($("fThreads").value, 10) || 0,
-        device: parseInt($("fDevice").value, 10) || 0
+        device: parseInt($("fDevice").value, 10) || 0,
+        backend: $("fBackend") ? $("fBackend").value : "auto"
       };
       var res = await api("POST", "/api/v1/diagnostics/bench", payload);
       outBox.textContent = res.output || "";
@@ -2999,7 +3300,7 @@
       var txt = el("div", "row-text");
       var title = el("div", "row-title");
       title.appendChild(el("span", "", p.gpu));
-      title.appendChild(el("span", "chip", p.mode + " · " + String(p.form || "uq").toUpperCase()));
+      title.appendChild(el("span", "chip", p.mode + " · " + formatFormLabel(p.form)));
       txt.appendChild(title);
       txt.appendChild(el("div", "row-sub tabular", formatHumanDate(p.measured_at)));
       left.appendChild(txt);
@@ -3056,7 +3357,16 @@
       updatePowerLabel();
       $("fThreads").value = String(s.default_threads || 0);
       desiredDevice = s.default_device || 0;
+      selectedDeviceKeys = Array.isArray(s.default_devices) ? s.default_devices.slice() : [];
       $("fDevice").value = String(desiredDevice);
+      if ($("fBackend")) {
+        $("fBackend").value = s.default_backend || "auto";
+        syncSegControls("fBackend");
+      }
+      if ($("sBackend")) {
+        $("sBackend").value = s.default_backend || "auto";
+        syncSegControls("sBackend");
+      }
 
       // Keep Benchmark controls synced with defaults
       if ($("bMode")) {
@@ -3097,6 +3407,9 @@
       default_power: isNaN(powerVal) ? 65 : powerVal,
       default_threads: parseInt($("sThreads").value, 10) || 0,
       default_device: parseInt($("sDevice").value, 10) || 0,
+      default_devices: selectedDeviceKeys.slice(),
+      default_cpu_threads: (currentSettings && currentSettings.default_cpu_threads) || 0,
+      default_backend: $("sBackend") ? $("sBackend").value : ((currentSettings && currentSettings.default_backend) || "auto"),
       default_verify: true,
       notifications_enabled: !!$("sNotifications").checked,
       sound_enabled: !!$("sSound").checked,
@@ -3271,6 +3584,25 @@
       updateRailSummary();
       scheduleEstimate();
     });
+    if ($("fBackend")) {
+      $("fBackend").addEventListener("change", function () {
+        ensureBackendCompatibleWithSelectedDevices();
+        syncSegControls("fBackend");
+        updateRailSummary();
+        scheduleEstimate();
+      });
+    }
+    if ($("sBackend")) {
+      $("sBackend").addEventListener("change", function () {
+        syncSegControls("sBackend");
+        if ($("fBackend")) {
+          $("fBackend").value = $("sBackend").value;
+          ensureBackendCompatibleWithSelectedDevices(false);
+          syncSegControls("fBackend");
+        }
+        if (currentSettings) saveSettings(true);
+      });
+    }
     $("fPower").addEventListener("input", function () { updatePowerLabel(); scheduleEstimate(); });
     $("fThreads").addEventListener("input", function () { updateAdvancedSummary(); scheduleEstimate(); });
     $("fTries").addEventListener("input", function () { updateAdvancedSummary(); scheduleEstimate(); });
