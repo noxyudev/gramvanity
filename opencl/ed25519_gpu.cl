@@ -103,40 +103,45 @@ static void fe10_tobytes(uchar *s, const fe10 *h) {
     c = h6 >> 26; h7 += c; h6 -= c << 26;
     c = h7 >> 25; h8 += c; h7 -= c << 25;
     c = h8 >> 26; h9 += c; h8 -= c << 26;
-    c = h9 >> 25;         h9 -= c << 25;
+    h9 &= 0x1FFFFFFL;
 
-    s[0]  = (uchar)h0;
-    s[1]  = (uchar)(h0 >> 8);
-    s[2]  = (uchar)(h0 >> 16);
-    s[3]  = (uchar)((h0 >> 24) | (h1 << 2));
-    s[4]  = (uchar)(h1 >> 6);
-    s[5]  = (uchar)(h1 >> 14);
-    s[6]  = (uchar)((h1 >> 22) | (h2 << 3));
-    s[7]  = (uchar)(h2 >> 5);
-    s[8]  = (uchar)(h2 >> 13);
-    s[9]  = (uchar)((h2 >> 21) | (h3 << 5));
-    s[10] = (uchar)(h3 >> 3);
-    s[11] = (uchar)(h3 >> 11);
-    s[12] = (uchar)((h3 >> 19) | (h4 << 6));
-    s[13] = (uchar)(h4 >> 2);
-    s[14] = (uchar)(h4 >> 10);
-    s[15] = (uchar)(h4 >> 18);
-    s[16] = (uchar)h5;
-    s[17] = (uchar)(h5 >> 8);
-    s[18] = (uchar)(h5 >> 16);
-    s[19] = (uchar)((h5 >> 24) | (h6 << 1));
-    s[20] = (uchar)(h6 >> 7);
-    s[21] = (uchar)(h6 >> 15);
-    s[22] = (uchar)((h6 >> 23) | (h7 << 3));
-    s[23] = (uchar)(h7 >> 5);
-    s[24] = (uchar)(h7 >> 13);
-    s[25] = (uchar)((h7 >> 21) | (h8 << 4));
-    s[26] = (uchar)(h8 >> 4);
-    s[27] = (uchar)(h8 >> 12);
-    s[28] = (uchar)((h8 >> 20) | (h9 << 6));
-    s[29] = (uchar)(h9 >> 2);
-    s[30] = (uchar)(h9 >> 10);
-    s[31] = (uchar)(h9 >> 18);
+    // EN: Narrow to unsigned 32-bit limbs before byte packing for clean 32-bit shifts.
+    // RU: Сужаем до беззнаковых 32-битных лимбов перед упаковкой байт для чистых 32-битных сдвигов.
+    uint u0 = (uint)h0, u1 = (uint)h1, u2 = (uint)h2, u3 = (uint)h3, u4 = (uint)h4;
+    uint u5 = (uint)h5, u6 = (uint)h6, u7 = (uint)h7, u8 = (uint)h8, u9 = (uint)h9;
+
+    s[0]  = (uchar)u0;
+    s[1]  = (uchar)(u0 >> 8);
+    s[2]  = (uchar)(u0 >> 16);
+    s[3]  = (uchar)((u0 >> 24) | (u1 << 2));
+    s[4]  = (uchar)(u1 >> 6);
+    s[5]  = (uchar)(u1 >> 14);
+    s[6]  = (uchar)((u1 >> 22) | (u2 << 3));
+    s[7]  = (uchar)(u2 >> 5);
+    s[8]  = (uchar)(u2 >> 13);
+    s[9]  = (uchar)((u2 >> 21) | (u3 << 5));
+    s[10] = (uchar)(u3 >> 3);
+    s[11] = (uchar)(u3 >> 11);
+    s[12] = (uchar)((u3 >> 19) | (u4 << 6));
+    s[13] = (uchar)(u4 >> 2);
+    s[14] = (uchar)(u4 >> 10);
+    s[15] = (uchar)(u4 >> 18);
+    s[16] = (uchar)u5;
+    s[17] = (uchar)(u5 >> 8);
+    s[18] = (uchar)(u5 >> 16);
+    s[19] = (uchar)((u5 >> 24) | (u6 << 1));
+    s[20] = (uchar)(u6 >> 7);
+    s[21] = (uchar)(u6 >> 15);
+    s[22] = (uchar)((u6 >> 23) | (u7 << 3));
+    s[23] = (uchar)(u7 >> 5);
+    s[24] = (uchar)(u7 >> 13);
+    s[25] = (uchar)((u7 >> 21) | (u8 << 4));
+    s[26] = (uchar)(u8 >> 4);
+    s[27] = (uchar)(u8 >> 12);
+    s[28] = (uchar)((u8 >> 20) | (u9 << 6));
+    s[29] = (uchar)(u9 >> 2);
+    s[30] = (uchar)(u9 >> 10);
+    s[31] = (uchar)(u9 >> 18);
 }
 
 static inline int fe10_isnegative(const fe10 *f) {
@@ -255,7 +260,13 @@ static void ed10_public(ulong *H, __global const int *tab, uchar out[32]) {
     fe10_mul(&ax, &X, &zi);
     fe10_mul(&ay, &Y, &zi);
     fe10_tobytes(out, &ay);
-    out[31] ^= (uchar)(fe10_isnegative(&ax) << 7);
+    // EN: Volatile barrier prevents AMD PAL/LC OpenCL LLVM from miscompiling the fused
+    // EN: `fe10_tobytes(out, &ay)` + `out[31] ^= fe10_isnegative(&ax) << 7` byte-31 store.
+    // RU: Барьер volatile не даёт оптимизатору AMD PAL/LC OpenCL LLVM сломать запись байта 31
+    // RU: при слиянии `fe10_tobytes(out, &ay)` и `out[31] ^= fe10_isnegative(&ax) << 7`.
+    volatile uchar y31 = out[31];
+    volatile int xneg = fe10_isnegative(&ax);
+    out[31] = (uchar)(y31 ^ (uchar)(xneg << 7));
 }
 
 // EN: priv: stride words per candidate, 32 key bytes at words [offset, offset+4).

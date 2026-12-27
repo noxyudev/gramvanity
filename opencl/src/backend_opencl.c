@@ -477,7 +477,8 @@ static int ocl_job_submit(ComputeContext *ctx, ComputeJob **out_job,
     cl_uint stride = 32, offset = 24; // EN: PBKDF2 output at words 24..27 of each 32-word PState
                                       // RU: вывод PBKDF2 в словах 24..27 каждого 32-словного PState
     if (slip10) {
-        j->out = g_cl.clCreateBuffer(ctx->ctx, CL_MEM_WRITE_ONLY, (size_t)n * 32, NULL, &e);
+        j->out = g_cl.clCreateBuffer(ctx->ctx, host_pub ? CL_MEM_READ_WRITE : CL_MEM_WRITE_ONLY,
+                                     (size_t)n * 32, NULL, &e);
         OCL_RET(e, ocl_job_release(ctx, j));
         OCL_RET(g_cl.clSetKernelArg(ctx->kslip, 0, sizeof(cl_mem), &j->state), ocl_job_release(ctx, j));
         OCL_RET(g_cl.clSetKernelArg(ctx->kslip, 1, sizeof(cl_mem), &ctx->mkey), ocl_job_release(ctx, j));
