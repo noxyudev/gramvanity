@@ -1,6 +1,7 @@
 package search
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,12 +19,16 @@ import (
 // UIJobMetadata is persisted to <job>/ui-job.json AFTER C creates (or takes ownership of) the job folder.
 // Never contains secrets or phrases.
 type UIJobMetadata struct {
-	V        int        `json:"v"`
-	JobID    string     `json:"job_id"`
-	LaunchID string     `json:"launch_id"`
-	Created  float64    `json:"created"`
-	Spec     SearchSpec `json:"spec"`
-	Argv     []string   `json:"argv"`
+	V          int        `json:"v"`
+	JobID      string     `json:"job_id"`
+	LaunchID   string     `json:"launch_id"`
+	Created    float64    `json:"created"`
+	Merged     bool       `json:"merged,omitempty"`
+	MergedFrom []string   `json:"merged_from,omitempty"`
+	MergedDone string     `json:"merged_done,omitempty"`
+	MergedHits int        `json:"merged_hits,omitempty"`
+	Spec       SearchSpec `json:"spec"`
+	Argv       []string   `json:"argv"`
 }
 
 // ActiveView is the UI-facing snapshot of the currently managed (or adopted) search job.
@@ -63,6 +68,10 @@ type Supervisor struct {
 	termWait time.Duration
 
 	mu        sync.Mutex
+	pollMu    sync.Mutex // serializes pollOnce calls (lock order: pollMu -> {persistMu, ctrlMu} -> mu; mu is always leaf)
+	persistMu sync.Mutex // serializes InstanceRecord disk writes (lock order: persistMu -> mu; mu is always leaf)
+	ctrlMu    sync.Mutex // serializes control-file disk writes (lock order: ctrlMu -> mu; mu is always leaf)
+	started   bool
 	closed    bool
 	starting  bool
 	active    *managedJob
@@ -86,6 +95,10 @@ type managedJob struct {
 	spec            SearchSpec
 	argv            []string
 	created         float64
+	merged          bool
+	mergedFrom      []string
+	mergedDone      string
+	mergedHits      int
 	cmd             *exec.Cmd
 	exited          bool
 	exitCode        *int
@@ -97,11 +110,93 @@ type managedJob struct {
 	uiJobWritten    bool
 	earlyStop       bool
 	stopSent        bool
-	hardKilling     bool
+	hardKilled      bool
 	overlayState    string
 	overlayReason   string
 	overlayMessage  string
 	lastStatus      *Status
+}
+
+// liveSupervisors tracks active (not-yet-shutdown) Supervisor instances in the current process
+// so same-PID unit tests distinguish a shut-down sidecar from a live one without bypassing ownerLive.
+var (
+	liveSupMu       sync.Mutex
+	liveSupervisors = make(map[string]bool)
+)
+
+func cloneTargets(src []TargetSpec) []TargetSpec {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]TargetSpec, len(src))
+	for i, t := range src {
+		out[i] = t
+		if len(t.Prefixes) > 0 {
+			out[i].Prefixes = append([]string(nil), t.Prefixes...)
+		}
+		if len(t.Suffixes) > 0 {
+			out[i].Suffixes = append([]string(nil), t.Suffixes...)
+		}
+		if t.Group != nil {
+			g := *t.Group
+			out[i].Group = &g
+		}
+	}
+	return out
+}
+
+func cloneSearchSpec(spec SearchSpec) SearchSpec {
+	cp := spec
+	if len(spec.Devices) > 0 {
+		cp.Devices = append([]int(nil), spec.Devices...)
+	}
+	cp.Targets = cloneTargets(spec.Targets)
+	cp.UITargets = cloneTargets(spec.UITargets)
+	return cp
+}
+
+func statusChanged(prev, next *Status) bool {
+	if prev == nil || next == nil {
+		return prev != next
+	}
+	if prev.TS != next.TS || prev.State != next.State || prev.Phrases != next.Phrases ||
+		prev.Power != next.Power || prev.Hits != next.Hits || prev.Verified != next.Verified ||
+		prev.Skipped != next.Skipped || prev.Rate != next.Rate || prev.Message != next.Message ||
+		len(prev.RecentHits) != len(next.RecentHits) || len(prev.Targets) != len(next.Targets) ||
+		len(prev.Devices) != len(next.Devices) {
+		return true
+	}
+	if (prev.Reason == nil) != (next.Reason == nil) || (prev.Reason != nil && *prev.Reason != *next.Reason) {
+		return true
+	}
+	if (prev.CheckpointAgeS == nil) != (next.CheckpointAgeS == nil) || (prev.CheckpointAgeS != nil && *prev.CheckpointAgeS != *next.CheckpointAgeS) {
+		return true
+	}
+	for i := range prev.Devices {
+		a, b := prev.Devices[i], next.Devices[i]
+		if a.Index != b.Index || a.Power != b.Power || a.Rate != b.Rate || a.Phrases != b.Phrases || a.State != b.State {
+			return true
+		}
+	}
+	for i := range prev.Targets {
+		a, b := prev.Targets[i], next.Targets[i]
+		if a.ID != b.ID || a.Hits != b.Hits || a.Done != b.Done {
+			return true
+		}
+		if (a.Count == nil) != (b.Count == nil) || (a.Count != nil && *a.Count != *b.Count) {
+			return true
+		}
+	}
+	for i := range prev.RecentHits {
+		a, b := prev.RecentHits[i], next.RecentHits[i]
+		if a.Index != b.Index || a.UQ != b.UQ || a.EQ != b.EQ || a.Verified != b.Verified || a.Saved != b.Saved {
+			return true
+		}
+		if (a.File == nil) != (b.File == nil) || (a.File != nil && *a.File != *b.File) {
+			return true
+		}
+	}
+	return false
 }
 
 // NewSupervisor creates a search supervisor rooted at appRoot.
@@ -126,6 +221,11 @@ func NewSupervisor(appRoot, binPath, launchID string, uiPort int) (*Supervisor, 
 		listeners: make(map[chan ActiveView]struct{}),
 		stopCh:    make(chan struct{}),
 	}
+	if launchID != "" {
+		liveSupMu.Lock()
+		liveSupervisors[launchID] = true
+		liveSupMu.Unlock()
+	}
 	return s, nil
 }
 
@@ -148,13 +248,14 @@ func (s *Supervisor) SetTimeouts(stopWait, termWait time.Duration) {
 	}
 }
 
-// StartBackground starts the status polling goroutine.
+// StartBackground starts the status polling goroutine (idempotent).
 func (s *Supervisor) StartBackground() {
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.started {
 		s.mu.Unlock()
 		return
 	}
+	s.started = true
 	s.wg.Add(1)
 	s.mu.Unlock()
 	go s.pollLoop()
@@ -177,6 +278,11 @@ func (s *Supervisor) Shutdown() {
 		s.active.claim = nil
 	}
 	s.mu.Unlock()
+	if s.launchID != "" {
+		liveSupMu.Lock()
+		delete(liveSupervisors, s.launchID)
+		liveSupMu.Unlock()
+	}
 }
 
 // HasLiveOwnedJob reports whether this sidecar currently owns a live verified search process.
@@ -245,7 +351,7 @@ func (s *Supervisor) snapshotLocked() ActiveView {
 	j := s.active
 	var specCopy *SearchSpec
 	if j.spec.Mode != "" || len(j.spec.Targets) > 0 || j.spec.ResumeFile != "" {
-		sc := j.spec
+		sc := cloneSearchSpec(j.spec)
 		specCopy = &sc
 	}
 	return ActiveView{
@@ -272,7 +378,7 @@ func (s *Supervisor) snapshotLocked() ActiveView {
 	}
 }
 
-func (s *Supervisor) persistInstanceLocked() {
+func (s *Supervisor) buildInstanceRecordLocked() *lock.InstanceRecord {
 	rec := &lock.InstanceRecord{
 		V:           1,
 		LaunchID:    s.launchID,
@@ -283,6 +389,11 @@ func (s *Supervisor) persistInstanceLocked() {
 	}
 	if s.active != nil && !s.active.readOnly {
 		j := s.active
+		var exitCopy *int
+		if j.exitCode != nil {
+			ec := *j.exitCode
+			exitCopy = &ec
+		}
 		rec.Jobs = []lock.OwnedJobRecord{{
 			JobID:       j.jobID,
 			JobDir:      j.jobDir,
@@ -295,11 +406,22 @@ func (s *Supervisor) persistInstanceLocked() {
 			Run:         j.run,
 			State:       j.phase,
 			Overlay:     j.overlayReason,
-			Argv:        j.argv,
+			Argv:        append([]string(nil), j.argv...),
 			Created:     j.created,
-			ExitCode:    j.exitCode,
+			ExitCode:    exitCopy,
 		}}
 	}
+	return rec
+}
+
+// persistInstance snapshots the latest instance record under s.mu and writes it to disk
+// under s.persistMu WITHOUT holding s.mu during disk I/O (never stalls View() or tray).
+func (s *Supervisor) persistInstance() {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	rec := s.buildInstanceRecordLocked()
+	s.mu.Unlock()
 	_ = lock.SaveInstanceRecord(s.appRoot, rec)
 }
 
@@ -348,12 +470,26 @@ func (s *Supervisor) Start(spec SearchSpec) (ActiveView, error) {
 		if err != nil {
 			return ActiveView{}, fmt.Errorf("invalid out_dir: %w", err)
 		}
+		if spec.ResumeFile == "" {
+			if _, lerr := os.Lstat(clean); lerr == nil {
+				return ActiveView{}, fmt.Errorf("out_dir already exists; refusing to overwrite existing job directory: %s", clean)
+			} else if !errors.Is(lerr, os.ErrNotExist) {
+				return ActiveView{}, fmt.Errorf("cannot inspect out_dir %s: %w", clean, lerr)
+			}
+		}
 		spec.OutDir = clean
 	}
 	if spec.CheckpointPath != "" {
 		clean, err := lock.ValidateManagedPath(s.appRoot, spec.CheckpointPath, true)
 		if err != nil {
 			return ActiveView{}, fmt.Errorf("invalid checkpoint_path: %w", err)
+		}
+		if spec.ResumeFile == "" {
+			if _, lerr := os.Lstat(clean); lerr == nil {
+				return ActiveView{}, fmt.Errorf("checkpoint_path already exists; refusing to overwrite existing checkpoint: %s", clean)
+			} else if !errors.Is(lerr, os.ErrNotExist) {
+				return ActiveView{}, fmt.Errorf("cannot inspect checkpoint_path %s: %w", clean, lerr)
+			}
 		}
 		spec.CheckpointPath = clean
 	}
@@ -383,7 +519,13 @@ func (s *Supervisor) Start(spec SearchSpec) (ActiveView, error) {
 			// Preserve explicit --out override on resume (B3.3).
 			jobDir = spec.OutDir
 		} else {
-			jobDir = filepath.Dir(spec.ResumeFile)
+			parentDir, err := lock.ValidateManagedPath(s.appRoot, filepath.Dir(spec.ResumeFile), true)
+			if err != nil {
+				return ActiveView{}, fmt.Errorf("invalid resume job directory: %w", err)
+			}
+			jobDir = parentDir
+			// Always pass --out explicitly so moved installations/folders rebase C's job_dir cleanly.
+			spec.OutDir = jobDir
 		}
 		jobID = filepath.Base(jobDir)
 	} else if spec.OutDir != "" {
@@ -412,22 +554,84 @@ func (s *Supervisor) Start(spec SearchSpec) (ActiveView, error) {
 		return ActiveView{}, err
 	}
 
-	// On resume, preserve target metadata from the checkpoint folder's ui-job.json
+	// On resume, preserve original Created, target, and merge metadata from ui-job.json
+	// (falling back to --checkpoint-info when ui-job.json is missing or lacks targets)
 	// so Monitor and History retain full pattern details without altering argv.
-	if spec.ResumeFile != "" && len(spec.Targets) == 0 {
-		if prev, ok := readUIJobSpec(filepath.Dir(spec.ResumeFile)); ok {
-			if spec.Mode == "" {
-				spec.Mode = prev.Mode
+	var resumeMerged bool
+	var resumeMergedFrom []string
+	var resumeMergedDone string
+	var resumeMergedHits int
+	var resumeCreated float64
+	if spec.ResumeFile != "" {
+		if prevMeta, ok := readUIJobMeta(filepath.Dir(spec.ResumeFile)); ok {
+			resumeMerged = prevMeta.Merged
+			resumeMergedFrom = prevMeta.MergedFrom
+			resumeMergedDone = prevMeta.MergedDone
+			resumeMergedHits = prevMeta.MergedHits
+			resumeCreated = prevMeta.Created
+			if len(spec.Targets) == 0 {
+				if spec.Mode == "" {
+					spec.Mode = prevMeta.Spec.Mode
+				}
+				if spec.Form == "" {
+					spec.Form = prevMeta.Spec.Form
+				}
+				if spec.Net == "" {
+					spec.Net = prevMeta.Spec.Net
+				}
+				spec.Targets = cloneTargets(prevMeta.Spec.Targets)
+				spec.UITargets = cloneTargets(prevMeta.Spec.UITargets)
 			}
-			if spec.Form == "" {
-				spec.Form = prev.Form
+		}
+		if len(spec.Targets) == 0 && s.binPath != "" {
+			if info, cerr := (&Client{BinPath: s.binPath}).CheckpointInfo(context.Background(), spec.ResumeFile); cerr == nil && info != nil {
+				inferred := SearchSpecFromCheckpointInfo(info)
+				if spec.Mode == "" {
+					spec.Mode = inferred.Mode
+				}
+				if spec.Form == "" {
+					spec.Form = inferred.Form
+				}
+				if spec.Net == "" {
+					spec.Net = inferred.Net
+				}
+				spec.Targets = inferred.Targets
 			}
-			if spec.Net == "" {
-				spec.Net = prev.Net
+		}
+		if spec.ResumeCount > 0 {
+			for i := range spec.Targets {
+				spec.Targets[i].Count = spec.ResumeCount
+				spec.Targets[i].Unlimited = false
 			}
-			spec.Targets = prev.Targets
+			for i := range spec.UITargets {
+				spec.UITargets[i].Count = spec.ResumeCount
+				spec.UITargets[i].Unlimited = false
+			}
+		}
+		if !resumeMerged && strings.HasPrefix(jobID, "job-merged-") {
+			resumeMerged = true
 		}
 	}
+
+	// For pre-existing job folders (resume), acquire the per-job UI claim BEFORE spawning C
+	// so another sidecar cannot steal control during the startup window.
+	var initialClaim *lock.JobClaim
+	if preExistingDir {
+		cl, cerr := lock.AcquireJobClaim(jobDir)
+		if cerr != nil {
+			if errors.Is(cerr, lock.ErrBusy) {
+				return ActiveView{}, errors.New("job is currently controlled by another UI instance")
+			}
+			return ActiveView{}, fmt.Errorf("acquire job claim: %w", cerr)
+		}
+		initialClaim = cl
+	}
+	releaseInitialClaim := true
+	defer func() {
+		if releaseInitialClaim && initialClaim != nil {
+			_ = initialClaim.Release()
+		}
+	}()
 
 	// Open log file in <app_root>/logs/ui-<UTC>-<4hex>.log (owner-only, append, NO pipe).
 	logsDir := filepath.Join(s.appRoot, "logs")
@@ -447,6 +651,10 @@ func (s *Supervisor) Start(spec SearchSpec) (ActiveView, error) {
 		fmt.Fprintf(os.Stderr, "warning: owner-only ACL/chmod on %s failed: %v\n", logPath, err)
 	}
 
+	createdTS := float64(time.Now().UnixMilli()) / 1000.0
+	if resumeCreated > 0 {
+		createdTS = resumeCreated
+	}
 	j := &managedJob{
 		jobID:          jobID,
 		jobDir:         jobDir,
@@ -455,13 +663,19 @@ func (s *Supervisor) Start(spec SearchSpec) (ActiveView, error) {
 		statusPath:     statusPath,
 		logPath:        logPath,
 		phase:          "preparing",
-		spec:           spec,
+		spec:           cloneSearchSpec(spec),
 		argv:           argv,
-		created:        float64(time.Now().UnixMilli()) / 1000.0,
+		created:        createdTS,
+		merged:         resumeMerged,
+		mergedFrom:     resumeMergedFrom,
+		mergedDone:     resumeMergedDone,
+		mergedHits:     resumeMergedHits,
 		preExistingDir: preExistingDir,
+		claim:          initialClaim,
 	}
 
 	// Step 1 (docs/ui.md 2.3): write preparing instance record before spawn (jobDir NOT created).
+	// Register with s.wg while holding s.mu so Shutdown() waits for spawn + post-spawn persistInstance().
 	s.mu.Lock()
 	if s.closed {
 		s.starting = false
@@ -470,11 +684,27 @@ func (s *Supervisor) Start(spec SearchSpec) (ActiveView, error) {
 		_ = logFile.Close()
 		return ActiveView{}, errors.New("supervisor is shutting down")
 	}
+	if prev := s.active; prev != nil {
+		if !prev.exited && !prev.readOnly {
+			s.starting = false
+			clearStarting = false
+			s.mu.Unlock()
+			_ = logFile.Close()
+			return ActiveView{}, errors.New("a search is already running in this UI instance; stop it first")
+		}
+		if prev.claim != nil {
+			_ = prev.claim.Release()
+			prev.claim = nil
+		}
+	}
 	s.active = j
+	releaseInitialClaim = false
 	s.starting = false
 	clearStarting = false
-	s.persistInstanceLocked()
+	s.wg.Add(1)
 	s.mu.Unlock()
+	defer s.wg.Done()
+	s.persistInstance()
 
 	cmd := exec.Command(s.binPath, argv...)
 	cmd.Stdout = logFile
@@ -489,10 +719,14 @@ func (s *Supervisor) Start(spec SearchSpec) (ActiveView, error) {
 		j.overlayState = "failed"
 		j.overlayReason = "spawn_error"
 		j.overlayMessage = err.Error()
-		s.persistInstanceLocked()
+		if j.claim != nil {
+			_ = j.claim.Release()
+			j.claim = nil
+		}
 		v := s.snapshotLocked()
 		s.lastView = v
 		s.mu.Unlock()
+		s.persistInstance()
 		s.broadcast(v)
 		return v, fmt.Errorf("spawn search: %w", err)
 	}
@@ -507,10 +741,12 @@ func (s *Supervisor) Start(spec SearchSpec) (ActiveView, error) {
 	j.cmd = cmd
 	j.pid = pid
 	j.procStart = procStart
-	j.phase = "spawned"
-	s.persistInstanceLocked()
+	if !j.stopSent {
+		j.phase = "spawned"
+	}
 	v := s.snapshotLocked()
 	s.mu.Unlock()
+	s.persistInstance()
 	s.broadcast(v)
 
 	// Waiter goroutine captures exact process exit code.
@@ -536,20 +772,35 @@ func (s *Supervisor) waitChild(j *managedJob, cmd *exec.Cmd) {
 			code = 1
 		}
 	}
+
+	s.mu.Lock()
+	statusPath := j.statusPath
+	jobDir := j.jobDir
+	pid := j.pid
+	jRun := j.run
+	s.mu.Unlock()
+
+	// Read final status.json outside s.mu ONLY if it belongs to this PID (and run if known).
+	var finalSt *Status
+	if statusPath != "" && pid > 0 {
+		if st, serr := ReadStatusFile(statusPath); serr == nil {
+			if st.PID == pid && (jRun == "" || st.Run == jRun) {
+				st.RecentHits = MergeDiskHits(jobDir, st.RecentHits)
+				finalSt = st
+			}
+		}
+	}
+
 	s.mu.Lock()
 	if s.active == j {
 		j.exited = true
 		j.exitCode = &code
 		j.phase = "exited"
-		// Read final status.json ONLY if it belongs to this PID (and run if known).
-		if j.statusPath != "" && j.pid > 0 {
-			if st, serr := ReadStatusFile(j.statusPath); serr == nil {
-				if st.PID == j.pid && (j.run == "" || st.Run == j.run) {
-					j.lastStatus = st
-				}
-			}
+		if finalSt != nil {
+			j.lastStatus = finalSt
 		}
-		if j.hardKilling {
+		cleanTerminal := (j.lastStatus != nil && j.lastStatus.IsTerminal()) || code == 0
+		if j.hardKilled && !cleanTerminal {
 			j.overlayState = "failed"
 			j.overlayReason = "hard_kill"
 			j.overlayMessage = "process was forcefully terminated; work since the last checkpoint may be lost (resume is still possible)"
@@ -571,10 +822,10 @@ func (s *Supervisor) waitChild(j *managedJob, cmd *exec.Cmd) {
 			_ = j.claim.Release()
 			j.claim = nil
 		}
-		s.persistInstanceLocked()
 		v := s.snapshotLocked()
 		s.lastView = v
 		s.mu.Unlock()
+		s.persistInstance()
 		s.broadcast(v)
 		return
 	}
@@ -610,23 +861,99 @@ func (s *Supervisor) Stop() (ActiveView, error) {
 	}
 	j.phase = "stopping"
 	j.stopSent = true
-	canWriteCtrl := j.controlPath != "" && dirExists(j.jobDir) && (!j.preExistingDir || j.confirmedOwnDir)
-	if canWriteCtrl {
-		if err := lock.WriteFileAtomic(j.controlPath, []byte("stop\n"), false); err != nil {
-			j.earlyStop = true
-		}
-	} else {
+	controlPath := j.controlPath
+	jobDir := j.jobDir
+	canWriteCtrl := controlPath != "" && (!j.preExistingDir || j.confirmedOwnDir)
+	if !canWriteCtrl {
 		// Step 0: job folder not ready yet; keep in memory and write once folder is owned by C.
 		j.earlyStop = true
 	}
-	s.persistInstanceLocked()
 	v := s.snapshotLocked()
 	// Add to WaitGroup while holding s.mu and after checking !s.closed (eliminates Shutdown race).
 	s.wg.Add(1)
 	s.mu.Unlock()
+
+	if canWriteCtrl {
+		s.ctrlMu.Lock()
+		var werr error
+		if dirExists(jobDir) {
+			werr = lock.WriteFileAtomic(controlPath, []byte("stop\n"), false)
+		} else {
+			werr = os.ErrNotExist
+		}
+		s.ctrlMu.Unlock()
+		if werr != nil {
+			s.mu.Lock()
+			if s.active == j && !j.exited {
+				j.earlyStop = true
+			}
+			s.mu.Unlock()
+		}
+	}
+
+	s.persistInstance()
 	s.broadcast(v)
 
 	go s.escalateStop(j)
+	return v, nil
+}
+
+// SetPower sends a live "power <1..100>" update via the active job's control file.
+// Never overrides an already-requested stop.
+func (s *Supervisor) SetPower(power int) (ActiveView, error) {
+	if power < 1 || power > 100 {
+		return s.View(), fmt.Errorf("power must be 1..100, got %d", power)
+	}
+	s.ctrlMu.Lock()
+	defer s.ctrlMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, errors.New("supervisor is shutting down")
+	}
+	j := s.active
+	if j == nil || j.exited {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, errors.New("no active search")
+	}
+	if j.readOnly {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, errors.New("job is read-only (controlled by another UI instance)")
+	}
+	if j.stopSent {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, errors.New("search is stopping")
+	}
+	if j.controlPath == "" {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, errors.New("live power control is unavailable (no control file)")
+	}
+	controlPath := j.controlPath
+	jobDir := j.jobDir
+	ready := !j.preExistingDir || j.confirmedOwnDir
+	s.mu.Unlock()
+
+	if !ready || !dirExists(jobDir) {
+		return s.View(), errors.New("search is still starting; try again in a moment")
+	}
+	payload := fmt.Sprintf("power %d\n", power)
+	if err := lock.WriteFileAtomic(controlPath, []byte(payload), false); err != nil {
+		return s.View(), fmt.Errorf("write control power: %w", err)
+	}
+
+	s.mu.Lock()
+	if s.active == j && !j.exited && !j.stopSent {
+		j.spec.Power = power
+	}
+	v := s.snapshotLocked()
+	s.mu.Unlock()
+	s.broadcast(v)
 	return v, nil
 }
 
@@ -635,36 +962,52 @@ func (s *Supervisor) escalateStop(j *managedJob) {
 	s.mu.Lock()
 	stopWait := s.stopWait
 	termWait := s.termWait
+	hasControl := j.controlPath != ""
 	s.mu.Unlock()
 
-	deadline := time.Now().Add(stopWait)
-	for time.Now().Before(deadline) {
-		select {
-		case <-s.stopCh:
-			return
-		case <-time.After(150 * time.Millisecond):
-		}
-		s.mu.Lock()
-		if s.active != j || j.exited {
-			s.mu.Unlock()
-			return
-		}
-		if j.earlyStop && j.controlPath != "" && dirExists(j.jobDir) && (!j.preExistingDir || j.confirmedOwnDir) {
-			if err := lock.WriteFileAtomic(j.controlPath, []byte("stop\n"), false); err == nil {
-				j.earlyStop = false
-			}
-		}
-		adopted := j.adopted
-		pid := j.pid
-		tok := j.procStart
-		s.mu.Unlock()
-
-		// For spawned jobs, waitChild is the sole exit observer (so exit code 0 is never lost).
-		if adopted && pid > 0 && tok != "" {
-			alive, _, err := lock.VerifyProcess(pid, tok)
-			if err == nil && !alive {
-				s.markAdoptedExited(j)
+	// Only wait stopWait when a control file exists; adopted CLI jobs without --control
+	// cannot receive control-file stop and escalate immediately.
+	if hasControl {
+		deadline := time.Now().Add(stopWait)
+		for time.Now().Before(deadline) {
+			select {
+			case <-s.stopCh:
 				return
+			case <-time.After(150 * time.Millisecond):
+			}
+			s.mu.Lock()
+			if s.active != j || j.exited {
+				s.mu.Unlock()
+				return
+			}
+			tryEarly := j.earlyStop && j.controlPath != "" && (!j.preExistingDir || j.confirmedOwnDir)
+			controlPath := j.controlPath
+			jobDir := j.jobDir
+			adopted := j.adopted
+			pid := j.pid
+			tok := j.procStart
+			s.mu.Unlock()
+
+			if tryEarly && dirExists(jobDir) {
+				s.ctrlMu.Lock()
+				werr := lock.WriteFileAtomic(controlPath, []byte("stop\n"), false)
+				s.ctrlMu.Unlock()
+				if werr == nil {
+					s.mu.Lock()
+					if s.active == j {
+						j.earlyStop = false
+					}
+					s.mu.Unlock()
+				}
+			}
+
+			// For spawned jobs, waitChild is the sole exit observer (so exit code 0 is never lost).
+			if adopted && pid > 0 && tok != "" {
+				alive, _, err := lock.VerifyProcess(pid, tok)
+				if err == nil && !alive {
+					s.markAdoptedExited(j)
+					return
+				}
 			}
 		}
 	}
@@ -714,21 +1057,15 @@ func (s *Supervisor) escalateStop(j *managedJob) {
 	}
 
 	// Step 4: verified hard kill (TerminateProcess on Windows / SIGKILL on Linux).
-	// Mark hardKilling BEFORE TerminateVerified so waitChild never races to process_gone.
 	s.mu.Lock()
 	if s.active != j || j.exited {
 		s.mu.Unlock()
 		return
 	}
-	j.hardKilling = true
 	s.mu.Unlock()
 
-	if err := lock.TerminateVerified(pid, tok); err != nil {
-		s.mu.Lock()
-		if s.active == j {
-			j.hardKilling = false
-		}
-		s.mu.Unlock()
+	killed, err := lock.TerminateVerified(pid, tok)
+	if err != nil {
 		if errors.Is(err, lock.ErrIdentityMismatch) {
 			s.setOverlay(j, "", "cannot_safely_stop", "cannot safely stop: PID identity mismatch")
 			return
@@ -736,42 +1073,63 @@ func (s *Supervisor) escalateStop(j *managedJob) {
 		s.setOverlay(j, "", "cannot_safely_stop", "cannot safely stop: "+err.Error())
 		return
 	}
-
-	const hardKillMsg = "process was forcefully terminated; work since the last checkpoint may be lost (resume is still possible)"
-	if !adopted {
-		// Record UI-only hard_kill overlay (never edit status.json); waitChild finalizes exited=true.
-		s.setOverlay(j, "failed", "hard_kill", hardKillMsg)
+	if !killed {
+		// Process already exited before TerminateProcess/SIGKILL could fire: do NOT mark hard_kill.
+		if adopted {
+			s.markAdoptedExited(j)
+		}
 		return
 	}
 
-	// For adopted jobs, wait briefly for OS death and finalize exited=true + claim release.
+	const hardKillMsg = "process was forcefully terminated; work since the last checkpoint may be lost (resume is still possible)"
+	if !adopted {
+		// Record confirmed hardKilled so waitChild applies hard_kill if still running,
+		// or upgrade waitChild's non-clean process_gone overlay if waitChild already finished.
+		s.mu.Lock()
+		if s.active != j {
+			s.mu.Unlock()
+			return
+		}
+		j.hardKilled = true
+		hasCleanOrTerminal := (j.lastStatus != nil && j.lastStatus.IsTerminal()) || (j.exitCode != nil && *j.exitCode == 0)
+		if hasCleanOrTerminal {
+			s.mu.Unlock()
+			return
+		}
+		j.overlayState = "failed"
+		j.overlayReason = "hard_kill"
+		j.overlayMessage = hardKillMsg
+		v := s.snapshotLocked()
+		if j.exited {
+			s.lastView = v
+		}
+		s.mu.Unlock()
+		s.persistInstance()
+		s.broadcast(v)
+		return
+	}
+
+	// For adopted jobs, mark hardKilled and wait briefly for OS death (interruptible by Shutdown),
+	// then finalize via markAdoptedExited so terminal status.json is respected.
+	s.mu.Lock()
+	if s.active == j {
+		j.hardKilled = true
+	}
+	s.mu.Unlock()
+
 	killWait := time.Now().Add(2 * time.Second)
 	for time.Now().Before(killWait) {
 		alive, _, err := lock.VerifyProcess(pid, tok)
 		if err == nil && !alive {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	s.mu.Lock()
-	if s.active == j {
-		j.exited = true
-		j.phase = "exited"
-		j.overlayState = "failed"
-		j.overlayReason = "hard_kill"
-		j.overlayMessage = hardKillMsg
-		if j.claim != nil {
-			_ = j.claim.Release()
-			j.claim = nil
+		select {
+		case <-s.stopCh:
+			return
+		case <-time.After(50 * time.Millisecond):
 		}
-		s.persistInstanceLocked()
-		v := s.snapshotLocked()
-		s.lastView = v
-		s.mu.Unlock()
-		s.broadcast(v)
-		return
 	}
-	s.mu.Unlock()
+	s.markAdoptedExited(j)
 }
 
 func (s *Supervisor) setOverlay(j *managedJob, state, reason, msg string) {
@@ -782,10 +1140,10 @@ func (s *Supervisor) setOverlay(j *managedJob, state, reason, msg string) {
 		}
 		j.overlayReason = reason
 		j.overlayMessage = msg
-		s.persistInstanceLocked()
 		v := s.snapshotLocked()
 		s.lastView = v
 		s.mu.Unlock()
+		s.persistInstance()
 		s.broadcast(v)
 		return
 	}
@@ -794,21 +1152,39 @@ func (s *Supervisor) setOverlay(j *managedJob, state, reason, msg string) {
 
 func (s *Supervisor) markAdoptedExited(j *managedJob) {
 	s.mu.Lock()
+	if s.active != j || j.exited {
+		s.mu.Unlock()
+		return
+	}
+	statusPath := j.statusPath
+	jobDir := j.jobDir
+	pid := j.pid
+	jRun := j.run
+	s.mu.Unlock()
+
+	var finalSt *Status
+	if statusPath != "" && pid > 0 {
+		if st, err := ReadStatusFile(statusPath); err == nil {
+			if st.PID == pid && (jRun == "" || st.Run == jRun) {
+				st.RecentHits = MergeDiskHits(jobDir, st.RecentHits)
+				finalSt = st
+			}
+		}
+	}
+
+	s.mu.Lock()
 	if s.active == j && !j.exited {
 		j.exited = true
 		j.phase = "exited"
-		if j.statusPath != "" && j.pid > 0 {
-			if st, err := ReadStatusFile(j.statusPath); err == nil {
-				if st.PID == j.pid && (j.run == "" || st.Run == j.run) {
-					j.lastStatus = st
-				}
-			}
+		if finalSt != nil {
+			j.lastStatus = finalSt
 		}
-		if j.hardKilling {
+		hasTerminal := j.lastStatus != nil && j.lastStatus.IsTerminal()
+		if j.hardKilled && !hasTerminal {
 			j.overlayState = "failed"
 			j.overlayReason = "hard_kill"
 			j.overlayMessage = "process was forcefully terminated; work since the last checkpoint may be lost (resume is still possible)"
-		} else if j.lastStatus == nil || !j.lastStatus.IsTerminal() {
+		} else if !hasTerminal {
 			if j.overlayReason == "" {
 				if j.stopSent {
 					j.overlayState = "stopped"
@@ -824,10 +1200,10 @@ func (s *Supervisor) markAdoptedExited(j *managedJob) {
 			_ = j.claim.Release()
 			j.claim = nil
 		}
-		s.persistInstanceLocked()
 		v := s.snapshotLocked()
 		s.lastView = v
 		s.mu.Unlock()
+		s.persistInstance()
 		s.broadcast(v)
 		return
 	}
@@ -844,21 +1220,74 @@ type adoptCandidate struct {
 	pid         int
 	procStart   string
 	run         string
+	ownerLive   bool
+}
+
+func (s *Supervisor) isSidecarOwnerLive(rec lock.InstanceRecord) bool {
+	if rec.LaunchID == "" || rec.LaunchID == s.launchID {
+		return false
+	}
+	if rec.UIPID <= 0 || rec.UIProcStart == "" {
+		return false
+	}
+	if rec.UIPID == os.Getpid() {
+		if rec.UIProcStart != s.uiStart {
+			return false
+		}
+		liveSupMu.Lock()
+		alive := liveSupervisors[rec.LaunchID]
+		liveSupMu.Unlock()
+		return alive
+	}
+	alive, verified, verr := lock.VerifyProcess(rec.UIPID, rec.UIProcStart)
+	return verr == nil && alive && verified
+}
+
+func (s *Supervisor) hasOtherLiveOwner(jobDir string, pid int) bool {
+	recs, _ := lock.LoadAllInstanceRecords(s.appRoot)
+	cleanTarget := filepath.Clean(jobDir)
+	for _, rec := range recs {
+		if !s.isSidecarOwnerLive(rec) {
+			continue
+		}
+		for _, jr := range rec.Jobs {
+			if jr.PID == pid && jr.State != "exited" && filepath.Clean(jr.JobDir) == cleanTarget {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Adopt scans existing instance records and run.lock snapshots on startup,
 // verifying OS pid + proc_start (and run when available) before adopting a live job.
 // Prefers claiming unclaimed live orphaned jobs over read-only fallback.
 func (s *Supervisor) Adopt() (bool, error) {
-	seen := make(map[string]bool)
+	lock.PruneStaleInstanceRecords(s.appRoot, s.launchID)
+
+	candIdx := make(map[string]int)
 	var cands []adoptCandidate
 
 	addCand := func(c adoptCandidate) {
 		key := fmt.Sprintf("%s#%d", filepath.Clean(c.jobDir), c.pid)
-		if seen[key] {
+		if idx, exists := candIdx[key]; exists {
+			existing := &cands[idx]
+			existing.ownerLive = existing.ownerLive || c.ownerLive
+			if existing.controlPath == "" && c.controlPath != "" {
+				existing.controlPath = c.controlPath
+			}
+			if existing.logPath == "" && c.logPath != "" {
+				existing.logPath = c.logPath
+			}
+			if existing.launchID == "" && c.launchID != "" {
+				existing.launchID = c.launchID
+			}
+			if existing.run == "" && c.run != "" {
+				existing.run = c.run
+			}
 			return
 		}
-		seen[key] = true
+		candIdx[key] = len(cands)
 		cands = append(cands, c)
 	}
 
@@ -868,6 +1297,7 @@ func (s *Supervisor) Adopt() (bool, error) {
 		if rec.LaunchID == s.launchID {
 			continue
 		}
+		ownerLive := s.isSidecarOwnerLive(rec)
 		for _, jr := range rec.Jobs {
 			if jr.PID <= 0 || jr.ProcStart == "" || jr.State == "exited" {
 				continue
@@ -886,6 +1316,7 @@ func (s *Supervisor) Adopt() (bool, error) {
 				pid:         jr.PID,
 				procStart:   jr.ProcStart,
 				run:         jr.Run,
+				ownerLive:   ownerLive,
 			})
 		}
 	}
@@ -925,8 +1356,11 @@ func (s *Supervisor) Adopt() (bool, error) {
 		}
 	}
 
-	// Pass 1: prefer claiming an unclaimed live orphan job.
+	// Pass 1: prefer claiming an unclaimed live orphan job (skip jobs owned by another currently live sidecar).
 	for _, c := range cands {
+		if c.ownerLive {
+			continue
+		}
 		if s.tryAdoptCandidate(c, false) {
 			return true, nil
 		}
@@ -946,6 +1380,7 @@ func (s *Supervisor) tryAdoptCandidate(c adoptCandidate, allowReadOnly bool) boo
 	if c.statusPath != "" {
 		if parsed, err := ReadStatusFile(c.statusPath); err == nil {
 			if parsed.PID == c.pid && (run == "" || parsed.Run == run) {
+				parsed.RecentHits = MergeDiskHits(c.jobDir, parsed.RecentHits)
 				st = parsed
 				if run == "" {
 					run = parsed.Run
@@ -956,7 +1391,12 @@ func (s *Supervisor) tryAdoptCandidate(c adoptCandidate, allowReadOnly bool) boo
 
 	var claim *lock.JobClaim
 	readOnly := false
-	if dirExists(c.jobDir) && lock.IsASCII(c.jobDir) {
+	if c.ownerLive {
+		if !allowReadOnly {
+			return false
+		}
+		readOnly = true
+	} else if dirExists(c.jobDir) && lock.IsASCII(c.jobDir) {
 		cl, err := lock.AcquireJobClaim(c.jobDir)
 		if err != nil {
 			if !allowReadOnly {
@@ -1008,9 +1448,9 @@ func (s *Supervisor) tryAdoptCandidate(c adoptCandidate, allowReadOnly bool) boo
 	}
 	s.mu.Lock()
 	s.active = j
-	s.persistInstanceLocked()
 	v := s.snapshotLocked()
 	s.mu.Unlock()
+	s.persistInstance()
 	s.broadcast(v)
 	return true
 }
@@ -1031,27 +1471,46 @@ func (s *Supervisor) pollLoop() {
 }
 
 func (s *Supervisor) pollOnce() {
+	s.pollMu.Lock()
+	defer s.pollMu.Unlock()
+
 	s.mu.Lock()
 	j := s.active
 	if j == nil || j.exited || j.phase == "preparing" || j.pid <= 0 {
 		s.mu.Unlock()
 		return
 	}
+	jobID := j.jobID
 	jobDir := j.jobDir
+	launchID := j.launchID
 	statusPath := j.statusPath
 	controlPath := j.controlPath
 	pid := j.pid
 	procStart := j.procStart
 	adopted := j.adopted
+	readOnly := j.readOnly
+	starting := s.starting
 	earlyStop := j.earlyStop
 	uiJobWritten := j.uiJobWritten
 	hasClaim := j.claim != nil
 	jRun := j.run
 	preExisting := j.preExistingDir
 	confirmedOwn := j.confirmedOwnDir
+	created := j.created
+	merged := j.merged
+	mergedFrom := append([]string(nil), j.mergedFrom...)
+	mergedDone := j.mergedDone
+	mergedHits := j.mergedHits
+	var specCopy SearchSpec
+	var argvCopy []string
+	if !uiJobWritten {
+		specCopy = cloneSearchSpec(j.spec)
+		argvCopy = append([]string(nil), j.argv...)
+	}
 	s.mu.Unlock()
 
 	changed := false
+	needPersist := false
 
 	// Step A: discover run.lock matching THIS pid (confirms C owns jobDir on resume too).
 	if dirExists(jobDir) && (jRun == "" || !confirmedOwn) {
@@ -1060,13 +1519,13 @@ func (s *Supervisor) pollOnce() {
 				jRun = rl.Run
 				confirmedOwn = true
 				s.mu.Lock()
-				if s.active == j {
+				if s.active == j && !j.exited {
 					j.run = rl.Run
 					j.confirmedOwnDir = true
-					if j.phase == "spawned" {
+					if j.phase == "spawned" && !j.stopSent {
 						j.phase = "running"
 					}
-					s.persistInstanceLocked()
+					needPersist = true
 					changed = true
 				}
 				s.mu.Unlock()
@@ -1078,23 +1537,25 @@ func (s *Supervisor) pollOnce() {
 	if statusPath != "" {
 		if st, err := ReadStatusFile(statusPath); err == nil {
 			if st.PID == pid && (jRun == "" || st.Run == jRun) {
+				st.RecentHits = MergeDiskHits(jobDir, st.RecentHits)
 				confirmedOwn = true
 				s.mu.Lock()
-				if s.active == j {
+				if s.active == j && !j.exited {
 					j.confirmedOwnDir = true
 					if j.run == "" && st.Run != "" {
 						j.run = st.Run
 						jRun = st.Run
 					}
-					if j.phase == "spawned" {
+					if j.phase == "spawned" && !j.stopSent {
 						j.phase = "running"
 					}
-					if j.lastStatus == nil || j.lastStatus.TS != st.TS || j.lastStatus.State != st.State || j.lastStatus.Phrases != st.Phrases {
-						j.lastStatus = st
-						changed = true
-					}
-					if changed {
-						s.persistInstanceLocked()
+					// Never overwrite a terminal status with a stale non-terminal status.
+					if !(j.lastStatus != nil && j.lastStatus.IsTerminal() && !st.IsTerminal()) {
+						if statusChanged(j.lastStatus, st) {
+							j.lastStatus = st
+							changed = true
+							needPersist = true
+						}
 					}
 				}
 				s.mu.Unlock()
@@ -1105,30 +1566,70 @@ func (s *Supervisor) pollOnce() {
 	// Step C: once C owns jobDir (new folder appeared OR resume run confirmed), write ui-job.json, claim, flush earlyStop.
 	if dirExists(jobDir) && (!preExisting || confirmedOwn) {
 		if !uiJobWritten {
-			meta := UIJobMetadata{
-				V:        1,
-				JobID:    j.jobID,
-				LaunchID: j.launchID,
-				Created:  j.created,
-				Spec:     j.spec,
-				Argv:     j.argv,
-			}
-			if data, err := json.MarshalIndent(meta, "", "  "); err == nil {
-				data = append(data, '\n')
-				if err := lock.WriteFileAtomic(filepath.Join(jobDir, "ui-job.json"), data, true); err == nil {
-					s.mu.Lock()
-					if s.active == j {
-						j.uiJobWritten = true
+			// Guard against writing ui-job.json after exit.
+			s.mu.Lock()
+			stillLive := s.active == j && !j.exited
+			s.mu.Unlock()
+			if stillLive {
+				meta := UIJobMetadata{
+					V:          1,
+					JobID:      jobID,
+					LaunchID:   launchID,
+					Created:    created,
+					Merged:     merged,
+					MergedFrom: mergedFrom,
+					MergedDone: mergedDone,
+					MergedHits: mergedHits,
+					Spec:       specCopy,
+					Argv:       argvCopy,
+				}
+				if data, err := json.MarshalIndent(meta, "", "  "); err == nil {
+					data = append(data, '\n')
+					if err := lock.WriteFileAtomic(filepath.Join(jobDir, "ui-job.json"), data, true); err == nil {
+						s.mu.Lock()
+						if s.active == j && !j.exited {
+							j.uiJobWritten = true
+						}
+						s.mu.Unlock()
 					}
-					s.mu.Unlock()
 				}
 			}
 		}
-		if !hasClaim && !adopted {
+		if !hasClaim && !adopted && !starting {
+			c, err := lock.AcquireJobClaim(jobDir)
+			if err == nil {
+				s.mu.Lock()
+				if s.active == j && !j.exited && !s.starting && j.claim == nil {
+					j.claim = c
+					if j.readOnly {
+						j.readOnly = false
+						changed = true
+						needPersist = true
+					}
+				} else {
+					_ = c.Release()
+				}
+				s.mu.Unlock()
+			} else if errors.Is(err, lock.ErrBusy) {
+				// Another sidecar holds the per-job claim: demote to read-only immediately
+				// (guard on j.claim == nil so a concurrent pollOnce does not self-demote).
+				s.mu.Lock()
+				if s.active == j && !j.exited && !j.readOnly && j.claim == nil {
+					j.readOnly = true
+					changed = true
+					needPersist = true
+				}
+				s.mu.Unlock()
+			}
+		} else if adopted && readOnly && !hasClaim && !starting && !s.hasOtherLiveOwner(jobDir, pid) {
+			// Opportunistically upgrade read-only adopted job once no other live sidecar owns it.
 			if c, err := lock.AcquireJobClaim(jobDir); err == nil {
 				s.mu.Lock()
-				if s.active == j && !j.exited {
+				if s.active == j && !j.exited && !s.starting && j.claim == nil {
 					j.claim = c
+					j.readOnly = false
+					changed = true
+					needPersist = true
 				} else {
 					_ = c.Release()
 				}
@@ -1136,14 +1637,26 @@ func (s *Supervisor) pollOnce() {
 			}
 		}
 		if earlyStop && controlPath != "" {
-			if err := lock.WriteFileAtomic(controlPath, []byte("stop\n"), false); err == nil {
-				s.mu.Lock()
-				if s.active == j {
-					j.earlyStop = false
+			s.mu.Lock()
+			stillLive := s.active == j && !j.exited && !j.readOnly
+			s.mu.Unlock()
+			if stillLive {
+				s.ctrlMu.Lock()
+				werr := lock.WriteFileAtomic(controlPath, []byte("stop\n"), false)
+				s.ctrlMu.Unlock()
+				if werr == nil {
+					s.mu.Lock()
+					if s.active == j {
+						j.earlyStop = false
+					}
+					s.mu.Unlock()
 				}
-				s.mu.Unlock()
 			}
 		}
+	}
+
+	if needPersist {
+		s.persistInstance()
 	}
 
 	// Step D: for adopted jobs (no exec.Cmd.Wait), detect process exit via OS verification.
@@ -1160,7 +1673,10 @@ func (s *Supervisor) pollOnce() {
 	}
 }
 
-// TailLog returns up to maxLines trailing lines of the active job's log file (or given path).
+const maxTailLogBytes int64 = 512 * 1024
+
+// TailLog returns up to maxLines trailing lines of the active job's log file (or given path),
+// reading at most maxTailLogBytes from the end so multi-day logs never cause memory spikes.
 func TailLog(path string, maxLines int) ([]string, error) {
 	if path == "" {
 		return nil, nil
@@ -1168,7 +1684,7 @@ func TailLog(path string, maxLines int) ([]string, error) {
 	if maxLines <= 0 {
 		maxLines = 500
 	}
-	data, err := os.ReadFile(path)
+	data, truncated, err := lock.ReadFileTailShared(path, maxTailLogBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -1176,6 +1692,13 @@ func TailLog(path string, maxLines int) ([]string, error) {
 		return nil, err
 	}
 	raw := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if truncated {
+		if idx := strings.IndexByte(raw, '\n'); idx >= 0 {
+			raw = raw[idx+1:]
+		} else {
+			raw = ""
+		}
+	}
 	lines := strings.Split(strings.TrimRight(raw, "\n"), "\n")
 	if len(lines) == 1 && lines[0] == "" {
 		return nil, nil
@@ -1195,16 +1718,21 @@ func dirExists(p string) bool {
 }
 
 func readUIJobSpec(jobDir string) (SearchSpec, bool) {
+	meta, ok := readUIJobMeta(jobDir)
+	return meta.Spec, ok
+}
+
+func readUIJobMeta(jobDir string) (UIJobMetadata, bool) {
 	if jobDir == "" {
-		return SearchSpec{}, false
+		return UIJobMetadata{}, false
 	}
-	raw, err := os.ReadFile(filepath.Join(jobDir, "ui-job.json"))
+	raw, err := lock.ReadFileShared(filepath.Join(jobDir, "ui-job.json"))
 	if err != nil {
-		return SearchSpec{}, false
+		return UIJobMetadata{}, false
 	}
 	var meta UIJobMetadata
 	if err := json.Unmarshal(raw, &meta); err != nil {
-		return SearchSpec{}, false
+		return UIJobMetadata{}, false
 	}
-	return meta.Spec, true
+	return meta, true
 }

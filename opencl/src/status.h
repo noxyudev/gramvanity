@@ -119,6 +119,9 @@ void status_set_devices(const StatusDevice *devs, int n);
 // EN: Updates per-device live counters/state under stat_lock (safe from worker threads).
 // RU: Обновляет счётчики и состояние устройства под stat_lock (безопасно из потоков воркеров).
 void status_update_device(int slot, uint64_t phrases, uint32_t batch_n, const char *state);
+// EN: Updates live power in retained device descriptors under status_lock.
+// RU: Обновляет живую мощность в описаниях устройств под status_lock.
+void status_set_power(int power);
 
 // EN: Initializes the status file and writes the initial `starting` record. Call once per process,
 // EN: after the GPU lock, the job folder and the run.lock attempt (docs/ui.md section 1.3 step 9);

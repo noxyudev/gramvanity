@@ -1216,7 +1216,9 @@ static void det_unit_tests(void) {
     tcheck(parse_u64("0", &v) == 0 && v == 0, "parse_u64 zero");
     tcheck(parse_u64("18446744073709551615", &v) == 0 && v == UINT64_MAX, "parse_u64 max");
     tcheck(parse_u64("18446744073709551616", &v) == -1, "parse_u64 overflow rejected");
-    tcheck(parse_u64("-1", &v) == -1 && parse_u64("12x", &v) == -1 && parse_u64("", &v) == -1, "parse_u64 junk rejected");
+    tcheck(parse_u64("-1", &v) == -1 && parse_u64(" -1", &v) == -1 && parse_u64(" 5", &v) == -1 &&
+           parse_u64("+5", &v) == -1 && parse_u64("12x", &v) == -1 && parse_u64("", &v) == -1,
+           "parse_u64 junk rejected");
     uint64_t r;
     tcheck(add_ovf_u64(UINT64_MAX - 1, 1, &r) == 0 && r == UINT64_MAX, "add_ovf_u64 boundary ok");
     tcheck(add_ovf_u64(UINT64_MAX, 1, &r) == -1, "add_ovf_u64 overflow detected");
@@ -1314,6 +1316,13 @@ static void det_unit_tests(void) {
                !memcmp(in.key, k1, 32);
     tcheck(same, "checkpoint: all target fields survive the roundtrip");
     checkpoint_free(&in);
+    {
+        int key_wiped = 1;
+        for (int k = 0; k < 32; k++)
+            if (in.key[k] != 0) { key_wiped = 0; break; }
+        tcheck(key_wiped, "checkpoint_free: wipes secret search key");
+    }
+    tcheck(cpu_count() >= 1, "platform: cpu_count returns positive core count");
     // EN: corrupt one byte -> the checksum must catch it
     // RU: портим один байт -> контрольная сумма должна это поймать
     FILE *f = fopen(path, "r+b");
@@ -1334,6 +1343,27 @@ static void det_unit_tests(void) {
     f = fopen(path, "wb");
     if (f) { fwrite(buf, 1, len - 10, f); fclose(f); }
     tcheck(checkpoint_load(path, &in, err, sizeof err) == -1, "checkpoint: truncated file rejected");
+    // EN: missing checksum line completely -> rejected by load, repairable by --checkpoint-fix
+    // RU: полное отсутствие строки checksum -> отвергается при загрузке, чинится --checkpoint-fix
+    checkpoint_save();
+    test_edit_line(path, "checksum", "");
+    tcheck(checkpoint_load(path, &in, err, sizeof err) == -1,
+           "checkpoint: missing checksum line rejected");
+    tcheck(checkpoint_fix(path, &in, err, sizeof err) == 0,
+           "checkpoint: --checkpoint-fix restores missing checksum line");
+    checkpoint_free(&in);
+    tcheck(checkpoint_load(path, &in, err, sizeof err) == 0,
+           "checkpoint: reloaded after missing checksum fix");
+    checkpoint_free(&in);
+    // EN: empty slot mask in compiled Pattern -> pattern_possible returns 0
+    // RU: пустая маска в позиции Pattern -> pattern_possible возвращает 0
+    {
+        Pattern empty_slot;
+        memset(&empty_slot, 0, sizeof empty_slot);
+        empty_slot.len = 1;
+        empty_slot.prefix = 0;
+        tcheck(pattern_possible(&empty_slot) == 0, "pattern_possible: empty suffix slot rejected");
+    }
     // EN: hand edit: a raised count breaks the checksum, --checkpoint-fix legalizes the edit
     // RU: ручная правка: поднятый count ломает контрольную сумму, --checkpoint-fix её легализует
     checkpoint_save(); // EN: a clean file again | RU: снова чистый файл
@@ -2817,6 +2847,40 @@ static void det_unit_tests(void) {
                    "control: poll never modifies or removes the control file");
         }
 
+        // EN: live power command via control_poll_cmd()
+        // RU: живая команда power через control_poll_cmd()
+        if (ctrl_jd_valid) {
+            char ppath[4096];
+            snprintf(ppath, sizeof ppath, "%s%ccontrol-power-%d.txt", ctrl_jd_buf, PATH_SEP,
+                     process_id());
+            const struct { const char *body; int want_cmd; int want_pow; } pcases[] = {
+                {"power 45\n",  CONTROL_CMD_POWER, 45},
+                {"POWER 100",   CONTROL_CMD_POWER, 100},
+                {"  power\t1 ", CONTROL_CMD_POWER, 1},
+                {"power 0\n",   CONTROL_CMD_NONE,  0},
+                {"power 101\n", CONTROL_CMD_NONE,  0},
+                {"power abc\n", CONTROL_CMD_NONE,  0},
+                {"stop\n",      CONTROL_CMD_STOP,  0},
+            };
+            for (size_t pi = 0; pi < sizeof(pcases) / sizeof(pcases[0]); pi++) {
+                FILE *pf = fopen(ppath, "wb");
+                if (pf) {
+                    fwrite(pcases[pi].body, 1, strlen(pcases[pi].body), pf);
+                    fclose(pf);
+                    int got_p = 0;
+                    tcheck(control_init(ppath) == 1, "control: init power fixture");
+                    int got_cmd = control_poll_cmd(&got_p);
+                    tcheck(got_cmd == pcases[pi].want_cmd, "control: poll_cmd matches expected cmd");
+                    if (pcases[pi].want_cmd == CONTROL_CMD_POWER) {
+                        tcheck(got_p == pcases[pi].want_pow, "control: poll_cmd extracts power value");
+                        tcheck(control_poll() == 0, "control: power command does not trigger stop");
+                    }
+                }
+            }
+            remove(ppath);
+            control_init(NULL);
+        }
+
         // EN: cleanup: owned files first (identity re-checked), then the created directories in
         // EN: reverse order, then the ls-confirmation that no control-* object remains
         // RU: очистка: сначала owned-файлы (с повторной проверкой идентичности), затем созданные
@@ -3300,6 +3364,23 @@ static void det_unit_tests(void) {
                strstr(out, "\"777\"") != NULL && strstr(out, "my \\\"target\\\" \\\\1\\\\") != NULL,
                "run_child_io: direct self --pattern-info preserves spaces, quotes and backslashes");
 
+        // EN: Verify UTF-8 round-trip (CreateProcessW + CommandLineToArgvW on Windows) and
+        // EN: fail-closed rejection of invalid UTF-8 sequences in argv on Windows.
+        // RU: Проверяем UTF-8 round-trip (CreateProcessW + CommandLineToArgvW в Windows) и
+        // RU: fail-closed отказ на некорректных UTF-8 байтах в argv в Windows.
+        const char *utf8_label = "\xD0\x9F\xD0\xB0\xD1\x88\xD0\xB0"; // "Паша"
+        const char *av_utf8[7] = {self_exe, "--pattern-info", "--target", utf8_label, "--suffix", "777", NULL};
+        sp = run_child_io(self_exe, av_utf8, NULL, 0, out, sizeof out, &olen, 5000, &rc);
+        tcheck(sp == 0 && rc == 0 && olen > 0 && strstr(out, "\"ok\":true") != NULL &&
+               strstr(out, utf8_label) != NULL,
+               "run_child_io: direct self --pattern-info preserves UTF-8 Cyrillic target label");
+#ifdef _WIN32
+        const char *av_bad_utf8[7] = {self_exe, "--pattern-info", "--target", "\xFF\xFE", "--suffix", "777", NULL};
+        sp = run_child_io(self_exe, av_bad_utf8, NULL, 0, out, sizeof out, &olen, 5000, &rc);
+        tcheck(sp == -1 && olen == 0,
+               "run_child_io: invalid UTF-8 byte sequence in argv is rejected fail-closed on Windows");
+#endif
+
         char big_in[4097];
         memset(big_in, 'a', sizeof big_in);
         sp = run_child_io(self_exe, av_null, big_in, sizeof big_in, out, sizeof out, &olen, 5000, &rc);
@@ -3644,6 +3725,27 @@ static void det_unit_tests(void) {
             const char *m_mix[2] = {bp1, bp3};
             int m_bad = checkpoint_merge_build(m_mix, 2, &mout, &drp, &ren, cerr, sizeof cerr);
             tcheck(m_bad != 0, "form both: checkpoint merge rejects mixing both and uq");
+
+            // EN: job_dir_from_checkpoint derives folder from resume_path when job_dir is empty (merged checkpoints)
+            // RU: job_dir_from_checkpoint берёт папку из resume_path при пустом job_dir (объединённые чекпоинты)
+            {
+                char sv_jd[4096];
+                snprintf(sv_jd, sizeof sv_jd, "%s", job_dir);
+                int sv_og = opt.out_given;
+                opt.out_given = 0;
+                struct Checkpoint empty_jd;
+                memset(&empty_jd, 0, sizeof empty_jd);
+                job_dir_from_checkpoint(&empty_jd, "/tmp/job-merged/job.checkpoint");
+                tcheck(!strcmp(job_dir, "/tmp/job-merged"), "job_dir_from_checkpoint: POSIX resume_path");
+#ifdef _WIN32
+                job_dir_from_checkpoint(&empty_jd, "D:\\jobs\\job-merged-1\\job.checkpoint");
+                tcheck(!strcmp(job_dir, "D:\\jobs\\job-merged-1"), "job_dir_from_checkpoint: Windows backslash resume_path");
+                job_dir_from_checkpoint(&empty_jd, "C:\\job.checkpoint");
+                tcheck(!strcmp(job_dir, "C:\\"), "job_dir_from_checkpoint: Windows drive root resume_path");
+#endif
+                snprintf(job_dir, sizeof job_dir, "%s", sv_jd);
+                opt.out_given = sv_og;
+            }
 
             // EN: reject simultaneous bounceable + form in one file
             // RU: отказ при одновременных bounceable и form в одном файле
@@ -4103,6 +4205,64 @@ static void det_unit_tests(void) {
         tcheck(device_select_spec(&pds[2], 1, "all-dgpu", sel, 8, derr, sizeof derr) == -1,
                "devices: all-dgpu fails when no dGPU exists");
 
+        // EN: device_select_default matrix: hybrid CPU > low_cu_igpu, AMD + NVIDIA, CPU-only,
+        // EN: and explicit --device pinning without silent remap.
+        // RU: Матрица device_select_default: гибрид CPU > low_cu_igpu, AMD + NVIDIA, только CPU
+        // RU: и явный --device без скрытой подмены устройства.
+        {
+            int chosen = -1;
+            PhysicalDevice cpu_over_igpu[2];
+            memset(cpu_over_igpu, 0, sizeof cpu_over_igpu);
+            cpu_over_igpu[0] = pds[2]; // Host CPU (backend: cpu)
+            cpu_over_igpu[1] = pds[3]; // low_cu_igpu (backend: opencl)
+            tcheck(device_select_default(cpu_over_igpu, 2, 0, 0, BACKEND_NONE, 0, &chosen, derr, sizeof derr) == 0 &&
+                   chosen == 0,
+                   "device_select_default: auto picks CPU[0] over low_cu_igpu[1]");
+            tcheck(device_select_default(cpu_over_igpu, 2, 0, 0, BACKEND_NONE, 1, &chosen, derr, sizeof derr) == 0 &&
+                   chosen == 1,
+                   "device_select_default: --no-cpu-fallback skips CPU[0] and picks low_cu_igpu[1]");
+            tcheck(device_select_default(cpu_over_igpu, 2, 0, 0, BACKEND_OPENCL, 0, &chosen, derr, sizeof derr) == 0 &&
+                   chosen == 1,
+                   "device_select_default: --backend opencl without --device picks low_cu_igpu[1]");
+            tcheck(device_select_default(cpu_over_igpu, 2, 0, 0, BACKEND_CPU, 0, &chosen, derr, sizeof derr) == 0 &&
+                   chosen == 0,
+                   "device_select_default: --backend cpu without --device picks CPU[0]");
+            tcheck(device_select_default(cpu_over_igpu, 2, 0, 0, BACKEND_CUDA, 0, &chosen, derr, sizeof derr) == -1,
+                   "device_select_default: --backend cuda fails with usage_error when absent");
+
+            PhysicalDevice amd_nv_cpu[3];
+            memset(amd_nv_cpu, 0, sizeof amd_nv_cpu);
+            amd_nv_cpu[0] = pds[1]; // OpenCL-only GPU
+            amd_nv_cpu[1] = pds[0]; // CUDA + OpenCL NVIDIA dGPU
+            if (amd_nv_cpu[1].n_backends < MAX_DEV_BACKENDS) {
+                BackendDeviceDesc ocl_alt = amd_nv_cpu[1].backends[0];
+                ocl_alt.backend = BACKEND_OPENCL;
+                amd_nv_cpu[1].backends[amd_nv_cpu[1].n_backends++] = ocl_alt;
+            }
+            amd_nv_cpu[2] = pds[2]; // Host CPU
+            tcheck(device_select_default(amd_nv_cpu, 3, 0, 0, BACKEND_CUDA, 0, &chosen, derr, sizeof derr) == 0 &&
+                   chosen == 1,
+                   "device_select_default: --backend cuda without --device picks NVIDIA[1] over OpenCL-only[0]");
+            tcheck(device_select_default(amd_nv_cpu, 3, 0, 0, BACKEND_OPENCL, 0, &chosen, derr, sizeof derr) == 0 &&
+                   chosen == 0,
+                   "device_select_default: --backend opencl without --device picks first OpenCL device[0]");
+            tcheck(device_select_default(amd_nv_cpu, 3, 0, 0, BACKEND_CPU, 0, &chosen, derr, sizeof derr) == 0 &&
+                   chosen == 2,
+                   "device_select_default: --backend cpu without --device picks Host CPU[2]");
+            tcheck(device_select_default(amd_nv_cpu, 3, 0, 1, BACKEND_CUDA, 0, &chosen, derr, sizeof derr) == -1,
+                   "device_select_default: explicit --device 0 --backend cuda rejects OpenCL-only[0]");
+            tcheck(device_select_default(cpu_over_igpu, 2, 0, 1, BACKEND_OPENCL, 0, &chosen, derr, sizeof derr) == -1,
+                   "device_select_default: explicit --device 0 --backend opencl rejects CPU[0] without remap");
+            tcheck(device_select_default(amd_nv_cpu, 3, -1, 1, BACKEND_NONE, 0, &chosen, derr, sizeof derr) == -1,
+                   "device_select_default: negative --device returns usage_error");
+            tcheck(device_select_default(amd_nv_cpu, 3, 5, 1, BACKEND_NONE, 0, &chosen, derr, sizeof derr) == -1,
+                   "device_select_default: out-of-range --device returns usage_error");
+            tcheck(device_select_default(NULL, 0, 0, 0, BACKEND_NONE, 0, &chosen, derr, sizeof derr) == -2,
+                   "device_select_default: empty device list returns gpu_error");
+            tcheck(device_select_default(&pds[2], 1, 0, 0, BACKEND_NONE, 1, &chosen, derr, sizeof derr) == -2,
+                   "device_select_default: CPU-only host with --no-cpu-fallback returns gpu_error");
+        }
+
         // Explicit cancel flag interrupts CPU PBKDF2 cleanly across all available SIMD paths
         // and backend_cpu.set_cancel wires a scheduler stop flag into CPU jobs.
         {
@@ -4317,7 +4477,7 @@ static void ton_stress_fn(void *p) {
             free(s2_out);
         }
         int s1_slot = -1, is_bf = 0; uint64_t s1_base = 0; uint32_t s1_got = 0;
-        if (sched_alloc_ton_s1(a->rs, 10, &s1_slot, &s1_base, &s1_got, &is_bf)) {
+        if (sched_alloc_ton_s1(a->rs, 10, a->is_gpu, &s1_slot, &s1_base, &s1_got, &is_bf)) {
             did = 1;
             TonCand *sv = NULL;
             uint32_t ns = 0;
@@ -4327,7 +4487,7 @@ static void ton_stress_fn(void *p) {
                 __atomic_fetch_add(&a->surv_count, ns, __ATOMIC_RELAXED);
             }
             sleep_ms(a->is_gpu ? 0 : 2);
-            sched_complete_ton_s1(a->rs, s1_slot, sv, ns);
+            sched_complete_ton_s1(a->rs, s1_slot, s1_got, sv, ns);
         }
         if (!did) {
             if (sched_ton_check_exhausted(a->rs)) break;
@@ -4502,20 +4662,20 @@ int selftest_det(void) {
     total_done = 0;
     sched_init(&rs, 1, 1, 1, 0, 0);
     int ts[3], bf[3]; uint64_t tb[3]; uint32_t tg[3];
-    int tok = sched_alloc_ton_s1(&rs, 10, &ts[0], &tb[0], &tg[0], &bf[0]) &&
-              sched_alloc_ton_s1(&rs, 10, &ts[1], &tb[1], &tg[1], &bf[1]) &&
-              sched_alloc_ton_s1(&rs, 10, &ts[2], &tb[2], &tg[2], &bf[2]);
+    int tok = sched_alloc_ton_s1(&rs, 10, 1, &ts[0], &tb[0], &tg[0], &bf[0]) &&
+              sched_alloc_ton_s1(&rs, 10, 1, &ts[1], &tb[1], &tg[1], &bf[1]) &&
+              sched_alloc_ton_s1(&rs, 10, 1, &ts[2], &tb[2], &tg[2], &bf[2]);
     tcheck(tok && bf[0] == 1 && bf[1] == 0 && bf[2] == 0 && tb[0] == 0 && tb[1] == 10 && tb[2] == 20,
            "scheduler ton: backfill span drains before fresh cursor spans");
     TonCand *sv2 = calloc(1, sizeof(TonCand)); sv2->index = 25;
     TonCand *sv1 = calloc(1, sizeof(TonCand)); sv1->index = 15;
     TonCand *sv0 = calloc(1, sizeof(TonCand)); sv0->index = 5;
-    sched_complete_ton_s1(&rs, ts[2], sv2, 1);
-    sched_complete_ton_s1(&rs, ts[1], sv1, 1);
+    sched_complete_ton_s1(&rs, ts[2], tg[2], sv2, 1);
+    sched_complete_ton_s1(&rs, ts[1], tg[1], sv1, 1);
     mutex_lock(&stat_lock); uint64_t s1_mid = det.s1_next; mutex_unlock(&stat_lock);
     tcheck(sched_ton_fifo_len(&rs) == 0 && s1_mid == 10,
            "scheduler ton: out-of-order stage-1 survivors wait at ring head");
-    sched_complete_ton_s1(&rs, ts[0], sv0, 1);
+    sched_complete_ton_s1(&rs, ts[0], tg[0], sv0, 1);
     mutex_lock(&stat_lock); uint64_t s1_end = det.s1_next; mutex_unlock(&stat_lock);
     tcheck(sched_ton_fifo_len(&rs) == 3 && s1_end == 30,
            "scheduler ton: FIFO merges all 3 survivors and advances s1_next to 30");
@@ -4541,9 +4701,9 @@ int selftest_det(void) {
     sched_init(&rs, 1, 1, 1, 0, 0);
     int bsl0 = -1, bsl1 = -1, bbf0 = 0, bbf1 = 0;
     uint64_t bb0 = 0, bb1 = 0; uint32_t bg0 = 0, bg1 = 0;
-    sched_alloc_ton_s1(&rs, 10, &bsl0, &bb0, &bg0, &bbf0);
-    sched_alloc_ton_s1(&rs, 10, &bsl1, &bb1, &bg1, &bbf1);
-    sched_complete_ton_s1(&rs, bsl1, NULL, 0);
+    sched_alloc_ton_s1(&rs, 10, 1, &bsl0, &bb0, &bg0, &bbf0);
+    sched_alloc_ton_s1(&rs, 10, 1, &bsl1, &bb1, &bg1, &bbf1);
+    sched_complete_ton_s1(&rs, bsl1, bg1, NULL, 0);
     sched_cancel_ton_s1(&rs, bsl0);
     mutex_lock(&stat_lock); uint64_t bf_after_cancel = det.backfill_base; mutex_unlock(&stat_lock);
     tcheck(bf_after_cancel == 20, "scheduler ton: cancel does not rewind backfill_base past completed later span");
@@ -4553,9 +4713,9 @@ int selftest_det(void) {
     det.enabled = 1; det.has_end = 1; det.end = 20; total_done = 0;
     sched_init(&rs, 1, 1, 1, 0, 0);
     int ts1_slot = -1, cbf = 0; uint64_t cb = 0; uint32_t cg = 0;
-    sched_alloc_ton_s1(&rs, 20, &ts1_slot, &cb, &cg, &cbf);
+    sched_alloc_ton_s1(&rs, 20, 1, &ts1_slot, &cb, &cg, &cbf);
     TonCand *cs = calloc(2, sizeof(TonCand)); cs[0].index = 3; cs[1].index = 12;
-    sched_complete_ton_s1(&rs, ts1_slot, cs, 2);
+    sched_complete_ton_s1(&rs, ts1_slot, cg, cs, 2);
     int sc0 = -1, sc1 = -1; TonCand *so0 = NULL, *so1 = NULL; uint32_t sn0 = 0, sn1 = 0;
     int a0 = sched_alloc_ton_s2(&rs, 1, 1, 1, &sc0, &so0, &sn0);
     int a1 = sched_alloc_ton_s2(&rs, 1, 1, 1, &sc1, &so1, &sn1);
@@ -4572,8 +4732,8 @@ int selftest_det(void) {
     det.enabled = 1; det.has_end = 1; det.end = 50; total_done = 0;
     sched_init(&rs, 1, 1, 1, 0, 0);
     int zs = -1, zbf = 0; uint64_t zb = 0; uint32_t zg = 0;
-    sched_alloc_ton_s1(&rs, 50, &zs, &zb, &zg, &zbf);
-    sched_complete_ton_s1(&rs, zs, NULL, 0);
+    sched_alloc_ton_s1(&rs, 50, 1, &zs, &zb, &zg, &zbf);
+    sched_complete_ton_s1(&rs, zs, zg, NULL, 0);
     int zex = sched_ton_check_exhausted(&rs);
     mutex_lock(&stat_lock); uint64_t znext = det.next; mutex_unlock(&stat_lock);
     tcheck(zex == 1 && znext == 50, "scheduler ton: 0-survivor exhaustion advances det.next to det.end");
@@ -4629,6 +4789,115 @@ int selftest_det(void) {
         tcheck(ts0 == 0 && ts1 == 0 && tn == 400 && ts1n == 400 &&
                (uint32_t)td == expected_surv && sched_ton_fifo_len(&rs) == 0,
                "scheduler ton stress: heterogeneous s1+backfill+s2 drains cleanly with exact survivor count");
+        sched_destroy(&rs);
+    }
+
+    // EN: Phase 5 unit tests: GPU VRAM/max_alloc batch bounds and --random ton-24 scheduler bypass.
+    // RU: Unit-тесты Фазы 5: границы пакета GPU по VRAM/max_alloc и обход s1_ring в --random ton-24.
+    {
+        uint32_t in_n = 0, mx_n = 0;
+        backend_gpu_batch_bounds(16ull << 30, 4ull << 30, &in_n, &mx_n);
+        tcheck(in_n == 16384u && mx_n == (1u << 20),
+               "batch_bounds: 16 GiB GPU keeps full 1M cap");
+        backend_gpu_batch_bounds(2ull << 30, 512ull << 20, &in_n, &mx_n);
+        tcheck(in_n == 16384u && mx_n == (1u << 19),
+               "batch_bounds: 2 GiB GPU caps max_n at 512K (1<<19) to avoid OOM");
+        backend_gpu_batch_bounds(1ull << 30, 256ull << 20, &in_n, &mx_n);
+        tcheck(in_n == 16384u && mx_n == (1u << 18),
+               "batch_bounds: 1 GiB GPU caps max_n at 256K (1<<18)");
+        backend_gpu_batch_bounds(16ull << 30, 128ull << 20, &in_n, &mx_n);
+        tcheck(in_n == 16384u && mx_n == (1u << 19),
+               "batch_bounds: 128 MiB max_alloc caps d_state (256 B/item) at 512K");
+        backend_gpu_batch_bounds(16ull << 30, 2ull << 20, &in_n, &mx_n);
+        tcheck(in_n == 8192u && mx_n == 8192u,
+               "batch_bounds: tiny max_alloc keeps init_n <= max_n");
+        backend_gpu_batch_bounds(8ull << 20, 512ull << 10, &in_n, &mx_n);
+        tcheck(in_n == 4096u && mx_n == 4096u,
+               "batch_bounds: ultra-small VRAM/max_alloc clamps cleanly to 4096 floor");
+        backend_gpu_batch_bounds(0, 0, &in_n, &mx_n);
+        tcheck(in_n == 16384u && mx_n == (1u << 20),
+               "batch_bounds: unknown (0,0) preserves default bounds");
+        mx_n = 0;
+        backend_gpu_batch_bounds(1ull << 30, 0, NULL, &mx_n);
+        in_n = 0;
+        backend_gpu_batch_bounds(1ull << 30, 0, &in_n, NULL);
+        tcheck(mx_n == (1u << 18) && in_n == 16384u,
+               "batch_bounds: accepts NULL init_n or max_n pointers safely");
+
+        // EN: --random ton-24 must allow > SCHED_RING_CAP in-flight s1 and s2 batches without
+        // EN: blocking, track s1_committed, and never deadlock on TON_FIFO_HIGH_WATER (GPU returns
+        // EN: 0 immediately to drain s2, while CPU producer unblocks once GPU drains below high-water).
+        // RU: --random ton-24 должен выдавать > SCHED_RING_CAP пачек s1 и s2 без блокировки,
+        // RU: считать s1_committed и не попадать в deadlock на TON_FIFO_HIGH_WATER (GPU сразу
+        // RU: возвращает 0 и разбирает s2, а CPU-продюсер разблокируется после разбора).
+        memset(&det, 0, sizeof det);
+        total_done = 0;
+        sched_init(&rs, 1, 0, 1, 0, 0);
+        int ok_rand = 1;
+        for (int k = 0; k < SCHED_RING_CAP + 24; k++) {
+            int s1s = -1, bf = 0;
+            uint64_t b = 0;
+            uint32_t g = 0;
+            if (!sched_alloc_ton_s1(&rs, 32, 1, &s1s, &b, &g, &bf) || g != 32) {
+                ok_rand = 0;
+                break;
+            }
+        }
+        uint32_t s2_total = (uint32_t)(SCHED_RING_CAP + 16);
+        TonCand *sv = calloc(s2_total, sizeof(TonCand));
+        if (sv) {
+            if (sched_complete_ton_s1(&rs, 0, 64, sv, s2_total) != 0) ok_rand = 0;
+        } else {
+            ok_rand = 0;
+        }
+        // Allocate > SCHED_RING_CAP concurrent s2 batches in --random mode before completing them.
+        TonCand *s2_bufs[SCHED_RING_CAP + 16];
+        int s2_got_cnt = 0;
+        for (uint32_t k = 0; k < s2_total; k++) {
+            int s2s = -1;
+            uint32_t cn = 0;
+            s2_bufs[k] = NULL;
+            if (sched_alloc_ton_s2(&rs, 1, 1, 0, &s2s, &s2_bufs[k], &cn) != 1 || cn != 1 || !s2_bufs[k]) {
+                ok_rand = 0;
+                break;
+            }
+            s2_got_cnt++;
+        }
+        for (int k = 0; k < s2_got_cnt; k++) {
+            sched_complete_ton_s2(&rs, 0, 1);
+            free(s2_bufs[k]);
+        }
+        tcheck(ok_rand && s2_got_cnt == (int)s2_total && rs.s1_committed == 64 &&
+               total_done == s2_total && sched_ton_fifo_len(&rs) == 0,
+               "scheduler ton --random: bypasses s1_ring and s2_ring caps and drains cleanly");
+
+        // EN: High-water non-deadlock check: simulate ton_fifo at TON_FIFO_HIGH_WATER; GPU s1
+        // EN: returns 0 immediately (never deadlocks) so it can drain s2, while non-GPU worker
+        // EN: still gets blocked until drained below TON_FIFO_HIGH_WATER.
+        // RU: Проверка отсутствия deadlock на TON_FIFO_HIGH_WATER: при полном ton_fifo GPU s1
+        // RU: сразу возвращает 0 (без блокировки) и разбирает s2.
+        TonCand *hw = calloc(TON_FIFO_HIGH_WATER, sizeof(TonCand));
+        int hw_ok = 0;
+        if (hw && sched_complete_ton_s1(&rs, 0, 1, hw, TON_FIFO_HIGH_WATER) == 0) {
+            int s1s = -1, bf = 0;
+            uint64_t b = 0;
+            uint32_t g = 0;
+            int gpu_s1 = sched_alloc_ton_s1(&rs, 32, 1, &s1s, &b, &g, &bf);
+            int s2s = -1;
+            TonCand *pop = NULL;
+            uint32_t popn = 0;
+            int gpu_s2 = sched_alloc_ton_s2(&rs, 64, 1, 0, &s2s, &pop, &popn);
+            if (pop) {
+                sched_complete_ton_s2(&rs, s2s, popn);
+                free(pop);
+            }
+            int cpu_s1_after = sched_alloc_ton_s1(&rs, 32, 0, &s1s, &b, &g, &bf);
+            hw_ok = (gpu_s1 == 0 && gpu_s2 == 1 && popn == 64 && cpu_s1_after == 1 && g == 32);
+        } else {
+            free(hw);
+        }
+        tcheck(hw_ok,
+               "scheduler ton --random: GPU returns 0 at TON_FIFO_HIGH_WATER to drain s2 and unblock CPU");
         sched_destroy(&rs);
     }
 

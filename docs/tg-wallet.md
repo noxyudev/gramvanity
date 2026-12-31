@@ -5,7 +5,7 @@
 **Telegram Wallet (`tg-wallet`)** is the default mode in gramvanity. It finds a 24-word secret
 phrase that you can import directly into the built-in Telegram Wallet.
 
-The only difference compared to standard wallets (Tonkeeper / My Wallet) is that **a fresh address
+The only difference compared to standard wallets (Keeper / My Wallet) is that **a fresh address
 must be activated on the TON network once before importing**. In the **gramvanity** UI, this
 takes two clicks — no terminal commands required.
 

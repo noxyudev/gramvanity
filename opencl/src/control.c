@@ -108,20 +108,46 @@ static unsigned char ctrl_fold(unsigned char c) {
 // RU: - полный токен равен "stop" без учёта регистра (ровно 4 байта) -> 1, иначе 0.
 // RU: Никогда не читает больше CONTROL_READ_MAX байт (гарантирует вызывающий), не делает
 // RU: второго чтения, не считает n < 64 сам по себе EOF - только сравнение n == size.
-static int ctrl_parse_token(const unsigned char *buf, size_t n, long long size) {
+static int ctrl_parse_cmd(const unsigned char *buf, size_t n, long long size, int *out_power) {
     size_t i = 0;
     while (i < n && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
-    if (i == n) return 0; // EN: empty or whitespace-only read: no token | RU: пустое чтение или одни пробелы: токена нет
+    if (i == n) return CONTROL_CMD_NONE;
     size_t start = i;
     while (i < n && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r' && buf[i] != '\n') i++;
-    int complete = i < n; // EN: a separator follows inside the read data | RU: за токеном внутри прочитанных данных идёт разделитель
+    int complete = i < n;
     if (!complete) {
-        if ((long long)n != size) return 0; // EN: partial token -> ignore, re-read next iteration | RU: неполный токен -> игнор, перечитывание на следующей итерации
-        // EN: n == size: the file is exhausted, EOF is trustworthy | RU: n == size: файл исчерпан, EOF достоверен
+        if ((long long)n != size) return CONTROL_CMD_NONE;
     }
-    if (i - start != 4) return 0;
-    return ctrl_fold(buf[start]) == 's' && ctrl_fold(buf[start + 1]) == 't' &&
-           ctrl_fold(buf[start + 2]) == 'o' && ctrl_fold(buf[start + 3]) == 'p';
+    size_t tlen = i - start;
+    if (tlen == 4 &&
+        ctrl_fold(buf[start]) == 's' && ctrl_fold(buf[start + 1]) == 't' &&
+        ctrl_fold(buf[start + 2]) == 'o' && ctrl_fold(buf[start + 3]) == 'p') {
+        return CONTROL_CMD_STOP;
+    }
+    if (tlen == 5 &&
+        ctrl_fold(buf[start]) == 'p' && ctrl_fold(buf[start + 1]) == 'o' &&
+        ctrl_fold(buf[start + 2]) == 'w' && ctrl_fold(buf[start + 3]) == 'e' &&
+        ctrl_fold(buf[start + 4]) == 'r') {
+        while (i < n && (buf[i] == ' ' || buf[i] == '\t')) i++;
+        if (i == n) return CONTROL_CMD_NONE;
+        size_t vstart = i;
+        int val = 0;
+        while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+            if (val < 1000) val = val * 10 + (int)(buf[i] - '0');
+            i++;
+        }
+        if (i == vstart) return CONTROL_CMD_NONE;
+        if (i < n) {
+            if (buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r' && buf[i] != '\n')
+                return CONTROL_CMD_NONE;
+        } else if ((long long)n != size) {
+            return CONTROL_CMD_NONE;
+        }
+        if (val < 1 || val > 100) return CONTROL_CMD_NONE;
+        if (out_power) *out_power = val;
+        return CONTROL_CMD_POWER;
+    }
+    return CONTROL_CMD_NONE;
 }
 
 int control_init(const char *path) {
@@ -202,8 +228,8 @@ int control_init(const char *path) {
 #endif
 }
 
-int control_poll(void) {
-    if (!control_inited) return 0; // EN: never initialized, or the last init failed: no stop | RU: не инициализирован, или последняя init не удалась: остановки нет
+int control_poll_cmd(int *out_power) {
+    if (!control_inited) return CONTROL_CMD_NONE; // EN: never initialized, or the last init failed: no cmd | RU: не инициализирован, или последняя init не удалась: команды нет
     const char *path = control_path; // EN: the poll uses ONLY the saved normalized path | RU: poll использует ТОЛЬКО сохранённый нормализованный путь
     unsigned char buf[CONTROL_READ_MAX];
     long long size = -1;
@@ -321,5 +347,9 @@ int control_poll(void) {
     if (r <= 0) return 0; // EN: error or empty file | RU: ошибка или пустой файл
     n = (size_t)r;
 #endif
-    return ctrl_parse_token(buf, n, size);
+    return ctrl_parse_cmd(buf, n, size, out_power);
+}
+
+int control_poll(void) {
+    return control_poll_cmd(NULL) == CONTROL_CMD_STOP ? 1 : 0;
 }

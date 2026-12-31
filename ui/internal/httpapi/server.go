@@ -17,24 +17,34 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gramvanity/ui/internal/config"
+	"gramvanity/ui/internal/diag"
 	"gramvanity/ui/internal/jobs"
+	"gramvanity/ui/internal/lock"
 	"gramvanity/ui/internal/search"
 )
 
 const (
-	sessionCookieName = "gv_session"
-	csrfCookieName    = "gv_csrf"
-	csrfHeaderName    = "X-CSRF"
+	sessionCookiePrefix = "gv_session_"
+	csrfHeaderName      = "X-CSRF"
 )
 
 // ExtraRoutesFunc lets higher-level PR 3-7 packages attach additional authenticated API routes.
 type ExtraRoutesFunc func(mux *http.ServeMux, guard func(http.HandlerFunc) http.HandlerFunc)
+
+type bootstrapEntry struct {
+	exp time.Time
+	seq uint64
+}
 
 // Server is the loopback HTTP+SSE server for one sidecar instance.
 type Server struct {
@@ -46,9 +56,10 @@ type Server struct {
 	version    string
 
 	mu              sync.Mutex
-	bootstrapToken  string
-	bootstrapExpiry time.Time
-	bootstrapUsed   bool
+	initialBootTok  string
+	bootstrapTTL    time.Duration
+	bootstrapSeq    uint64
+	bootstrapTokens map[string]bootstrapEntry // bounded in-memory single-use tokens (never written to disk)
 	sessionToken    string
 	csrfToken       string
 	port            int
@@ -56,6 +67,10 @@ type Server struct {
 	devCacheAt      time.Time
 	rateHits        map[string][]time.Time
 	benchRunning    bool
+	doctorRunning   bool
+	selftestRunning bool
+	activateRunning bool
+	sseClients      atomic.Int32
 
 	listener net.Listener
 	httpSrv  *http.Server
@@ -119,8 +134,10 @@ func New(cfg Config) (*Server, error) {
 		store:           store,
 		webFS:           cfg.WebFS,
 		version:         cfg.Version,
-		bootstrapToken:  boot,
-		bootstrapExpiry: time.Now().Add(ttl),
+		initialBootTok:  boot,
+		bootstrapTTL:    ttl,
+		bootstrapSeq:    1,
+		bootstrapTokens: map[string]bootstrapEntry{boot: {exp: time.Now().Add(ttl), seq: 1}},
 		sessionToken:    sess,
 		csrfToken:       csrf,
 		port:            tcpAddr.Port,
@@ -139,11 +156,48 @@ func New(cfg Config) (*Server, error) {
 // Port returns the bound TCP port on 127.0.0.1.
 func (s *Server) Port() int { return s.port }
 
-// BootstrapURL returns the one-time URL with ?t=<bootstrap_token> (never write to disk).
+// BootstrapURL returns the initial one-time URL with ?t=<bootstrap_token> (never write to disk).
 func (s *Server) BootstrapURL() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return fmt.Sprintf("http://127.0.0.1:%d/?t=%s", s.port, s.bootstrapToken)
+	return fmt.Sprintf("http://127.0.0.1:%d/?t=%s", s.port, s.initialBootTok)
+}
+
+// MintBootstrapURL generates a fresh single-use in-memory bootstrap URL (60s TTL) for
+// trusted in-process callers such as the system tray "Open" action, so users are never
+// locked out after closing/reopening their browser. Tokens are never persisted to disk.
+func (s *Server) MintBootstrapURL() string {
+	tok, err := randomToken32()
+	if err != nil {
+		return s.BaseURL()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for k, e := range s.bootstrapTokens {
+		if now.After(e.exp) {
+			delete(s.bootstrapTokens, k)
+		}
+	}
+	// Cap active unconsumed tokens at 8 (evict oldest by expiry, breaking ties by mint order).
+	for len(s.bootstrapTokens) >= 8 {
+		var oldestKey string
+		var oldest bootstrapEntry
+		for k, e := range s.bootstrapTokens {
+			if oldestKey == "" || e.exp.Before(oldest.exp) || (e.exp.Equal(oldest.exp) && e.seq < oldest.seq) {
+				oldestKey = k
+				oldest = e
+			}
+		}
+		if oldestKey != "" {
+			delete(s.bootstrapTokens, oldestKey)
+		} else {
+			break
+		}
+	}
+	s.bootstrapSeq++
+	s.bootstrapTokens[tok] = bootstrapEntry{exp: now.Add(s.bootstrapTTL), seq: s.bootstrapSeq}
+	return fmt.Sprintf("http://127.0.0.1:%d/?t=%s", s.port, tok)
 }
 
 // BaseURL returns the clean loopback URL without any token.
@@ -160,9 +214,19 @@ func (s *Server) Serve() error {
 	return err
 }
 
-// Close gracefully closes the server.
+// Close gracefully closes the server and its bound listener (even if Serve was not called).
 func (s *Server) Close() error {
-	return s.httpSrv.Close()
+	err := s.httpSrv.Close()
+	if s.listener != nil {
+		if lerr := s.listener.Close(); lerr != nil && !errors.Is(lerr, net.ErrClosed) && err == nil {
+			err = lerr
+		}
+	}
+	return err
+}
+
+func (s *Server) sessionCookieName() string {
+	return sessionCookiePrefix + strconv.Itoa(s.port)
 }
 
 func (s *Server) isAllowedHost(host string) bool {
@@ -176,7 +240,7 @@ func (s *Server) isAllowedOrigin(origin string) bool {
 }
 
 func (s *Server) hasValidSession(r *http.Request) bool {
-	c, err := r.Cookie(sessionCookieName)
+	c, err := r.Cookie(s.sessionCookieName())
 	if err != nil || c.Value == "" {
 		return false
 	}
@@ -188,32 +252,37 @@ func (s *Server) hasValidSession(r *http.Request) bool {
 
 func (s *Server) hasValidCSRF(r *http.Request) bool {
 	hdr := r.Header.Get(csrfHeaderName)
-	c, err := r.Cookie(csrfCookieName)
-	if err != nil || c.Value == "" || hdr == "" {
+	if hdr == "" {
 		return false
 	}
 	s.mu.Lock()
 	want := s.csrfToken
 	s.mu.Unlock()
-	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(want)) == 1 &&
-		subtle.ConstantTimeCompare([]byte(hdr), []byte(want)) == 1
+	return subtle.ConstantTimeCompare([]byte(hdr), []byte(want)) == 1
 }
 
-func (s *Server) exchangeBootstrap(tok string) (string, string, bool) {
+func (s *Server) exchangeBootstrap(tok string) (string, bool) {
 	if tok == "" {
-		return "", "", false
+		return "", false
 	}
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.bootstrapUsed || time.Now().After(s.bootstrapExpiry) {
-		return "", "", false
+	matchedKey := ""
+	for k, e := range s.bootstrapTokens {
+		if now.After(e.exp) {
+			delete(s.bootstrapTokens, k)
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(tok), []byte(k)) == 1 {
+			matchedKey = k
+		}
 	}
-	if subtle.ConstantTimeCompare([]byte(tok), []byte(s.bootstrapToken)) != 1 {
-		return "", "", false
+	if matchedKey == "" {
+		return "", false
 	}
-	s.bootstrapUsed = true
-	s.bootstrapToken = ""
-	return s.sessionToken, s.csrfToken, true
+	delete(s.bootstrapTokens, matchedKey)
+	return s.sessionToken, true
 }
 
 func (s *Server) wrapGlobalSecurity(next http.Handler) http.Handler {
@@ -224,15 +293,22 @@ func (s *Server) wrapGlobalSecurity(next http.Handler) http.Handler {
 			return
 		}
 		// Security headers on every response.
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
 
-		// Anti-CSRF Origin + double-submit X-CSRF validation on all state-changing methods.
+		// Reject cross-origin requests (including cross-port GET fetch/EventSource) whenever Origin is present,
+		// binding Origin strictly to the validated Host.
+		origin := r.Header.Get("Origin")
+		if origin != "" && (origin != "http://"+r.Host || !s.isAllowedOrigin(origin)) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+
+		// Anti-CSRF Origin + X-CSRF validation on all state-changing methods.
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-			origin := r.Header.Get("Origin")
-			if origin == "" || !s.isAllowedOrigin(origin) {
+			if origin == "" {
 				http.Error(w, "forbidden origin", http.StatusForbidden)
 				return
 			}
@@ -245,23 +321,16 @@ func (s *Server) wrapGlobalSecurity(next http.Handler) http.Handler {
 		// Handle one-time bootstrap exchange on GET /?t=...
 		if r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.Query().Get("t") != "" {
 			w.Header().Set("Cache-Control", "no-store")
-			sess, csrf, ok := s.exchangeBootstrap(r.URL.Query().Get("t"))
+			sess, ok := s.exchangeBootstrap(r.URL.Query().Get("t"))
 			if !ok {
 				http.Error(w, "invalid or expired bootstrap token", http.StatusUnauthorized)
 				return
 			}
 			http.SetCookie(w, &http.Cookie{
-				Name:     sessionCookieName,
+				Name:     s.sessionCookieName(),
 				Value:    sess,
 				Path:     "/",
 				HttpOnly: true,
-				SameSite: http.SameSiteStrictMode,
-			})
-			http.SetCookie(w, &http.Cookie{
-				Name:     csrfCookieName,
-				Value:    csrf,
-				Path:     "/",
-				HttpOnly: false,
 				SameSite: http.SameSiteStrictMode,
 			})
 			http.Redirect(w, r, "/", http.StatusFound)
@@ -303,11 +372,13 @@ func (s *Server) registerRoutes(extra ExtraRoutesFunc) {
 		fileServer.ServeHTTP(w, r)
 	})
 
+	s.mux.HandleFunc("/api/v1/auth/csrf", s.requireAuth(s.handleAuthCSRF))
 	s.mux.HandleFunc("/api/v1/health", s.requireAuth(s.handleHealth))
 	s.mux.HandleFunc("/api/v1/status", s.requireAuth(s.handleStatus))
 	s.mux.HandleFunc("/api/v1/events", s.requireAuth(s.handleSSE))
 	s.mux.HandleFunc("/api/v1/search/start", s.requireAuth(s.handleStart))
 	s.mux.HandleFunc("/api/v1/search/stop", s.requireAuth(s.handleStop))
+	s.mux.HandleFunc("/api/v1/search/power", s.requireAuth(s.handleSetPower))
 	s.mux.HandleFunc("/api/v1/jobs", s.requireAuth(s.handleJobs))
 	s.mux.HandleFunc("/api/v1/jobs/checkpoint-info", s.requireAuth(s.handleCheckpointInfo))
 	s.mux.HandleFunc("/api/v1/jobs/resume", s.requireAuth(s.handleResume))
@@ -317,6 +388,7 @@ func (s *Server) registerRoutes(extra ExtraRoutesFunc) {
 	s.mux.HandleFunc("/api/v1/devices", s.requireAuth(s.handleDevices))
 	s.mux.HandleFunc("/api/v1/pattern-info", s.requireAuth(s.handlePatternInfo))
 	s.mux.HandleFunc("/api/v1/settings", s.requireAuth(s.handleSettings))
+	s.mux.HandleFunc("/api/v1/settings/profiles/delete", s.requireAuth(s.handleDeleteProfile))
 	s.mux.HandleFunc("/api/v1/reveal", s.requireAuth(s.handleReveal))
 	s.mux.HandleFunc("/api/v1/open-folder", s.requireAuth(s.handleOpenFolder))
 	s.mux.HandleFunc("/api/v1/diagnostics/doctor", s.requireAuth(s.handleDoctor))
@@ -336,6 +408,17 @@ func WriteJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) handleAuthCSRF(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	s.mu.Lock()
+	tok := s.csrfToken
+	s.mu.Unlock()
+	WriteJSON(w, http.StatusOK, map[string]any{"csrf": tok})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -371,6 +454,9 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "keep-alive")
+
+	s.sseClients.Add(1)
+	defer s.sseClients.Add(-1)
 
 	ch, unsub := s.supervisor.Subscribe()
 	defer unsub()
@@ -410,7 +496,17 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON: " + err.Error()})
 		return
 	}
-	if err := s.validateMultiDeviceBackend(r, spec.Devices, spec.Backend); err != nil {
+	if spec.OutDir != "" || spec.CheckpointPath != "" || spec.ResumeFile != "" {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "custom out_dir, checkpoint_path, and resume_file are not allowed on /api/v1/search/start"})
+		return
+	}
+	for i := range spec.Targets {
+		if spec.Targets[i].OutDir != "" {
+			WriteJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("target %d custom out_dir is not allowed on /api/v1/search/start", i+1)})
+			return
+		}
+	}
+	if err := s.validateSelectedDevicesBackend(r, spec.Devices, spec.Device, spec.Backend); err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
@@ -435,6 +531,32 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, v)
 }
 
+func (s *Server) handleSetPower(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Power int `json:"power"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	if err := dec.Decode(&req); err != nil {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	v, err := s.supervisor.SetPower(req.Power)
+	if err != nil {
+		WriteJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "view": v})
+		return
+	}
+	WriteJSON(w, http.StatusOK, v)
+}
+
+// HasActiveClients reports whether at least one browser SSE stream is currently connected.
+func (s *Server) HasActiveClients() bool {
+	return s.sseClients.Load() > 0
+}
+
 func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
@@ -451,13 +573,137 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, map[string]any{"jobs": list})
 }
 
+type logSessionInfo struct {
+	Name    string `json:"name"`
+	ModTime int64  `json:"mod_time"`
+	Size    int64  `json:"size"`
+	Active  bool   `json:"active"`
+}
+
+func (s *Server) listLogSessions(activeLogPath string) []logSessionInfo {
+	out := []logSessionInfo{}
+	if s.appRoot == "" {
+		return out
+	}
+	logsDir := filepath.Join(s.appRoot, "logs")
+	entries, err := os.ReadDir(logsDir)
+	if err != nil {
+		return out
+	}
+	activeBase := ""
+	if activeLogPath != "" {
+		activeBase = filepath.Base(activeLogPath)
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, "ui-") || !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		out = append(out, logSessionInfo{
+			Name:    name,
+			ModTime: fi.ModTime().Unix(),
+			Size:    fi.Size(),
+			Active:  activeBase != "" && name == activeBase,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Active != out[j].Active {
+			return out[i].Active
+		}
+		if out[i].ModTime != out[j].ModTime {
+			return out[i].ModTime > out[j].ModTime
+		}
+		return out[i].Name > out[j].Name
+	})
+	if len(out) > 40 {
+		out = out[:40]
+	}
+	return out
+}
+
+func (s *Server) resolveLogSessionPath(name string) (string, int, error) {
+	if s.appRoot == "" {
+		return "", http.StatusNotFound, errors.New("logs directory unavailable")
+	}
+	if name == "" || !lock.IsASCII(name) || lock.HasControlASCII(name) ||
+		strings.ContainsAny(name, `/\:`) || strings.Contains(name, "..") ||
+		filepath.Base(name) != name || !strings.HasPrefix(name, "ui-") || !strings.HasSuffix(name, ".log") {
+		return "", http.StatusBadRequest, errors.New("invalid log session file name")
+	}
+	logsDir, err := filepath.Abs(filepath.Join(s.appRoot, "logs"))
+	if err != nil {
+		return "", http.StatusBadRequest, err
+	}
+	if evalDir, err := filepath.EvalSymlinks(logsDir); err == nil {
+		logsDir = evalDir
+	}
+	target := filepath.Join(logsDir, name)
+	fi, err := os.Stat(target)
+	if err != nil || fi.IsDir() {
+		return "", http.StatusNotFound, errors.New("log session not found")
+	}
+	evalTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return "", http.StatusBadRequest, err
+	}
+	rel, err := filepath.Rel(logsDir, evalTarget)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || strings.ContainsAny(rel, `/\`) {
+		return "", http.StatusBadRequest, errors.New("log path escapes logs directory")
+	}
+	return evalTarget, http.StatusOK, nil
+}
+
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 		return
 	}
 	v := s.supervisor.View()
-	lines, err := search.TailLog(v.LogPath, 500)
+	activeLogPath := ""
+	if v.Active {
+		activeLogPath = v.LogPath
+	}
+	sessions := s.listLogSessions(activeLogPath)
+	reqFile := strings.TrimSpace(r.URL.Query().Get("file"))
+
+	targetPath := v.LogPath
+	selectedFile := ""
+	if reqFile != "" {
+		resolved, code, err := s.resolveLogSessionPath(reqFile)
+		if err != nil {
+			WriteJSON(w, code, map[string]any{"error": err.Error()})
+			return
+		}
+		targetPath = resolved
+		selectedFile = reqFile
+	} else if targetPath != "" {
+		if fi, statErr := os.Stat(targetPath); statErr == nil && !fi.IsDir() {
+			selectedFile = filepath.Base(targetPath)
+		} else if len(sessions) > 0 {
+			if resolved, _, err := s.resolveLogSessionPath(sessions[0].Name); err == nil {
+				targetPath = resolved
+				selectedFile = sessions[0].Name
+			} else {
+				targetPath = ""
+			}
+		} else {
+			targetPath = ""
+		}
+	} else if len(sessions) > 0 {
+		if resolved, _, err := s.resolveLogSessionPath(sessions[0].Name); err == nil {
+			targetPath = resolved
+			selectedFile = sessions[0].Name
+		}
+	}
+
+	lines, err := search.TailLog(targetPath, 500)
 	if err != nil {
 		WriteJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -465,7 +711,12 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if lines == nil {
 		lines = []string{}
 	}
-	WriteJSON(w, http.StatusOK, map[string]any{"log_path": v.LogPath, "lines": lines})
+	WriteJSON(w, http.StatusOK, map[string]any{
+		"log_path":      targetPath,
+		"selected_file": selectedFile,
+		"sessions":      sessions,
+		"lines":         lines,
+	})
 }
 
 func (s *Server) getDevicesCached(r *http.Request, forceRefresh bool) (*search.DevicesResponse, error) {
@@ -518,18 +769,23 @@ type patternEstimate struct {
 }
 
 // resolveDeviceForBackend finds the device metadata entry matching C's device/backend
-// selection rules (including auto-remapping device 0 to Host CPU when backend == "cpu").
-// Runtime version and driver version are only attached when effBackend matches the device's
-// primary backend so a dual-backend GPU never attaches CUDA metadata to an OpenCL profile.
-func resolveDeviceForBackend(devs []search.DeviceInfo, reqDevice int, reqBackend string) (name, version, driver, effBackend string) {
+// selection rules (including auto-remapping default device 0 to the first device supporting
+// reqBackend when allowAutoRemap is true and reqBackend is an explicit backend).
+// Returns the resolved device index and type alongside metadata.
+func resolveDeviceForBackend(devs []search.DeviceInfo, reqDevice int, reqBackend string, allowAutoRemap bool) (name, version, driver, effBackend, devType string, resolvedIdx int) {
+	be := strings.ToLower(strings.TrimSpace(reqBackend))
 	effBackend = reqBackend
+	resolvedIdx = reqDevice
 	var matched *search.DeviceInfo
-	if reqBackend == "cpu" && reqDevice == 0 && len(devs) > 0 && devs[0].Type != "cpu" {
+	if allowAutoRemap && reqDevice == 0 && be != "" && be != "auto" {
 		for i := range devs {
-			if devs[i].Type == "cpu" {
+			if deviceSupportsBackend(devs[i], be) {
 				matched = &devs[i]
 				break
 			}
+		}
+		if matched == nil {
+			return "", "", "", be, "", resolvedIdx
 		}
 	}
 	if matched == nil {
@@ -541,26 +797,62 @@ func resolveDeviceForBackend(devs []search.DeviceInfo, reqDevice int, reqBackend
 		}
 	}
 	if matched == nil {
-		return "", "", "", effBackend
+		return "", "", "", effBackend, "", resolvedIdx
 	}
 	name = matched.Name
-	if effBackend == "" || effBackend == "auto" {
+	devType = matched.Type
+	resolvedIdx = matched.Index
+	if be == "" || be == "auto" {
 		effBackend = matched.Backend
+	} else {
+		effBackend = be
 	}
-	if effBackend == matched.Backend {
+	if strings.EqualFold(effBackend, matched.Backend) {
 		version = matched.Version
 		driver = matched.DriverVer
 	}
-	return name, version, driver, effBackend
+	return name, version, driver, effBackend, devType, resolvedIdx
 }
 
-// validateDevicesBackend enforces the unified multi-device contract (matching C main.c):
-// when selecting >1 devices with an explicit backend (not empty / "auto"), every selected
-// device must support that backend; heterogeneous selections (e.g. GPU + CPU) require "auto".
-func validateDevicesBackend(devs []search.DeviceInfo, selDevs []int, reqBackend string) error {
+// deviceSupportsBackend reports whether d supports the lower-cased explicit backend be.
+func deviceSupportsBackend(d search.DeviceInfo, be string) bool {
+	if len(d.Backends) > 0 {
+		for _, b := range d.Backends {
+			if strings.EqualFold(b, be) {
+				return true
+			}
+		}
+		return false
+	}
+	if d.Backend != "" {
+		return strings.EqualFold(d.Backend, be)
+	}
+	// Legacy OpenCL-only DeviceInfo omitting backend/backends defaults to "opencl" for non-CPU devices.
+	if strings.EqualFold(d.Type, "cpu") {
+		return be == "cpu"
+	}
+	return be == "opencl"
+}
+
+// validateDevicesBackend enforces the unified single- and multi-device backend contract
+// (matching C device_select_default): every explicitly selected device must support an explicit
+// backend (not empty/"auto"), while single-device default (len(selDevs)==0, reqDevice==0) matches
+// C's auto-remap to the first available device supporting that backend.
+func validateDevicesBackend(devs []search.DeviceInfo, selDevs []int, reqDevice int, reqBackend string) error {
 	be := strings.ToLower(strings.TrimSpace(reqBackend))
-	if len(selDevs) <= 1 || be == "" || be == "auto" {
+	if be == "" || be == "auto" {
 		return nil
+	}
+	if len(selDevs) == 0 {
+		if reqDevice == 0 {
+			for _, d := range devs {
+				if deviceSupportsBackend(d, be) {
+					return nil
+				}
+			}
+			return fmt.Errorf("backend %q is not supported by any available device", be)
+		}
+		selDevs = []int{reqDevice}
 	}
 	for _, idx := range selDevs {
 		var matched *search.DeviceInfo
@@ -573,40 +865,33 @@ func validateDevicesBackend(devs []search.DeviceInfo, selDevs []int, reqBackend 
 		if matched == nil {
 			return fmt.Errorf("selected device %d was not found in available devices", idx)
 		}
-		supported := false
-		if len(matched.Backends) > 0 {
-			for _, b := range matched.Backends {
-				if strings.EqualFold(b, be) {
-					supported = true
-					break
-				}
+		if !deviceSupportsBackend(*matched, be) {
+			if len(selDevs) > 1 {
+				return fmt.Errorf("backend %q is not supported by device %d (%s); select auto backend for mixed devices",
+					be, matched.Index, matched.Name)
 			}
-		} else if matched.Backend != "" && strings.EqualFold(matched.Backend, be) {
-			supported = true
-		}
-		if !supported {
-			return fmt.Errorf("backend %q is not supported by device %d (%s); select auto backend for mixed devices",
-				be, matched.Index, matched.Name)
+			return fmt.Errorf("backend %q is not supported by device %d (%s)", be, matched.Index, matched.Name)
 		}
 	}
 	return nil
 }
 
-func (s *Server) validateMultiDeviceBackend(r *http.Request, selDevs []int, reqBackend string) error {
+func (s *Server) validateSelectedDevicesBackend(r *http.Request, selDevs []int, reqDevice int, reqBackend string) error {
 	be := strings.ToLower(strings.TrimSpace(reqBackend))
-	if len(selDevs) <= 1 || be == "" || be == "auto" || s.client == nil {
+	if be == "" || be == "auto" || s.client == nil {
 		return nil
 	}
 	resp, err := s.getDevicesCached(r, false)
 	if err != nil || resp == nil {
 		return nil
 	}
-	return validateDevicesBackend(resp.Devices, selDevs, be)
+	return validateDevicesBackend(resp.Devices, selDevs, reqDevice, be)
 }
 
 // resolveDeviceExact looks up a device strictly by its index (used in multi-device mode)
 // and chooses reqBackend only when supported by that device, falling back to its primary backend.
 func resolveDeviceExact(devs []search.DeviceInfo, devIdx int, reqBackend string) (name, version, driver, effBackend, devType string) {
+	be := strings.ToLower(strings.TrimSpace(reqBackend))
 	var matched *search.DeviceInfo
 	for i := range devs {
 		if devs[i].Index == devIdx {
@@ -615,32 +900,76 @@ func resolveDeviceExact(devs []search.DeviceInfo, devIdx int, reqBackend string)
 		}
 	}
 	if matched == nil {
-		return "", "", "", reqBackend, ""
+		return "", "", "", be, ""
 	}
 	name = matched.Name
 	devType = matched.Type
-	effBackend = reqBackend
-	if effBackend == "" || effBackend == "auto" {
+	if be == "" || be == "auto" {
 		effBackend = matched.Backend
-	} else if len(matched.Backends) > 0 {
-		ok := false
-		for _, b := range matched.Backends {
-			if b == effBackend {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			effBackend = matched.Backend
-		}
-	} else if matched.Backend != "" && effBackend != matched.Backend {
+	} else if deviceSupportsBackend(*matched, be) {
+		effBackend = be
+	} else {
 		effBackend = matched.Backend
 	}
-	if effBackend == matched.Backend {
+	if strings.EqualFold(effBackend, matched.Backend) {
 		version = matched.Version
 		driver = matched.DriverVer
 	}
 	return name, version, driver, effBackend, devType
+}
+
+// resolveBenchProfileDevice determines the actual device/backend/runtime to attribute a
+// benchmark profile to. It prefers the actual "Device <name> [<backend>, <runtime>]; self-test OK"
+// line reported by C (so auto-fallback between backends or devices never poisons devs[0]'s
+// profile), matching back to devs (preferring reqDevice on identical dual-GPU models) for
+// resolved index and driver version; falls back to resolveDeviceForBackend if absent.
+func resolveBenchProfileDevice(devs []search.DeviceInfo, reqDevice int, reqBackend, output string) (gpuName, openclVer, driverVer, effBackend string, resolvedDev int) {
+	if actualName, actualBe, actualVer, ok := diag.ParseBenchDevice(output); ok {
+		gpuName = actualName
+		effBackend = actualBe
+		openclVer = actualVer
+		resolvedDev = reqDevice
+		var matched *search.DeviceInfo
+		// Prefer reqDevice when multiple identical GPUs share the same Name.
+		for i := range devs {
+			if devs[i].Index == reqDevice && strings.EqualFold(devs[i].Name, actualName) && deviceSupportsBackend(devs[i], actualBe) {
+				matched = &devs[i]
+				break
+			}
+		}
+		if matched == nil {
+			for i := range devs {
+				if strings.EqualFold(devs[i].Name, actualName) && deviceSupportsBackend(devs[i], actualBe) {
+					matched = &devs[i]
+					break
+				}
+			}
+		}
+		if matched == nil {
+			for i := range devs {
+				if strings.EqualFold(devs[i].Name, actualName) {
+					matched = &devs[i]
+					break
+				}
+			}
+		}
+		if matched != nil {
+			gpuName = matched.Name
+			resolvedDev = matched.Index
+			if strings.EqualFold(actualBe, matched.Backend) {
+				if openclVer == "" {
+					openclVer = matched.Version
+				}
+				driverVer = matched.DriverVer
+			}
+		}
+		return gpuName, openclVer, driverVer, effBackend, resolvedDev
+	}
+	n, v, drv, eb, _, rIdx := resolveDeviceForBackend(devs, reqDevice, reqBackend, true)
+	if n == "" {
+		n = "Unknown GPU"
+	}
+	return n, v, drv, eb, rIdx
 }
 
 // handlePatternInfo continues below.
@@ -690,16 +1019,11 @@ func (s *Server) handlePatternInfo(w http.ResponseWriter, r *http.Request) {
 			var firstProf *config.BenchProfile
 			for _, devIdx := range uniqDevs {
 				var gpuName, openclVer, driverVer, effBackend, devType string
+				resolvedIdx := devIdx
 				if len(uniqDevs) > 1 {
 					gpuName, openclVer, driverVer, effBackend, devType = resolveDeviceExact(devList, devIdx, spec.Backend)
 				} else {
-					gpuName, openclVer, driverVer, effBackend = resolveDeviceForBackend(devList, devIdx, spec.Backend)
-					for _, d := range devList {
-						if d.Name == gpuName && d.Backend == effBackend {
-							devType = d.Type
-							break
-						}
-					}
+					gpuName, openclVer, driverVer, effBackend, devType, resolvedIdx = resolveDeviceForBackend(devList, devIdx, spec.Backend, len(spec.Devices) == 0)
 				}
 				if gpuName == "" {
 					continue
@@ -717,7 +1041,7 @@ func (s *Server) handlePatternInfo(w http.ResponseWriter, r *http.Request) {
 					Form:    resp.Form,
 					Power:   spec.Power,
 					Threads: qThreads,
-					Device:  devIdx,
+					Device:  resolvedIdx,
 					Verify:  spec.Verify,
 				})
 				if prof != nil && prof.Rate > 0 {
@@ -780,7 +1104,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		WriteJSON(w, http.StatusOK, cfg)
 	case http.MethodPut:
-		var incoming config.Settings
+		incoming := config.DefaultSettings()
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 		if err := dec.Decode(&incoming); err != nil {
 			WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON: " + err.Error()})
@@ -795,4 +1119,29 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	default:
 		WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 	}
+}
+
+func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if s.store == nil {
+		WriteJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "config store unavailable"})
+		return
+	}
+	var req struct {
+		Key string `json:"key"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+	if err := dec.Decode(&req); err != nil {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	saved, err := s.store.DeleteBenchProfile(req.Key)
+	if err != nil {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	WriteJSON(w, http.StatusOK, saved)
 }

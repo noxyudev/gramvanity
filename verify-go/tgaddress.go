@@ -58,6 +58,9 @@ func tgAddress(anchorPub ed25519.PublicKey, testnet bool) (*address.Address, str
 }
 
 func tgCheck(words []string, net string) map[string]any {
+	if net != "" && net != "mainnet" && net != "testnet" {
+		return map[string]any{"error": "tg: unsupported net (expected mainnet or testnet)"}
+	}
 	if len(words) != 12 && len(words) != 24 {
 		return map[string]any{"error": "tg: the phrase must have 12 (anchor only) or 24 (anchor + signing) words"}
 	}
@@ -71,6 +74,7 @@ func tgCheck(words []string, net string) map[string]any {
 	if err != nil {
 		return map[string]any{"error": err.Error()}
 	}
+	defer clear(anchorKey)
 	anchorPub := anchorKey.Public().(ed25519.PublicKey)
 	_, uq, eq, err := tgAddress(anchorPub, testnet)
 	if err != nil {
@@ -80,17 +84,26 @@ func tgCheck(words []string, net string) map[string]any {
 	if len(signing) > 0 {
 		bipValid = bipValid && bip39.IsMnemonicValid(strings.Join(signing, " "))
 	}
-	_, errTon := wallet.SeedToPrivateKeyWithOptions(anchor)
+	anchorTonKey, errTon := wallet.SeedToPrivateKeyWithOptions(anchor)
+	clear(anchorTonKey)
+	tonValid := errTon == nil
 	out := map[string]any{
 		"uq": uq, "eq": eq, "pub": hex.EncodeToString(anchorPub), "as": "tg",
-		"bip39Valid": bipValid, "tonValid": errTon == nil,
+		"bip39Valid": bipValid, "tonValid": tonValid,
 	}
 	if len(signing) == 12 {
 		signKey, err := tgKeyOf(signing)
 		if err != nil {
 			return map[string]any{"error": err.Error()}
 		}
+		defer clear(signKey)
 		out["signpub"] = hex.EncodeToString(signKey.Public().(ed25519.PublicKey))
+		signTonKey, errSignTon := wallet.SeedToPrivateKeyWithOptions(signing)
+		clear(signTonKey)
+		out["signTonValid"] = errSignTon == nil
+		if errSignTon == nil {
+			out["tonValid"] = true
+		}
 	}
 	return out
 }

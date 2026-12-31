@@ -53,7 +53,7 @@ environment does not match, stop and report it; do not switch compilers or shell
 The full Windows build is run from the repository root:
 
 ```bash
-bash ./build-windows.sh
+bash ./tools/build-windows.sh
 ```
 
 Fast iteration inside `opencl/`:

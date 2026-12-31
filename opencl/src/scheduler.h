@@ -125,8 +125,12 @@ void sched_complete_bip(RangeScheduler *rs, int slot, uint32_t done_count);
 void sched_cancel_bip(RangeScheduler *rs, int slot);
 
 // EN: Allocates the next ton-24 stage-1 slice (drains backfill before fresh cursor indices).
+// EN: When ton_fifo_n >= TON_FIFO_HIGH_WATER, stage-2-capable workers (is_gpu || n_gpu_workers==0)
+// EN: return 0 immediately instead of blocking so they loop back and drain ton_fifo.
 // RU: Выделяет следующий срез стадии 1 ton-24 (сначала backfill, потом свежие индексы).
-int sched_alloc_ton_s1(RangeScheduler *rs, uint32_t want, int *slot_out,
+// RU: При ton_fifo_n >= TON_FIFO_HIGH_WATER воркеры стадии 2 (is_gpu || n_gpu_workers==0)
+// RU: сразу возвращают 0 вместо блокировки, чтобы вернуться и разобрать ton_fifo.
+int sched_alloc_ton_s1(RangeScheduler *rs, uint32_t want, int is_gpu, int *slot_out,
                        uint64_t *base_out, uint32_t *got_out, int *backfill_out);
 // EN: Takes ownership of `local_surv` (heap-allocated or NULL when n_local == 0).
 // EN: Returns 0 on success, -1 on OOM while merging into ton_fifo (head span stays unpopped
@@ -134,7 +138,8 @@ int sched_alloc_ton_s1(RangeScheduler *rs, uint32_t want, int *slot_out,
 // RU: Забирает владение `local_surv` (из кучи или NULL при n_local == 0).
 // RU: Возвращает 0 при успехе, -1 при OOM при слиянии в ton_fifo (голова кольца остаётся
 // RU: нетронутой, и det.s1_next не сдвигается мимо неслитых выживших).
-int  sched_complete_ton_s1(RangeScheduler *rs, int slot, TonCand *local_surv, uint32_t n_local);
+int  sched_complete_ton_s1(RangeScheduler *rs, int slot, uint32_t done_count,
+                           TonCand *local_surv, uint32_t n_local);
 void sched_cancel_ton_s1(RangeScheduler *rs, int slot);
 
 // EN: Pops up to `maxn` FIFO survivors for ton-24 stage 2. When !is_gpu and GPU workers exist,

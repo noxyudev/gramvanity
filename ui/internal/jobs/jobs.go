@@ -28,6 +28,7 @@ type Summary struct {
 	Live           bool                  `json:"live"`
 	PID            int                   `json:"pid,omitempty"`
 	HitFiles       []string              `json:"hit_files"`
+	DiskHits       []search.StatusHit    `json:"disk_hits,omitempty"`
 	Mode           string                `json:"mode,omitempty"`
 	State          string                `json:"state,omitempty"`
 	Reason         *string               `json:"reason,omitempty"`
@@ -39,7 +40,7 @@ type Summary struct {
 	UIJob          *search.UIJobMetadata `json:"ui_job,omitempty"`
 }
 
-// ValidateManagedPath verifies targetPath is strictly inside <appRoot>/data or <appRoot>/results.
+// ValidateManagedPath verifies targetPath is strictly inside <appRoot>/data/jobs or <appRoot>/results.
 // Prevents path traversal (..) and symlink escapes outside the allowed roots.
 func ValidateManagedPath(appRoot, targetPath string) (string, error) {
 	return lock.ValidateManagedPath(appRoot, targetPath, false)
@@ -94,7 +95,7 @@ func inspectJobDir(id, jdir, source string) Summary {
 	if fi, err := os.Stat(jdir); err == nil {
 		s.ModTime = fi.ModTime().Unix()
 	}
-	if raw, err := os.ReadFile(filepath.Join(jdir, "ui-job.json")); err == nil {
+	if raw, err := lock.ReadFileShared(filepath.Join(jdir, "ui-job.json")); err == nil {
 		var meta search.UIJobMetadata
 		if json.Unmarshal(raw, &meta) == nil {
 			s.HasUIJob = true
@@ -127,6 +128,7 @@ func inspectJobDir(id, jdir, source string) Summary {
 		}
 	}
 	if st, err := search.ReadStatusFile(filepath.Join(jdir, "status.json")); err == nil {
+		st.RecentHits = search.MergeDiskHits(jdir, st.RecentHits)
 		s.HasStatus = true
 		s.Status = st
 		s.Mode = st.Mode
@@ -134,6 +136,34 @@ func inspectJobDir(id, jdir, source string) Summary {
 		s.Reason = st.Reason
 		s.Phrases = st.Phrases
 		s.Hits = st.Hits
+		if !s.Live && !st.IsTerminal() {
+			reason := "process_gone"
+			s.State = "failed"
+			s.Reason = &reason
+		}
+	} else {
+		if !s.Live {
+			isMerged := (s.UIJob != nil && s.UIJob.Merged) || strings.HasPrefix(id, "job-merged-")
+			if isMerged {
+				s.State = "merged"
+			} else if s.HasCheckpoint {
+				s.State = "stopped"
+			}
+			if s.UIJob != nil {
+				if s.Phrases == "" && s.UIJob.MergedDone != "" {
+					s.Phrases = s.UIJob.MergedDone
+				}
+				if s.Hits == 0 && s.UIJob.MergedHits > 0 {
+					s.Hits = s.UIJob.MergedHits
+				}
+			}
+		}
+		if diskHits := search.ReadDiskHits(jdir); len(diskHits) > 0 {
+			s.DiskHits = diskHits
+			if s.Hits == 0 {
+				s.Hits = len(diskHits)
+			}
+		}
 	}
 	if entries, err := os.ReadDir(jdir); err == nil {
 		for _, e := range entries {
@@ -170,7 +200,11 @@ func DeleteJob(appRoot, jobDir string) error {
 		return fmt.Errorf("refusing to delete non-job directory: %s", clean)
 	}
 	if rl, err := search.ReadRunLock(filepath.Join(clean, "run.lock")); err == nil && rl.PID > 0 && rl.ProcStart != "" {
-		if alive, verified, verr := lock.VerifyProcess(rl.PID, rl.ProcStart); verr == nil && alive && verified {
+		alive, verified, verr := lock.VerifyProcess(rl.PID, rl.ProcStart)
+		if verr != nil {
+			return fmt.Errorf("cannot verify whether job process %d is running: %w", rl.PID, verr)
+		}
+		if alive && verified {
 			return errors.New("cannot delete a running job; stop it first")
 		}
 	}

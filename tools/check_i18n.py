@@ -19,6 +19,8 @@ PAIRS = [
     ("docs/tg-wallet.md", "docs/tg-wallet.ru.md"),
     ("docs/release-process.md", "docs/release-process.ru.md"),
     ("CHANGELOG.md", "CHANGELOG.ru.md"),
+    ("SECURITY.md", "SECURITY.ru.md"),
+    ("CONTRIBUTING.md", "CONTRIBUTING.ru.md"),
 ]
 
 HEAD_LINES = 5

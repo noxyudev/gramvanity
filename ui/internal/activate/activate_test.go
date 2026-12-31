@@ -105,4 +105,11 @@ func main() {
 	if strings.Contains(string(rawJSON), "abandon") {
 		t.Fatalf("activate JSON response MUST NEVER contain seed phrase: %s", string(rawJSON))
 	}
+
+	// 3. Requesting testnet on a mainnet checkpoint must be rejected (prevents address/network mismatch).
+	if _, err := Run(context.Background(), cli, fakeW5, Request{
+		Checkpoint: ckpt, Index: "0", Action: "check", Net: "testnet",
+	}); err == nil || !strings.Contains(err.Error(), "does not match checkpoint network") {
+		t.Fatalf("expected network mismatch error, got %v", err)
+	}
 }

@@ -16,10 +16,13 @@ import (
 	"time"
 )
 
+const maxRPCResponseBytes = 8 << 20 // EN: 8 MiB response body cap | RU: лимит тела ответа 8 МиБ
+
 type tgRPC struct {
-	base   string
-	apiKey string
-	http   *http.Client
+	base       string
+	apiKey     string
+	http       *http.Client
+	retryDelay func(attempt int) time.Duration // EN: optional test hook for backoff delay | RU: хук задержки для тестов
 }
 
 type tgRPCResponse struct {
@@ -35,6 +38,13 @@ type tgNumber string
 func (n *tgNumber) UnmarshalJSON(b []byte) error {
 	*n = tgNumber(strings.TrimSpace(strings.Trim(string(b), `"`)))
 	return nil
+}
+
+func isRetryableRPCStatus(code int) bool {
+	return code == http.StatusTooManyRequests ||
+		code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout
 }
 
 func (r *tgRPC) call(path string, body any) (json.RawMessage, error) {
@@ -62,14 +72,28 @@ func (r *tgRPC) call(path string, body any) (json.RawMessage, error) {
 		if err != nil {
 			return nil, err
 		}
-		data, readErr := io.ReadAll(res.Body)
-		res.Body.Close()
-		if res.StatusCode == http.StatusTooManyRequests && attempt < 5 {
-			time.Sleep(time.Duration(1200*(attempt+1)) * time.Millisecond)
+		if isRetryableRPCStatus(res.StatusCode) && attempt < 5 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+			res.Body.Close()
+			delay := time.Duration(1200*(attempt+1)) * time.Millisecond
+			if r.retryDelay != nil {
+				delay = r.retryDelay(attempt)
+			}
+			if delay > 0 {
+				time.Sleep(delay)
+			}
 			continue
 		}
+		data, readErr := io.ReadAll(io.LimitReader(res.Body, maxRPCResponseBytes+1))
+		res.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("toncenter: read error (HTTP %d): %w", res.StatusCode, readErr)
+		}
+		if len(data) > maxRPCResponseBytes {
+			return nil, fmt.Errorf("toncenter: response body exceeds %d bytes limit (HTTP %d)", maxRPCResponseBytes, res.StatusCode)
+		}
 		var out tgRPCResponse
-		if readErr != nil || json.Unmarshal(data, &out) != nil || !out.OK {
+		if json.Unmarshal(data, &out) != nil || !out.OK {
 			if out.Error != "" {
 				return nil, fmt.Errorf("toncenter: %s", out.Error)
 			}

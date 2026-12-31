@@ -82,6 +82,7 @@ static JsonBuf status_jb;      // EN: preallocated at init, reused under status_
                                // RU: выполняться на пути die())
 static double window_start;    // EN: rate window anchor, monotonic clock | RU: якорь окна rate, монотонные часы
 static double window_done;     // EN: total_done at the anchor | RU: total_done в якоре
+static int window_reset_needed; // EN: set by status_set_power under status_lock | RU: ставит status_set_power под status_lock
 static double last_write;      // EN: monotonic time of the last completed write | RU: монотонное время последней записи
 static StatusState cur_state = ST_STARTING;
 static char cur_reason[24];    // EN: "" = null | RU: "" = null
@@ -275,7 +276,7 @@ static void build_record(StatusState st, const char *reason, const char *message
     jb_string(jb, MODE_NAME[opt.mode]);
     jb_printf(jb, ",\"form\":\"%s\",\"net\":\"%s\",\"power\":%d,\"threads\":%d,\"device\":%d",
               form_id(), opt.testnet ? "testnet" : "mainnet",
-              opt.power, opt.threads, opt.device);
+              __atomic_load_n(&opt.power, __ATOMIC_RELAXED), opt.threads, opt.device);
     jb_printf(jb, ",\"gpu\":");
     jb_string(jb, cfg_gpu);
     jb_printf(jb, ",\"opencl\":");
@@ -297,6 +298,15 @@ static void build_record(StatusState st, const char *reason, const char *message
     // RU: rate по скользящему окну (около 30 с или с начала запуска, если окно короче); окно
     // RU: сдвигается после достаточно длинного промежутка - так же, как строка прогресса раз
     // RU: в 30 секунд сбрасывает свои курсоры
+    if (window_reset_needed) {
+        window_reset_needed = 0;
+        window_start = now_mono;
+        window_done = s->total_done;
+        for (int i = 0; i < s->n_devs && i < STATUS_DEVICES_MAX; i++) {
+            window_dev_done[i] = s->devs[i].phrases;
+            window_dev_rate[i] = 0;
+        }
+    }
     double rate = 0;
     double el = now_mono - window_start;
     if (el > 0 && s->total_done - window_done > 0) rate = (s->total_done - window_done) / el;
@@ -548,6 +558,19 @@ void status_set_devices(const StatusDevice *devs, int n) {
     if (status_inited) mutex_unlock(&status_lock);
 }
 
+void status_set_power(int power) {
+    if (power < 1 || power > 100) return;
+    mutex_lock(&stat_lock);
+    for (int i = 0; i < cfg_n_devs && i < STATUS_DEVICES_MAX; i++)
+        cfg_devs[i].power = power;
+    mutex_unlock(&stat_lock);
+    if (status_inited) mutex_lock(&status_lock);
+    for (int i = 0; i < retained_n_devs && i < STATUS_DEVICES_MAX; i++)
+        retained_devs[i].power = power;
+    window_reset_needed = 1;
+    if (status_inited) mutex_unlock(&status_lock);
+}
+
 void status_update_device(int slot, uint64_t phrases, uint32_t batch_n, const char *state) {
     if (slot < 0 || slot >= STATUS_DEVICES_MAX) return;
     char st_copy[16];
@@ -607,6 +630,7 @@ int status_init(const char *path, int interval_ms_arg) {
     double expected = expected_tries_remaining(&active_t);
     window_start = now_sec();
     window_done = s.total_done; // EN: the rate measures this session, not the restored work | RU: rate меряет текущий запуск, не восстановленную работу
+    window_reset_needed = 0;
     last_write = 0;
 
     mutex_lock(&status_lock);

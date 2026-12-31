@@ -37,6 +37,8 @@ struct ComputeContext {
     CUstream stream;
     CUdeviceptr d_edtab;
     CudaBufSlot slots[CUDA_BUF_SLOTS];
+    uint64_t global_mem;
+    uint64_t max_alloc;
     unsigned int block;
     uint32_t chunk_iters;
     double last_iter_time;
@@ -110,6 +112,19 @@ static char *join_ptx(void) {
     return buf;
 }
 
+// EN: Embedded CUDA PTX targets sm_52 (Maxwell 2.0+). Skip older sm_50 GPUs so they fall back
+// EN: cleanly to OpenCL instead of failing cuModuleLoadData().
+// RU: Встроенный CUDA PTX собран под sm_52 (Maxwell 2.0+). Пропускаем более старые sm_50 GPU,
+// RU: чтобы они спокойно работали через OpenCL вместо сбоя в cuModuleLoadData().
+static int cuda_dev_supported_cc(CUdevice dev) {
+    int maj = 0, min = 0;
+    if (g_cu.cuDeviceGetAttribute(&maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) == CUDA_SUCCESS &&
+        g_cu.cuDeviceGetAttribute(&min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) == CUDA_SUCCESS) {
+        return (maj > 5) || (maj == 5 && min >= 2);
+    }
+    return 1;
+}
+
 static int cuda_probe(char *diag, size_t diag_cap) {
     if (!cuda_check_driver(diag, diag_cap)) return 0;
     int count = 0;
@@ -119,7 +134,14 @@ static int cuda_probe(char *diag, size_t diag_cap) {
             snprintf(diag, diag_cap, "no CUDA devices found (rc=%d)", rc);
         return 0;
     }
-    return 1;
+    for (int i = 0; i < count; i++) {
+        CUdevice dev = 0;
+        if (g_cu.cuDeviceGet(&dev, i) == CUDA_SUCCESS && cuda_dev_supported_cc(dev))
+            return 1;
+    }
+    if (diag && diag_cap)
+        snprintf(diag, diag_cap, "no CUDA device with compute capability >= 5.2");
+    return 0;
 }
 
 static int cuda_enumerate(BackendDeviceDesc *out, int max) {
@@ -132,6 +154,7 @@ static int cuda_enumerate(BackendDeviceDesc *out, int max) {
     for (int i = 0; i < count && n < max; i++) {
         CUdevice dev = 0;
         if (g_cu.cuDeviceGet(&dev, i) != CUDA_SUCCESS) continue;
+        if (!cuda_dev_supported_cc(dev)) continue;
         BackendDeviceDesc *d = &out[n];
         memset(d, 0, sizeof *d);
         d->backend = BACKEND_CUDA;
@@ -142,8 +165,10 @@ static int cuda_enumerate(BackendDeviceDesc *out, int max) {
             snprintf(d->name, sizeof d->name, "CUDA Device %d", i);
         d->name[sizeof d->name - 1] = 0;
         size_t gmem = 0;
-        if (g_cu.cuDeviceTotalMem(&gmem, dev) == CUDA_SUCCESS)
+        if (g_cu.cuDeviceTotalMem(&gmem, dev) == CUDA_SUCCESS) {
             d->global_mem = (uint64_t)gmem;
+            d->max_alloc = (uint64_t)gmem;
+        }
         int sm = 0, integrated = 0;
         if (g_cu.cuDeviceGetAttribute(&sm, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) == CUDA_SUCCESS)
             d->compute_units = sm > 0 ? (uint32_t)sm : 0;
@@ -227,6 +252,15 @@ static ComputeContext *cuda_ctx_create(const BackendDeviceDesc *dev, int compute
         return NULL;
     }
     ctx->dev = (CUdevice)(intptr_t)dev->native_handle;
+    ctx->global_mem = dev->global_mem;
+    ctx->max_alloc = dev->max_alloc ? dev->max_alloc : dev->global_mem;
+    if (!ctx->global_mem) {
+        size_t gmem = 0;
+        if (g_cu.cuDeviceTotalMem(&gmem, ctx->dev) == CUDA_SUCCESS) {
+            ctx->global_mem = (uint64_t)gmem;
+            if (!ctx->max_alloc) ctx->max_alloc = (uint64_t)gmem;
+        }
+    }
     ctx->chunk_iters = 64;
     ctx->block = 64;
 
@@ -559,10 +593,8 @@ static void cuda_set_chunk_iters(ComputeContext *ctx, uint32_t chunk_iters) {
 }
 
 static void cuda_batch_bounds(const ComputeContext *ctx, int mode, uint32_t *init_n, uint32_t *max_n) {
-    (void)ctx;
     (void)mode;
-    if (init_n) *init_n = 16384u;
-    if (max_n) *max_n = (1u << 20);
+    backend_gpu_batch_bounds(ctx ? ctx->global_mem : 0, ctx ? ctx->max_alloc : 0, init_n, max_n);
 }
 
 const ComputeBackend g_backend_cuda = {

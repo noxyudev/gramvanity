@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,7 +15,7 @@ import (
 	"gramvanity/ui/internal/search"
 )
 
-// handleCheckpointInfo runs --checkpoint-info FILE --json for a checkpoint strictly inside data/ or results/.
+// handleCheckpointInfo runs --checkpoint-info FILE --json for a checkpoint strictly inside data/jobs/ or results/.
 func (s *Server) handleCheckpointInfo(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
@@ -43,7 +44,7 @@ func (s *Server) handleCheckpointInfo(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, info)
 }
 
-// handleResume starts a resumed search from an existing checkpoint strictly inside data/ or results/.
+// handleResume starts a resumed search from an existing checkpoint strictly inside data/jobs/ or results/.
 // Never passes patterns, targets, mode, form, or net — the checkpoint owns them (plan PR 5).
 func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -74,6 +75,10 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid checkpoint path: " + err.Error()})
 		return
 	}
+	if _, err := lock.ValidateManagedPath(s.appRoot, filepath.Dir(cleanCP), true); err != nil {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "checkpoint must reside inside a job subdirectory: " + err.Error()})
+		return
+	}
 	fi, err := os.Stat(cleanCP)
 	if err != nil || fi.IsDir() {
 		WriteJSON(w, http.StatusNotFound, map[string]any{"error": "checkpoint file not found"})
@@ -89,6 +94,7 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 	}
 	spec := search.SearchSpec{
 		ResumeFile:  cleanCP,
+		OutDir:      filepath.Dir(cleanCP),
 		Tries:       req.Tries,
 		StopAfter:   req.StopAfter,
 		ResumeCount: req.ResumeCount,
@@ -101,7 +107,7 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		Verify:      verify,
 		Lang:        req.Lang,
 	}
-	if err := s.validateMultiDeviceBackend(r, spec.Devices, spec.Backend); err != nil {
+	if err := s.validateSelectedDevicesBackend(r, spec.Devices, spec.Device, spec.Backend); err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
@@ -138,6 +144,7 @@ func (s *Server) handleMerge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cleanInputs := make([]string, 0, len(req.Inputs))
+	sourceJobIDs := make([]string, 0, len(req.Inputs))
 	var refMode, refForm, refNet string
 	for i, raw := range req.Inputs {
 		clean, err := lock.ValidateManagedPath(s.appRoot, strings.TrimSpace(raw), true)
@@ -178,6 +185,7 @@ func (s *Server) handleMerge(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cleanInputs = append(cleanInputs, cpPath)
+		sourceJobIDs = append(sourceJobIDs, filepath.Base(filepath.Dir(cpPath)))
 	}
 
 	rnd, err := lock.GenerateHexToken(2)
@@ -198,11 +206,39 @@ func (s *Server) handleMerge(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+
+	// Persist ui-job.json immediately so History displays full targets, mode/form/net,
+	// merged status, and combined phrase count even before the first Resume.
+	mergedCP := filepath.Join(outDir, "job.checkpoint")
+	mergedMeta := search.UIJobMetadata{
+		V:          1,
+		JobID:      jobID,
+		Created:    float64(time.Now().UnixMilli()) / 1000.0,
+		Merged:     true,
+		MergedFrom: sourceJobIDs,
+		Spec: search.SearchSpec{
+			Mode: refMode,
+			Form: refForm,
+			Net:  refNet,
+		},
+	}
+	if mergedInfo, cerr := s.client.CheckpointInfo(r.Context(), mergedCP); cerr == nil && mergedInfo != nil {
+		mergedMeta.Spec = search.SearchSpecFromCheckpointInfo(mergedInfo)
+		mergedMeta.MergedDone = mergedInfo.Done
+		if n, perr := strconv.Atoi(strings.TrimSpace(mergedInfo.UniqueHits)); perr == nil && n > 0 {
+			mergedMeta.MergedHits = n
+		}
+	}
+	if data, merr := json.MarshalIndent(mergedMeta, "", "  "); merr == nil {
+		data = append(data, '\n')
+		_ = lock.WriteFileAtomic(filepath.Join(outDir, "ui-job.json"), data, true)
+	}
+
 	WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":              true,
 		"job_id":          jobID,
 		"job_dir":         outDir,
-		"checkpoint_path": filepath.Join(outDir, "job.checkpoint"),
+		"checkpoint_path": mergedCP,
 		"output":          out,
 	})
 }

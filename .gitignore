@@ -1,11 +1,12 @@
 # results contain seed phrases: never commit them
 results/
 
-# app-managed data: PR 1 creates data/locks; PR 2+ adds data/jobs, logs, config
+# runtime app-managed data
 /data/
 /logs/
 /config/
 
+# local scratch directory
 temp/
 
 # build outputs
@@ -17,10 +18,13 @@ ui/gramvanity-ui
 ui/gramvanity-ui.exe
 *.exe~
 
-# local agent config and project images: social preview only, never commit
-.agents/
-.zcodeignore
-.zcode/
-logo.png
-preview.png
+# Python cache
 __pycache__/
+*.py[cod]
+
+# logs, temp and OS/editor files
+*.log
+*.tmp
+*.swp
+.DS_Store
+Thumbs.db

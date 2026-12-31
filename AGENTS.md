@@ -75,7 +75,7 @@ command -v gcc make go
 - GCC target `x86_64-w64-mingw32`;
 - GCC, make, OpenCL headers/ICD loader, Go; Python 3 only for `make embed`.
 
-Go may be absent from the UCRT64 PATH; `build-windows.sh` automatically looks in
+Go may be absent from the UCRT64 PATH; `tools/build-windows.sh` automatically looks in
 `C:\Program Files\Go\bin`.
 
 Do not replace UCRT64 with MINGW64, MSYS, Git Bash or WSL. Do not reinstall tools that are already
@@ -90,9 +90,9 @@ GPU: first determine where the command actually runs.
 The full Windows build is one script from the repository root:
 
 ```bash
-bash ./build-windows.sh
-bash ./build-windows.sh --clean     # remove old binaries and rebuild
-bash ./build-windows.sh --check     # build + selftest-det + go vet/test
+bash ./tools/build-windows.sh
+bash ./tools/build-windows.sh --clean     # remove old binaries and rebuild
+bash ./tools/build-windows.sh --check     # build + selftest-det + go vet/test
 ```
 
 The script checks the environment and tools, builds `verify-go/w5addr.exe`, then
@@ -113,7 +113,7 @@ make -C opencl
 go build -o verify-go/w5addr ./verify-go
 ```
 
-Do not duplicate the whole sequence by hand when `build-windows.sh` works. If a build fails: read the
+Do not duplicate the whole sequence by hand when `tools/build-windows.sh` works. If a build fails: read the
 full output, identify the stage, check the environment and dependencies, and fix the specific cause.
 Do not report a successful build before checking the output files.
 

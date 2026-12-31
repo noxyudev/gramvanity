@@ -25,7 +25,7 @@ func TestBuildSearchArgsGolden(t *testing.T) {
 			want: []string{
 				"--mode", "tg-wallet", "--form", "uq", "--net", "mainnet",
 				"--out", "D:/jobs/job-1",
-				"--power", "65", "--device", "0", "--verify",
+				"--power", "65", "--verify",
 				"--status", "D:/jobs/job-1/status.json", "--status-interval", "2000",
 				"--control", "D:/jobs/job-1/control-a1.txt",
 				"--target", "HELLO", "--suffix", "HELLO", "--count", "1",
@@ -39,7 +39,7 @@ func TestBuildSearchArgsGolden(t *testing.T) {
 			},
 			want: []string{
 				"--mode", "tg-wallet", "--form", "uq", "--net", "mainnet",
-				"--power", "100", "--device", "0", "--no-verify",
+				"--power", "100", "--no-verify",
 				"--target", "--suffix", "777",
 			},
 		},
@@ -72,7 +72,7 @@ func TestBuildSearchArgsGolden(t *testing.T) {
 			},
 			want: []string{
 				"--mode", "bip39-24", "--form", "uq", "--net", "mainnet",
-				"--power", "50", "--device", "0", "--verify",
+				"--power", "50", "--verify",
 				"--target", "--suffix", "TON",
 			},
 		},
@@ -85,7 +85,7 @@ func TestBuildSearchArgsGolden(t *testing.T) {
 			want: []string{
 				"--mode", "ton-24", "--form", "uq", "--net", "mainnet",
 				"--start-offset", "1000", "--stop-after", "5000",
-				"--power", "65", "--device", "0", "--verify",
+				"--power", "65", "--verify",
 				"--target", "--prefix", "[A-D]TON",
 			},
 		},
@@ -97,7 +97,7 @@ func TestBuildSearchArgsGolden(t *testing.T) {
 			},
 			want: []string{
 				"--mode", "tg-wallet", "--form", "uq", "--net", "testnet",
-				"--power", "65", "--device", "0", "--verify",
+				"--power", "65", "--verify",
 				"--target", "--suffix", "TEST",
 			},
 		},
@@ -111,7 +111,7 @@ func TestBuildSearchArgsGolden(t *testing.T) {
 			},
 			want: []string{
 				"--resume", "D:/jobs/job-1/job.checkpoint", "--tries", "100000", "--count", "5",
-				"--power", "70", "--device", "0", "--verify",
+				"--power", "70", "--verify",
 				"--status", "D:/jobs/job-1/status.json", "--status-interval", "2000",
 				"--control", "D:/jobs/job-1/control-2.txt",
 			},
@@ -127,7 +127,7 @@ func TestBuildSearchArgsGolden(t *testing.T) {
 			want: []string{
 				"--mode", "tg-wallet", "--form", "uq", "--net", "mainnet",
 				"--out", "C:/Program Data/My Jobs/job 1",
-				"--power", "65", "--device", "0", "--verify",
+				"--power", "65", "--verify",
 				"--status", "C:/Program Data/My Jobs/job 1/status.json", "--status-interval", "2000",
 				"--control", "C:/Program Data/My Jobs/job 1/control-1.txt",
 				"--target", "--suffix", "OK",
@@ -142,7 +142,7 @@ func TestBuildSearchArgsGolden(t *testing.T) {
 			want: []string{
 				"--mode", "tg-wallet", "--form", "uq", "--net", "mainnet",
 				"--checkpoint", "D:/ckpts/a.checkpoint",
-				"--power", "65", "--device", "0", "--verify",
+				"--power", "65", "--verify",
 				"--target", "--suffix", "AA",
 			},
 		},
@@ -278,6 +278,43 @@ func TestUtilityArgBuildersNeverEmitDeriveOrStatusOnBench(t *testing.T) {
 	if _, err := BuildRevealArgs("D:/jobs/job-1/job.checkpoint", "notanumber"); err == nil {
 		t.Fatal("expected error for non-numeric reveal index")
 	}
+}
+
+func TestBuildSearchArgsIgnoresUITargetsAndGroupMetadata(t *testing.T) {
+	grp0 := 0
+	spec := SearchSpec{
+		Mode:   "tg-wallet",
+		Form:   "uq",
+		Net:    "mainnet",
+		Power:  65,
+		Verify: true,
+		Targets: []TargetSpec{
+			{Label: "XXXX", Suffixes: []string{"XXXX"}, Count: 1, Group: &grp0},
+			{Label: "YYYY", Suffixes: []string{"YYYY"}, Count: 1, Group: &grp0},
+		},
+		UITargets: []TargetSpec{
+			{Label: "XXXX", Suffixes: []string{"XXXX", "YYYY"}, Count: 1, AllPatterns: true},
+		},
+	}
+	got, err := BuildSearchArgs(spec)
+	if err != nil {
+		t.Fatalf("BuildSearchArgs: %v", err)
+	}
+	for _, a := range got {
+		if strings.Contains(a, "group") || strings.Contains(a, "ui_targets") {
+			t.Fatalf("UI metadata leaked into C argv: %v", got)
+		}
+	}
+	// Ensure both expanded targets are emitted and UITargets does not add extra --target flags.
+	targetCount := 0
+	for _, a := range got {
+		if a == "--target" {
+			targetCount++
+		}
+	}
+	if targetCount != 2 {
+		t.Fatalf("expected 2 --target flags, got %d in %v", targetCount, got)
+	}
 
 	bench, err := BuildBenchArgs("tg-wallet", "uq", "mainnet", 60, 100, 8, 0)
 	if err != nil {
@@ -359,6 +396,65 @@ func TestBuildArgsBackend(t *testing.T) {
 	if !slices.Contains(bench, "--backend") || !slices.Contains(bench, "cpu") {
 		t.Fatalf("expected --backend cpu in bench args: %v", bench)
 	}
+	if slices.Contains(bench, "--device") {
+		t.Fatalf("BuildBenchArgsWithBackend(device=0, cpu) must omit --device so C auto-remaps to Host CPU: %v", bench)
+	}
+	cpuSearch, err := BuildSearchArgs(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Device: 0, Backend: "cpu",
+		Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+	})
+	if err != nil {
+		t.Fatalf("BuildSearchArgs(cpu): %v", err)
+	}
+	if slices.Contains(cpuSearch, "--device") {
+		t.Fatalf("BuildSearchArgs(device=0, cpu) must omit --device so C auto-remaps to Host CPU: %v", cpuSearch)
+	}
+	cpuSearchExplicit, err := BuildSearchArgs(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Device: 1, Backend: "cpu",
+		Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+	})
+	if err != nil {
+		t.Fatalf("BuildSearchArgs(device=1, cpu): %v", err)
+	}
+	if !slices.Contains(cpuSearchExplicit, "--device") || !slices.Contains(cpuSearchExplicit, "1") {
+		t.Fatalf("BuildSearchArgs(device=1, cpu) must keep explicit --device 1: %v", cpuSearchExplicit)
+	}
+	cpuSearchExplicit0, err := BuildSearchArgs(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Devices: []int{0}, Backend: "cpu",
+		Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+	})
+	if err != nil {
+		t.Fatalf("BuildSearchArgs(Devices:[0], cpu): %v", err)
+	}
+	if !slices.Contains(cpuSearchExplicit0, "--device") || !slices.Contains(cpuSearchExplicit0, "0") {
+		t.Fatalf("BuildSearchArgs(Devices:[0], cpu) must keep explicit --device 0: %v", cpuSearchExplicit0)
+	}
+	benchCPU1, err := BuildBenchArgsWithBackend("tg-wallet", "uq", "mainnet", 15, 65, 0, 1, "cpu")
+	if err != nil || !slices.Contains(benchCPU1, "--device") || !slices.Contains(benchCPU1, "1") {
+		t.Fatalf("BuildBenchArgsWithBackend(device=1, cpu) must keep --device 1: %v (err=%v)", benchCPU1, err)
+	}
+	benchCuda0, err := BuildBenchArgsWithBackend("tg-wallet", "uq", "mainnet", 15, 65, 0, 0, "cuda")
+	if err != nil || slices.Contains(benchCuda0, "--device") {
+		t.Fatalf("BuildBenchArgsWithBackend(device=0, cuda) must omit default --device 0 so C selects first CUDA device: %v (err=%v)", benchCuda0, err)
+	}
+	benchAuto0, err := BuildBenchArgsWithBackend("tg-wallet", "uq", "mainnet", 15, 65, 0, 0, "auto")
+	if err != nil || slices.Contains(benchAuto0, "--device") {
+		t.Fatalf("BuildBenchArgsWithBackend(device=0, auto) must omit default --device 0 to preserve cross-device fallback: %v (err=%v)", benchAuto0, err)
+	}
+	autoSearch, err := BuildSearchArgs(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Device: 0, Backend: "auto",
+		Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+	})
+	if err != nil || slices.Contains(autoSearch, "--device") {
+		t.Fatalf("BuildSearchArgs(device=0, auto) must omit --device 0 to preserve C cross-device fallback: %v (err=%v)", autoSearch, err)
+	}
+	pinned0, err := BuildSearchArgs(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Devices: []int{0}, Backend: "auto",
+		Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+	})
+	if err != nil || !slices.Contains(pinned0, "--device") || !slices.Contains(pinned0, "0") {
+		t.Fatalf("BuildSearchArgs(Devices:[0], auto) must pin --device 0: %v (err=%v)", pinned0, err)
+	}
 }
 
 func TestBuildArgsMultiDevice(t *testing.T) {
@@ -407,5 +503,62 @@ func TestBuildProbeEnvArgs(t *testing.T) {
 	want := []string{"--probe-env", "--json"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("BuildProbeEnvArgs() = %v, want %v", got, want)
+	}
+}
+
+func TestValidateTargetLabelLengthControlsAndPatternInfoUnlimited(t *testing.T) {
+	// 63-byte label is allowed; 64-byte label is rejected (C MAX_TARGET_NAME = 64 including NUL).
+	ok63 := strings.Repeat("A", 63)
+	if _, err := BuildSearchArgs(SearchSpec{
+		Power: 65, Targets: []TargetSpec{{Label: ok63, Suffixes: []string{"TON"}}},
+	}); err != nil {
+		t.Fatalf("expected 63-byte label to pass, got %v", err)
+	}
+	bad64 := strings.Repeat("A", 64)
+	if _, err := BuildSearchArgs(SearchSpec{
+		Power: 65, Targets: []TargetSpec{{Label: bad64, Suffixes: []string{"TON"}}},
+	}); err == nil {
+		t.Fatal("expected 64-byte label to be rejected in BuildSearchArgs")
+	}
+	if _, err := BuildPatternInfoArgs(SearchSpec{
+		Targets: []TargetSpec{{Label: bad64, Suffixes: []string{"TON"}}},
+	}); err == nil {
+		t.Fatal("expected 64-byte label to be rejected in BuildPatternInfoArgs")
+	}
+	if _, err := BuildPatternInfoArgs(SearchSpec{
+		Targets: []TargetSpec{{Label: "-flag", Suffixes: []string{"TON"}}},
+	}); err == nil {
+		t.Fatal("expected label starting with '-' to be rejected in BuildPatternInfoArgs")
+	}
+
+	// Control bytes rejected in patterns, labels, and paths.
+	for _, ctrl := range []string{"\x00", "\x1b", "\x7f", "\r", "\n"} {
+		if _, err := BuildSearchArgs(SearchSpec{
+			Power: 65, Targets: []TargetSpec{{Suffixes: []string{"TON" + ctrl}}},
+		}); err == nil {
+			t.Fatalf("expected control char %q in pattern to be rejected", ctrl)
+		}
+		if _, err := BuildSearchArgs(SearchSpec{
+			Power: 65, Targets: []TargetSpec{{Label: "T" + ctrl, Suffixes: []string{"TON"}}},
+		}); err == nil {
+			t.Fatalf("expected control char %q in label to be rejected", ctrl)
+		}
+		if _, err := BuildSearchArgs(SearchSpec{
+			Power: 65, OutDir: "D:/jobs/j" + ctrl, Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+		}); err == nil {
+			t.Fatalf("expected control char %q in out_dir to be rejected", ctrl)
+		}
+	}
+
+	// Unlimited is allowed in BuildPatternInfoArgs (does not emit --count), rejected in BuildSearchArgs.
+	if _, err := BuildPatternInfoArgs(SearchSpec{
+		Targets: []TargetSpec{{Label: "U", Suffixes: []string{"TON"}, Unlimited: true}},
+	}); err != nil {
+		t.Fatalf("expected Unlimited=true to pass BuildPatternInfoArgs, got %v", err)
+	}
+	if _, err := BuildSearchArgs(SearchSpec{
+		Power: 65, Targets: []TargetSpec{{Label: "U", Suffixes: []string{"TON"}, Unlimited: true}},
+	}); err == nil {
+		t.Fatal("expected Unlimited=true to fail BuildSearchArgs")
 	}
 }

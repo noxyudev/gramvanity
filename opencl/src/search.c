@@ -341,9 +341,10 @@ void ton_flush(uint32_t maxn) {
     total_done += s2.n;
     mutex_unlock(&stat_lock);
     det_commit(survivors[s2n - 1].index + 1);
-    crypto_wipe(survivors, (size_t)s2n * sizeof(TonCand));
-    memmove(survivors, survivors + s2n, (size_t)(n_surv - s2n) * sizeof(TonCand));
-    n_surv -= s2n;
+    uint32_t rem = n_surv - s2n;
+    if (rem > 0) memmove(survivors, survivors + s2n, (size_t)rem * sizeof(TonCand));
+    crypto_wipe(survivors + rem, (size_t)s2n * sizeof(TonCand));
+    n_surv = rem;
     crypto_wipe(s2.keys, (size_t)s2n * 128);
     crypto_wipe(s2.out, (size_t)s2n * 32);
     free(s2.keys); free(s2.out); free(s2.pub);

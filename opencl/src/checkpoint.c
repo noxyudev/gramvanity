@@ -27,6 +27,7 @@
 #include <string.h>
 
 #include "sha256.h"
+#include "third_party/monocypher/monocypher.h"
 
 mutex_t checkpoint_lock;
 
@@ -74,6 +75,7 @@ void checkpoint_free(struct Checkpoint *in) {
     }
     in->targets = NULL;
     in->n_targets = 0;
+    crypto_wipe(in->key, sizeof in->key);
 }
 
 // ---------------------------------------------------------------- writing
@@ -210,6 +212,7 @@ static void put_hex64(const char *key, const uint8_t *raw, const char *comment) 
     }
     hex[64] = 0;
     put_line(key, hex, comment);
+    crypto_wipe(hex, sizeof hex);
 }
 
 // EN: worst-case serialized size: every string counted quoted with the worst escaping (4 bytes per
@@ -416,7 +419,12 @@ int checkpoint_save(void) {
     struct Checkpoint cp;
     if (capture_view(&cp) == 0 && checkpoint_reserve(serialize_need(&cp)) == 0) {
         size_t len = checkpoint_serialize(&cp);
-        if (len) ok = write_file_atomic(det.checkpoint_path, checkpoint_buf, len);
+        if (len) {
+            ok = write_file_atomic(det.checkpoint_path, checkpoint_buf, len);
+            crypto_wipe(checkpoint_buf, len);
+        } else if (checkpoint_buf && checkpoint_cap) {
+            crypto_wipe(checkpoint_buf, checkpoint_cap);
+        }
         // EN: det.last_save is published only after a successful write, under stat_lock nested in
         // EN: checkpoint_lock - the documented order checkpoint_lock -> stat_lock, the same nest
         // EN: capture_view already uses. Every reader (the autosave checks in det_commit_s1 and
@@ -435,6 +443,7 @@ int checkpoint_save(void) {
             mutex_unlock(&stat_lock);
         }
     }
+    crypto_wipe(cp.key, sizeof cp.key);
     mutex_unlock(&checkpoint_lock);
     return ok;
 }
@@ -514,8 +523,13 @@ static int hash_line(PState *ps, const char *line, size_t cl) {
     if (ps->hash_len + cl + 1 > ps->hash_cap) {
         size_t nc = ps->hash_cap ? ps->hash_cap : 8192;
         while (nc < ps->hash_len + cl + 1) nc *= 2;
-        uint8_t *p = realloc(ps->hash_buf, nc);
+        uint8_t *p = malloc(nc);
         if (!p) return -1;
+        if (ps->hash_buf) {
+            if (ps->hash_len) memcpy(p, ps->hash_buf, ps->hash_len);
+            crypto_wipe(ps->hash_buf, ps->hash_cap);
+            free(ps->hash_buf);
+        }
         ps->hash_buf = p;
         ps->hash_cap = nc;
     }
@@ -529,8 +543,12 @@ static int vbuf_need(PState *ps, size_t need) {
     if (need <= ps->vbuf_cap) return 0;
     size_t nc = ps->vbuf_cap ? ps->vbuf_cap : 256;
     while (nc < need) nc *= 2;
-    char *p = realloc(ps->vbuf, nc);
+    char *p = malloc(nc);
     if (!p) return -1;
+    if (ps->vbuf) {
+        crypto_wipe(ps->vbuf, ps->vbuf_cap);
+        free(ps->vbuf);
+    }
     ps->vbuf = p;
     ps->vbuf_cap = nc;
     return 0;
@@ -1132,6 +1150,9 @@ static int parse_text(PState *ps, const char *data, size_t len, int relaxed, cha
         if (apply_key(ps, key, val, vlen, lineno, err, errn)) return -1;
     }
     if (flush_target(ps, lineno, err, errn)) return -1;
+    if (!relaxed && !ps->have_checksum)
+        return perr(err, errn, "incomplete checkpoint: missing \"checksum\"",
+                    "неполный checkpoint: нет \"checksum\"");
     if (in->n_targets == 0)
         return perr(err, errn, "no [target] section", "нет секции [target]");
     if (!(ps->seen_mask & SEEN_FORMAT) || !(ps->seen_mask & SEEN_VERSION) ||
@@ -1187,6 +1208,7 @@ static int load_impl(const char *path, struct Checkpoint *in, int relaxed, char 
     int bad = ferror(f) || got != len;
     fclose(f);
     if (bad) {
+        crypto_wipe(data, len);
         free(data);
         snprintf(err, errn, tr("read error on %s", "ошибка чтения %s"), path);
         return -1;
@@ -1203,6 +1225,7 @@ static int load_impl(const char *path, struct Checkpoint *in, int relaxed, char 
                     "1.1+ loads only the text format - start a new job",
                     "это checkpoint от gramvanity 1.0.x (бинарный формат); "
                     "1.1+ читает только текстовый формат - начните новое задание"));
+        crypto_wipe(data, len);
         free(data);
         return -1;
     }
@@ -1210,6 +1233,7 @@ static int load_impl(const char *path, struct Checkpoint *in, int relaxed, char 
         snprintf(err, errn, "%s",
                  tr("not a gramvanity checkpoint (text format expected)",
                     "это не checkpoint gramvanity (ожидается текстовый формат)"));
+        crypto_wipe(data, len);
         free(data);
         return -1;
     }
@@ -1218,8 +1242,11 @@ static int load_impl(const char *path, struct Checkpoint *in, int relaxed, char 
     ps.in = in;
     int rc = parse_text(&ps, (const char *)data, len, relaxed, err, errn);
     if (rc) tb_free(&ps.tb);
+    if (ps.vbuf && ps.vbuf_cap) crypto_wipe(ps.vbuf, ps.vbuf_cap);
     free(ps.vbuf);
+    if (ps.hash_buf && ps.hash_cap) crypto_wipe(ps.hash_buf, ps.hash_cap);
     free(ps.hash_buf);
+    crypto_wipe(data, len);
     free(data);
     if (rc) checkpoint_free(in);
     return rc;
@@ -1238,6 +1265,8 @@ static int write_checkpoint_file(const char *path, const struct Checkpoint *cp, 
     }
     size_t len = checkpoint_serialize(cp);
     int rc = len ? write_file_atomic(path, checkpoint_buf, len) : -1;
+    if (len) crypto_wipe(checkpoint_buf, len);
+    else if (checkpoint_buf && checkpoint_cap) crypto_wipe(checkpoint_buf, checkpoint_cap);
     if (rc) snprintf(err, errn, tr("cannot write %s", "не удалось записать %s"), path);
     return rc;
 }
@@ -1269,8 +1298,17 @@ void job_dir_from_checkpoint(struct Checkpoint *in, const char *resume_path) {
     } else {
         snprintf(old, sizeof old, "%s", resume_path);
         char *s = strrchr(old, PATH_SEP);
+#ifdef _WIN32
+        // EN: Windows callers (including the Go UI) pass backslash-separated paths; PATH_SEP is '/'.
+        // RU: Вызовы на Windows (включая Go UI) передают пути с обратными слэшами; PATH_SEP — '/'.
+        char *bs = strrchr(old, '\\');
+        if (bs && (!s || bs > s)) s = bs;
+#endif
         if (s) {
             if (s == old) s[1] = 0;
+#ifdef _WIN32
+            else if (s == old + 2 && old[1] == ':') s[1] = 0;
+#endif
             else *s = 0;
         } else {
             snprintf(old, sizeof old, ".");

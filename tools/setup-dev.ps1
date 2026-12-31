@@ -141,9 +141,9 @@ if ($OsArch -ne 'X64') {
     fail "Windows x86_64 is required; this machine reports '$OsArch' (PROCESSOR_ARCHITECTURE='$env:PROCESSOR_ARCHITECTURE', PROCESSOR_ARCHITEW6432='$env:PROCESSOR_ARCHITEW6432')." `
          "Нужна Windows x86_64; на этой машине архитектура '$OsArch' (PROCESSOR_ARCHITECTURE='$env:PROCESSOR_ARCHITECTURE', PROCESSOR_ARCHITEW6432='$env:PROCESSOR_ARCHITEW6432')."
 }
-if (-not (Test-Path (Join-Path $RepoRoot 'go.mod')) -or -not (Test-Path (Join-Path $RepoRoot 'build-windows.sh'))) {
-    fail "This does not look like a gramvanity checkout (go.mod / build-windows.sh not found next to tools\). Clone the repository first; the setup never clones it for you." `
-         "Это не похоже на копию gramvanity (рядом с tools\ нет go.mod / build-windows.sh). Сначала склонируйте репозиторий; setup не делает клонирование сам."
+if (-not (Test-Path (Join-Path $RepoRoot 'go.mod')) -or -not (Test-Path (Join-Path $RepoRoot 'tools\build-windows.sh'))) {
+    fail "This does not look like a gramvanity checkout (go.mod / tools\build-windows.sh not found next to tools\). Clone the repository first; the setup never clones it for you." `
+         "Это не похоже на копию gramvanity (рядом с tools\ нет go.mod / tools\build-windows.sh). Сначала склонируйте репозиторий; setup не делает клонирование сам."
 }
 
 # EN: the required Go version comes from go.mod (e.g. "go 1.26.0" -> 1.26).
@@ -378,8 +378,8 @@ if ($DryRun) {
     say ("DRY RUN - stage 2 would now run inside MSYS2 UCRT64:") ("DRY RUN - теперь этап 2 выполнился бы внутри MSYS2 UCRT64:")
     say ("  bash: $msys2Bash") ("  bash: $msys2Bash")
     say ("  command: $stage2") ("  команда: $stage2")
-    say ("  it installs the four UCRT64 pacman packages and runs: bash ./build-windows.sh --check") `
-        ("  он устанавливает четыре pacman-пакета UCRT64 и выполняет: bash ./build-windows.sh --check")
+    say ("  it installs the four UCRT64 pacman packages and runs: bash ./tools/build-windows.sh --check") `
+        ("  он устанавливает четыре pacman-пакета UCRT64 и выполняет: bash ./tools/build-windows.sh --check")
     exit 0
 }
 

@@ -1,13 +1,13 @@
 // EN: gramvanity (OpenCL): finds seed phrases whose TON wallet addresses match target patterns.
 // EN: Wallets:
-// EN:   w5         W5 = v5r1 (Tonkeeper, My Wallet): the phrase is one BIP39 or TON mnemonic.
+// EN:   w5         W5 = v5r1 (Keeper, My Wallet): the phrase is one BIP39 or TON mnemonic.
 // EN:   tg-wallet  WalletTg (Telegram Wallet): the phrase is 24 words = two independent BIP39-12
 // EN:              halves; words 1-12 ("anchor") define the address and are the key the contract is
 // EN:              deployed with, words 13-24 ("signing") are the key Telegram Wallet signs with;
 // EN:              wallets are activated (deploy + key rotation) with verify-go/w5addr activate.
 // RU: gramvanity (OpenCL): ищет seed-фразы, адреса кошельков TON которых совпадают с шаблонами.
 // RU: Кошельки:
-// RU:   w5         W5 = v5r1 (Tonkeeper, My Wallet): фраза — одна мнемоника BIP39 или TON.
+// RU:   w5         W5 = v5r1 (Keeper, My Wallet): фраза — одна мнемоника BIP39 или TON.
 // RU:   tg-wallet  WalletTg (Telegram Wallet): фраза из 24 слов = две независимые половины BIP39-12;
 // RU:              слова 1-12 ("якорь") задают адрес и являются ключом, с которым разворачивается
 // RU:              контракт, слова 13-24 ("подпись") — ключ, которым подписывает Telegram Wallet;
@@ -90,6 +90,8 @@
 #include "search.h"
 #include "selftest.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,12 +144,18 @@ static char g_devkey[512];
 // RU: Поворкерное ограничение мощности: после `busy` с работы спим срезами по 100 мс, чтобы
 // RU: устройство было занято opt.power процентов времени и быстро реагировало на остановку.
 static void worker_power_pause(double busy) {
-    if (opt.power >= 100 || busy <= 0) return;
-    double idle = busy * (100.0 - (double)opt.power) / (double)opt.power;
-    while (idle > 0 && !g_stop && !g_ctrl_stop && !sched_stop_requested(&g_sched)) {
-        double s = idle > 0.1 ? 0.1 : idle;
+    if (busy <= 0) return;
+    double slept = 0.0;
+    while (!g_stop && !g_ctrl_stop && !sched_stop_requested(&g_sched)) {
+        int cur_p = __atomic_load_n(&opt.power, __ATOMIC_RELAXED);
+        if (cur_p >= 100) break;
+        if (cur_p < 1) cur_p = 1;
+        double target_idle = busy * (100.0 - (double)cur_p) / (double)cur_p;
+        double rem = target_idle - slept;
+        if (rem <= 0.0) break;
+        double s = rem > 0.1 ? 0.1 : rem;
         sleep_ms((int)(s * 1000.0 + 0.5));
-        idle -= s;
+        slept += s;
     }
 }
 
@@ -243,7 +251,13 @@ static void parse_args(int argc, char **argv) {
                 opt.match_or = orv;
                 opt.set_match = 1;
             }
-        } else if (!strcmp(a, "--threads")) opt.threads = atoi(NEXT());
+        } else if (!strcmp(a, "--threads")) {
+            uint64_t nv = 0;
+            if (parse_u64(NEXT(), &nv) || nv > 1024)
+                die_reason("usage_error", tr("--threads: expected an integer in 0..1024",
+                                             "--threads: ожидается целое число в диапазоне 0..1024"));
+            opt.threads = (int)nv;
+        }
         else if (!strcmp(a, "--all-patterns")) {
             if (cur_target >= 0) {
                 targets[cur_target].all_patterns_given = 1;
@@ -253,7 +267,13 @@ static void parse_args(int argc, char **argv) {
                 opt.set_all_patterns = 1;
             }
         }
-        else if (!strcmp(a, "--power")) opt.power = atoi(NEXT());
+        else if (!strcmp(a, "--power")) {
+            uint64_t nv = 0;
+            if (parse_u64(NEXT(), &nv) || nv < 1 || nv > 100)
+                die_reason("usage_error", tr("--power: expected 1..100 (percent, 100 = no limit)",
+                                             "--power: ожидается 1..100 (проценты, 100 = без ограничения)"));
+            opt.power = (int)nv;
+        }
         else if (!strcmp(a, "--count")) {
             uint64_t nv;
             if (parse_u64(NEXT(), &nv) || !nv)
@@ -275,11 +295,39 @@ static void parse_args(int argc, char **argv) {
                 snprintf(opt.out_dir, sizeof opt.out_dir, "%s", d);
                 opt.out_given = 1;
             }
-        } else if (!strcmp(a, "--bench")) { opt.bench = atof(NEXT()); opt.set_bench = 1; }
-        else if (!strcmp(a, "--dump")) { opt.dump = atoi(NEXT()); snprintf(opt.dump_file, sizeof opt.dump_file, "%s", NEXT()); opt.set_dump = 1; }
+        } else if (!strcmp(a, "--bench")) {
+            const char *bs = NEXT();
+            unsigned char b0 = (unsigned char)bs[0];
+            int bad_head = !((b0 >= '0' && b0 <= '9') || b0 == '.') ||
+                           (b0 == '0' && (bs[1] == 'x' || bs[1] == 'X'));
+            char *end = NULL;
+            errno = 0;
+            double bv = bad_head ? 0.0 : strtod(bs, &end);
+            if (bad_head || !end || *end != 0 || errno == ERANGE || !isfinite(bv) || bv <= 0.0)
+                die_reason("usage_error", tr("--bench: expected a positive number of seconds",
+                                             "--bench: ожидается положительное число секунд"));
+            opt.bench = bv;
+            opt.set_bench = 1;
+        }
+        else if (!strcmp(a, "--dump")) {
+            uint64_t nv = 0;
+            if (parse_u64(NEXT(), &nv) || nv == 0 || nv > (uint64_t)INT_MAX)
+                die_reason("usage_error", tr("--dump: expected a positive integer count",
+                                             "--dump: ожидается положительное целое число"));
+            opt.dump = (int)nv;
+            snprintf(opt.dump_file, sizeof opt.dump_file, "%s", NEXT());
+            opt.set_dump = 1;
+        }
         else if (!strcmp(a, "--verify")) opt.verify = 1;
         else if (!strcmp(a, "--no-verify")) opt.verify = 0;
-        else if (!strcmp(a, "--device")) { opt.device = atoi(NEXT()); opt.set_device = 1; }
+        else if (!strcmp(a, "--device")) {
+            uint64_t nv = 0;
+            if (parse_u64(NEXT(), &nv) || nv > 1024)
+                die_reason("usage_error", tr("--device: expected a non-negative integer index",
+                                             "--device: ожидается неотрицательный целый индекс"));
+            opt.device = (int)nv;
+            opt.set_device = 1;
+        }
         else if (!strcmp(a, "--devices")) {
             const char *ds = NEXT();
             if (!ds[0] || strlen(ds) >= sizeof opt.devices_spec)
@@ -353,8 +401,11 @@ static void parse_args(int argc, char **argv) {
         } else if (!strcmp(a, "--checkpoint")) { snprintf(opt.checkpoint, sizeof opt.checkpoint, "%s", NEXT()); opt.set_checkpoint = 1; }
         else if (!strcmp(a, "--resume")) { snprintf(opt.resume, sizeof opt.resume, "%s", NEXT()); opt.set_resume = 1; }
         else if (!strcmp(a, "--checkpoint-interval")) {
-            opt.checkpoint_interval = atoi(NEXT());
-            if (opt.checkpoint_interval < 1) opt.checkpoint_interval = 1;
+            uint64_t nv = 0;
+            if (parse_u64(NEXT(), &nv) || nv < 1 || nv > 86400ULL * 365ULL)
+                die_reason("usage_error", tr("--checkpoint-interval: expected an integer in 1..31536000 (seconds)",
+                                             "--checkpoint-interval: ожидается целое число в диапазоне 1..31536000 (секунды)"));
+            opt.checkpoint_interval = (int)nv;
             opt.set_checkpoint_interval = 1;
         } else if (!strcmp(a, "--stop-after")) {
             if (parse_u64(NEXT(), &opt.stop_after) || !opt.stop_after)
@@ -1455,7 +1506,9 @@ static void worker_bip_loop(WorkerCtx *w) {
     uint32_t init_n = 16384u, max_n = (1u << 20);
     w->be->batch_bounds(w->ctx, opt.mode, &init_n, &max_n);
     if (!init_n) init_n = 16384u;
+    if (max_n && init_n > max_n) init_n = max_n;
     uint32_t min_n = w->is_gpu ? (init_n < 4096u ? init_n : 4096u) : (init_n < 128u ? init_n : 128u);
+    if (max_n && min_n > max_n) min_n = max_n;
     w->batch_n = init_n;
 
     for (;;) {
@@ -1476,7 +1529,7 @@ static void worker_bip_loop(WorkerCtx *w) {
 
         BipBatch *next = NULL;
         int next_slot = -1;
-        if (opt.power >= 100 && !g_stop && !g_ctrl_stop && !sched_stop_requested(&g_sched)) {
+        if (__atomic_load_n(&opt.power, __ATOMIC_RELAXED) >= 100 && !g_stop && !g_ctrl_stop && !sched_stop_requested(&g_sched)) {
             uint64_t bn = 0;
             uint32_t gn = 0;
             if (sched_alloc_bip(&g_sched, w->batch_n, &next_slot, &bn, &gn)) {
@@ -1634,9 +1687,13 @@ static void worker_ton_loop(WorkerCtx *w) {
     uint32_t init_n = 16384u, max_n = (1u << 20);
     w->be->batch_bounds(w->ctx, opt.mode, &init_n, &max_n);
     if (!init_n) init_n = 16384u;
+    if (max_n && init_n > max_n) init_n = max_n;
     uint32_t min_n = w->is_gpu ? (init_n < 4096u ? init_n : 4096u) : (init_n < 128u ? init_n : 128u);
+    if (max_n && min_n > max_n) min_n = max_n;
     w->batch_n = init_n;
-    uint32_t ton_stage2 = opt.dump ? (uint32_t)opt.dump : (w->is_gpu ? 16384u : 64u);
+    uint32_t gpu_s2_def = (max_n && max_n < 16384u) ? max_n : 16384u;
+    uint32_t def_s2 = w->is_gpu ? gpu_s2_def : 64u;
+    uint32_t ton_stage2 = (opt.dump && (uint32_t)opt.dump < def_s2) ? (uint32_t)opt.dump : def_s2;
 
     for (;;) {
         if (g_stop || g_ctrl_stop || sched_stop_requested(&g_sched)) break;
@@ -1654,7 +1711,8 @@ static void worker_ton_loop(WorkerCtx *w) {
         if (s2_rc > 0) {
             int rc = run_ton_s2_batch(w, s2_slot, s2_cands, s2_n);
             if (rc != 0) break;
-            did_work = 1;
+            worker_power_pause(now_sec() - tb);
+            continue;
         }
 
         if (g_stop || g_ctrl_stop || sched_stop_requested(&g_sched)) break;
@@ -1662,17 +1720,17 @@ static void worker_ton_loop(WorkerCtx *w) {
         int s1_slot = -1, is_bf = 0;
         uint64_t s1_base = 0;
         uint32_t s1_got = 0;
-        if (sched_alloc_ton_s1(&g_sched, w->batch_n, &s1_slot, &s1_base, &s1_got, &is_bf)) {
+        if (sched_alloc_ton_s1(&g_sched, w->batch_n, w->is_gpu, &s1_slot, &s1_base, &s1_got, &is_bf)) {
             did_work = 1;
             double ts1 = now_sec();
             TonBatch b = {0};
             b.n = s1_got;
             b.base = s1_base;
-            b.rnd = malloc((size_t)s1_got * 33);
+            b.rnd = det.enabled ? NULL : malloc((size_t)s1_got * 33);
             b.cand = malloc((size_t)s1_got * sizeof(TonCand));
             b.keys = malloc((size_t)s1_got * 128);
             b.out = malloc((size_t)s1_got * 8);
-            if (!b.rnd || !b.cand || !b.keys || !b.out) {
+            if ((!det.enabled && !b.rnd) || !b.cand || !b.keys || !b.out) {
                 sched_cancel_ton_s1(&g_sched, s1_slot);
                 free(b.rnd); free(b.cand); free(b.keys); free(b.out);
                 worker_set_error(w, tr("out of memory", "не хватает памяти"));
@@ -1685,7 +1743,7 @@ static void worker_ton_loop(WorkerCtx *w) {
                 sched_cancel_ton_s1(&g_sched, s1_slot);
                 crypto_wipe(b.cand, (size_t)s1_got * sizeof(TonCand));
                 crypto_wipe(b.keys, (size_t)s1_got * 128);
-                crypto_wipe(b.rnd, (size_t)s1_got * 33);
+                if (b.rnd) crypto_wipe(b.rnd, (size_t)s1_got * 33);
                 free(b.rnd); free(b.cand); free(b.keys); free(b.out);
                 worker_set_error(w, tr("compute job submission failed", "не удалось отправить вычислительное задание"));
                 break;
@@ -1696,7 +1754,7 @@ static void worker_ton_loop(WorkerCtx *w) {
                 sched_cancel_ton_s1(&g_sched, s1_slot);
                 crypto_wipe(b.cand, (size_t)s1_got * sizeof(TonCand));
                 crypto_wipe(b.keys, (size_t)s1_got * 128);
-                crypto_wipe(b.rnd, (size_t)s1_got * 33);
+                if (b.rnd) crypto_wipe(b.rnd, (size_t)s1_got * 33);
                 free(b.rnd); free(b.cand); free(b.keys); free(b.out);
                 break;
             }
@@ -1705,7 +1763,7 @@ static void worker_ton_loop(WorkerCtx *w) {
                 sched_cancel_ton_s1(&g_sched, s1_slot);
                 crypto_wipe(b.cand, (size_t)s1_got * sizeof(TonCand));
                 crypto_wipe(b.keys, (size_t)s1_got * 128);
-                crypto_wipe(b.rnd, (size_t)s1_got * 33);
+                if (b.rnd) crypto_wipe(b.rnd, (size_t)s1_got * 33);
                 free(b.rnd); free(b.cand); free(b.keys); free(b.out);
                 worker_set_error(w, tr("compute job wait failed", "ошибка ожидания вычислительного задания"));
                 break;
@@ -1727,7 +1785,7 @@ static void worker_ton_loop(WorkerCtx *w) {
                         sched_cancel_ton_s1(&g_sched, s1_slot);
                         crypto_wipe(b.cand, (size_t)s1_got * sizeof(TonCand));
                         crypto_wipe(b.keys, (size_t)s1_got * 128);
-                        crypto_wipe(b.rnd, (size_t)s1_got * 33);
+                        if (b.rnd) crypto_wipe(b.rnd, (size_t)s1_got * 33);
                         free(b.rnd); free(b.cand); free(b.keys); free(b.out);
                         worker_set_error(w, tr("out of memory", "не хватает памяти"));
                         return;
@@ -1745,9 +1803,9 @@ static void worker_ton_loop(WorkerCtx *w) {
             }
             crypto_wipe(b.cand, (size_t)s1_got * sizeof(TonCand));
             crypto_wipe(b.keys, (size_t)s1_got * 128);
-            crypto_wipe(b.rnd, (size_t)s1_got * 33);
+            if (b.rnd) crypto_wipe(b.rnd, (size_t)s1_got * 33);
             free(b.rnd); free(b.cand); free(b.keys); free(b.out);
-            if (sched_complete_ton_s1(&g_sched, s1_slot, local_surv, n_local) != 0) {
+            if (sched_complete_ton_s1(&g_sched, s1_slot, s1_got, local_surv, n_local) != 0) {
                 worker_set_error(w, tr("out of memory", "не хватает памяти"));
                 break;
             }
@@ -1871,11 +1929,16 @@ static int workers_stop_and_join(int flush_ton_survivors, char *err_out, size_t 
         // RU: оставшихся выживших стадии 2 (g_stop / g_ctrl_stop по-прежнему прерывают работу).
         if (fw->be && fw->be->set_cancel)
             fw->be->set_cancel(fw->ctx, NULL);
+        uint32_t flush_max = 0;
+        if (fw->be && fw->be->batch_bounds)
+            fw->be->batch_bounds(fw->ctx, opt.mode, NULL, &flush_max);
+        uint32_t flush_cap = fw->is_gpu ? 16384u : 64u;
+        if (flush_max && flush_max < flush_cap) flush_cap = flush_max;
         while (sched_ton_fifo_len(&g_sched) > 0 && !g_stop && !g_ctrl_stop && !all_targets_done()) {
             int s2_slot = -1;
             TonCand *s2_cands = NULL;
             uint32_t s2_n = 0;
-            int s2_rc = sched_alloc_ton_s2(&g_sched, 16384u, 1, 1, &s2_slot, &s2_cands, &s2_n);
+            int s2_rc = sched_alloc_ton_s2(&g_sched, flush_cap, 1, 1, &s2_slot, &s2_cands, &s2_n);
             if (s2_rc < 0) {
                 any_err = 1;
                 if (err_out && err_cap)
@@ -1919,6 +1982,7 @@ static int workers_stop_and_join(int flush_ton_survivors, char *err_out, size_t 
 // RU: остановки (включая --control посреди длинных CPU ton-24 пакетов), печатает прогресс и всегда
 // RU: вызывает workers_stop_and_join() до закрытия dump_fp, выхода bench и финального сохранения.
 static void run_search_loop(int real_search) {
+    if (!opt.dump && !opt.bench) hits_preallocate_stop_buffer();
     install_signal_handlers();
     session_start_time = now_sec();
     session_start_done = total_done;
@@ -1994,19 +2058,35 @@ static void run_search_loop(int real_search) {
                 die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
             save_all_and_report_status(why, ST_STOPPED, "signal", 0);
         }
-        if (opt.set_control && (g_ctrl_stop || control_poll())) {
-            g_ctrl_stop = 1;
-            const char *why = tr("stop requested via control file",
-                                 "запрошена остановка через файл управления");
-            if (opt.set_status) {
-                status_set_state(ST_STOPPING, "control", why);
-                status_force();
+        if (opt.set_control) {
+            int req_power = 0;
+            int cmd = g_ctrl_stop ? CONTROL_CMD_STOP : control_poll_cmd(&req_power);
+            if (cmd == CONTROL_CMD_POWER && req_power >= 1 && req_power <= 100) {
+                int cur_p = __atomic_load_n(&opt.power, __ATOMIC_RELAXED);
+                if (req_power != cur_p) {
+                    __atomic_store_n(&opt.power, req_power, __ATOMIC_RELAXED);
+                    if (opt.set_status) {
+                        status_set_power(req_power);
+                        status_force();
+                    }
+                    printf(tr("\npower updated via control file: %d%%\n",
+                              "\nмощность обновлена через файл управления: %d%%\n"), req_power);
+                    fflush(stdout);
+                }
+            } else if (cmd == CONTROL_CMD_STOP) {
+                g_ctrl_stop = 1;
+                const char *why = tr("stop requested via control file",
+                                     "запрошена остановка через файл управления");
+                if (opt.set_status) {
+                    status_set_state(ST_STOPPING, "control", why);
+                    status_force();
+                }
+                printf(tr("\nstop requested via control file, finishing the current batch...\n",
+                          "\nзапрошена остановка через файл управления, завершаем текущий пакет...\n"));
+                if (workers_stop_and_join(0, werr, sizeof werr) != 0)
+                    die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
+                save_all_and_report_status(why, ST_STOPPED, "control", 0);
             }
-            printf(tr("\nstop requested via control file, finishing the current batch...\n",
-                      "\nзапрошена остановка через файл управления, завершаем текущий пакет...\n"));
-            if (workers_stop_and_join(0, werr, sizeof werr) != 0)
-                die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
-            save_all_and_report_status(why, ST_STOPPED, "control", 0);
         }
         if (real_search && all_targets_done()) {
             if (workers_stop_and_join(0, werr, sizeof werr) != 0)
@@ -2041,11 +2121,16 @@ static void run_search_loop(int real_search) {
             }
             if (workers_stop_and_join(1, werr, sizeof werr) != 0)
                 die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
+            if (real_search && all_targets_done())
+                save_all_and_report_status(tr("all target counts reached", "все счётчики целей достигнуты"),
+                                           ST_COMPLETED, "all_targets_done", 0);
             save_all_and_report_status(why, ST_STOPPED, "stop_after", 0);
         }
         if (opt.bench > 0 && el >= opt.bench) {
             if (workers_stop_and_join(0, werr, sizeof werr) != 0)
                 die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
+            el = now_sec() - st.start;
+            if (el < 0.001) el = 0.001;
             mutex_lock(&stat_lock);
             done = total_done;
             mutex_unlock(&stat_lock);
@@ -2066,6 +2151,9 @@ static void run_search_loop(int real_search) {
                 die_reason("gpu_error", "%s", werr[0] ? werr : tr("compute worker failed", "ошибка вычислительного воркера"));
             }
             if (opt.dump && dump_fp) fclose(dump_fp);
+            if (real_search && all_targets_done())
+                save_all_and_report_status(tr("all target counts reached", "все счётчики целей достигнуты"),
+                                           ST_COMPLETED, "all_targets_done", 0);
             save_all_and_report_status(det.has_end ? tr("range complete", "диапазон завершён")
                                                    : tr("index space exhausted", "пространство индексов исчерпано"),
                                        ST_COMPLETED, det.has_end ? "tries_exhausted" : "index_exhausted", 0);
@@ -2085,18 +2173,20 @@ static void run_search_loop(int real_search) {
 
 static int real_main(int argc, char **argv) {
 #ifdef _WIN32
-    // EN: Harden Windows DLL search order (CWE-427) so transitive dependencies of system GPU
-    // EN: drivers never resolve from the current working directory.
-    // RU: Усиливаем порядок поиска DLL в Windows (CWE-427), чтобы транзитивные зависимости
-    // RU: системных GPU-драйверов никогда не загружались из текущей рабочей директории.
+    // EN: Harden Windows DLL search order (CWE-427): remove CWD from the search path while
+    // EN: preserving default/user/application directories so non-DCH GPU ICD drivers can still
+    // EN: load their sibling DLLs; dynlib_open() independently pins nvcuda.dll/OpenCL.dll to System32.
+    // RU: Усиливаем порядок поиска DLL в Windows (CWE-427): убираем CWD из пути поиска,
+    // RU: сохраняя стандартные каталоги, чтобы не-DCH GPU-драйверы могли подгружать свои
+    // RU: вспомогательные DLL; dynlib_open() отдельно привязывает nvcuda.dll/OpenCL.dll к System32.
+    SetDllDirectoryA("");
     {
         typedef BOOL (WINAPI *pfn_SetDefaultDllDirectories)(DWORD);
         HMODULE k32 = GetModuleHandleA("kernel32.dll");
         if (k32) {
             pfn_SetDefaultDllDirectories fn =
                 (pfn_SetDefaultDllDirectories)(uintptr_t)GetProcAddress(k32, "SetDefaultDllDirectories");
-            if (fn) fn(0x00000800u /* LOAD_LIBRARY_SEARCH_SYSTEM32 */);
-            else SetDllDirectoryA("");
+            if (fn) fn(0x00001000u /* LOAD_LIBRARY_SEARCH_DEFAULT_DIRS */);
         }
     }
     setvbuf(stdout, NULL, _IONBF, 0); // EN: the Windows CRT treats line buffering as full buffering
@@ -2220,22 +2310,16 @@ static int real_main(int argc, char **argv) {
                            device_backend_name((BackendKind)opt.backend), g_sel_idx[s], pd->name);
         }
     } else {
-        // EN: When the user explicitly requests --backend cpu without specifying --device,
-        // EN: automatically target the Host CPU entry instead of failing on device 0 (GPU).
-        // RU: Если пользователь явно указал --backend cpu без --device, находим Host CPU.
-        int chosen_idx = opt.device;
-        if (opt.backend == BACKEND_CPU && !opt.set_device && g_all_pdevs[0].kind != DEV_TYPE_CPU) {
-            for (int i = 0; i < g_all_npdevs; i++) {
-                if (g_all_pdevs[i].kind == DEV_TYPE_CPU) { chosen_idx = i; break; }
-            }
-        }
-        if (chosen_idx < 0 || chosen_idx >= g_all_npdevs)
-            die(tr("--device %d: only %d device(s), see --list-devices",
-                   "--device %d: доступно устройств: %d, см. --list-devices"), chosen_idx, g_all_npdevs);
-        if (opt.backend == BACKEND_NONE && !opt.set_device && opt.no_cpu_fallback &&
-            g_all_pdevs[chosen_idx].kind == DEV_TYPE_CPU)
-            die_reason("gpu_error", tr("no GPU device available and --no-cpu-fallback was specified",
-                                       "GPU не найден, а откат на CPU запрещён флагом --no-cpu-fallback"));
+        char serr[512] = "";
+        int chosen_idx = 0;
+        int drc = device_select_default(g_all_pdevs, g_all_npdevs,
+                                        opt.device, opt.set_device,
+                                        (BackendKind)opt.backend, opt.no_cpu_fallback,
+                                        &chosen_idx, serr, sizeof serr);
+        if (drc != 0)
+            die_reason(drc == -2 ? "gpu_error" : "usage_error", "%s",
+                       serr[0] ? serr : tr("cannot select compute device",
+                                           "не удалось выбрать вычислительное устройство"));
         g_sel_idx[0] = chosen_idx;
         g_n_sel = 1;
     }

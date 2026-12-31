@@ -21,9 +21,11 @@ import (
 
 // CheckItem is one diagnostic check in DoctorReport.
 type CheckItem struct {
-	Name   string `json:"name"`
-	Status string `json:"status"` // "ok" | "warn" | "fail"
-	Detail string `json:"detail"`
+	Name       string            `json:"name"`
+	Status     string            `json:"status"` // "ok" | "warn" | "fail"
+	Detail     string            `json:"detail"`
+	DetailKey  string            `json:"detail_key,omitempty"`
+	DetailArgs map[string]string `json:"detail_args,omitempty"`
 }
 
 // DoctorReport is the redacted diagnostic summary (never contains phrases, keys, or tokens).
@@ -44,7 +46,29 @@ type DoctorReport struct {
 var (
 	benchRatePrimaryRe  = regexp.MustCompile(`(?i)bench\s+\S+:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:phrases/s|фраз/с)`)
 	benchRateFallbackRe = regexp.MustCompile(`(?i)([0-9]+(?:\.[0-9]+)?)\s*(?:phrases/s|фраз/с)`)
+	// Matches C's init_gpu_and_selftest line: "Device <name> [<backend>, <runtime>]; self-test OK ..."
+	// Uses greedy (.+) so GPU names containing brackets (e.g. "Radeon [R5]") parse cleanly,
+	// and allows empty runtimeVer after the comma.
+	benchDeviceRe = regexp.MustCompile(`(?m)^(?:Device|Устройство)\s+(.+)\s+\[([a-zA-Z0-9_+-]+),\s*([^\]]*)\];\s*(?:self-test\s+OK|self-test\s+пройден)`)
 )
+
+// ParseBenchDevice extracts the actual device name, backend, and runtime version reported by
+// C's --bench output (after any auto-fallback between backends or devices).
+func ParseBenchDevice(output string) (name, backend, runtimeVer string, ok bool) {
+	matches := benchDeviceRe.FindAllStringSubmatch(output, -1)
+	if len(matches) == 0 {
+		return "", "", "", false
+	}
+	// Use the last self-test OK line in case an earlier device/backend printed diagnostics.
+	m := matches[len(matches)-1]
+	name = strings.TrimSpace(m[1])
+	backend = strings.ToLower(strings.TrimSpace(m[2]))
+	runtimeVer = strings.TrimSpace(m[3])
+	if name == "" || backend == "" {
+		return "", "", "", false
+	}
+	return name, backend, runtimeVer, true
+}
 
 // ParseBenchRate extracts the measured phrases/s from C's --bench stdout/stderr (EN or RU).
 func ParseBenchRate(output string) (float64, bool) {
@@ -106,12 +130,19 @@ func RunDoctor(ctx context.Context, appRoot, searchBin, verifierBin, version str
 		}
 		rep.Checks = append(rep.Checks, CheckItem{Name: name, Status: status, Detail: detail})
 	}
+	addLoc := func(name, status, detail, key string, args map[string]string) {
+		if status == "fail" {
+			rep.OK = false
+		}
+		rep.Checks = append(rep.Checks, CheckItem{Name: name, Status: status, Detail: detail, DetailKey: key, DetailArgs: args})
+	}
 
 	// 1. ASCII application root
 	if rep.RootASCII {
 		add("app_root_ascii", "ok", appRoot)
 	} else {
-		add("app_root_ascii", "fail", "non-ASCII application root is not supported in v1: "+appRoot)
+		addLoc("app_root_ascii", "fail", "non-ASCII application root is not supported in v1: "+appRoot,
+			"doc_detail_root_non_ascii", map[string]string{"path": appRoot})
 	}
 
 	// 2. Search binary (opencl/gramvanity)
@@ -131,12 +162,13 @@ func RunDoctor(ctx context.Context, appRoot, searchBin, verifierBin, version str
 			add("verifier_binary", "ok", fmt.Sprintf("%s (%d bytes)", verifierBin, fi.Size()))
 		}
 	} else {
-		add("verifier_binary", "warn", "missing w5addr verifier (hits will be marked UNVERIFIED): "+verifierBin)
+		addLoc("verifier_binary", "warn", "missing w5addr verifier (hits will be marked UNVERIFIED): "+verifierBin,
+			"doc_detail_verifier_missing", map[string]string{"path": verifierBin})
 	}
 
 	// 4. Writable directories (config/, data/, logs/) — skip creating dirs under non-ASCII root.
 	if !rep.RootASCII {
-		add("writable_dirs", "warn", "skipped because application root is non-ASCII")
+		addLoc("writable_dirs", "warn", "skipped because application root is non-ASCII", "doc_detail_dirs_skipped_ascii", nil)
 	} else {
 		var badDirs []string
 		for _, sub := range []string{"config", "data", "logs"} {
@@ -145,7 +177,7 @@ func RunDoctor(ctx context.Context, appRoot, searchBin, verifierBin, version str
 			}
 		}
 		if len(badDirs) == 0 {
-			add("writable_dirs", "ok", "config/, data/, logs/ are writable")
+			addLoc("writable_dirs", "ok", "config/, data/, logs/ are writable", "doc_detail_dirs_writable", nil)
 		} else {
 			add("writable_dirs", "fail", strings.Join(badDirs, "; "))
 		}
@@ -171,7 +203,14 @@ func RunDoctor(ctx context.Context, appRoot, searchBin, verifierBin, version str
 		if envErr == nil && envRep != nil {
 			rep.EnvReport = envRep
 			if len(envRep.MissingDeps) == 0 {
-				add("env_probe", "ok", fmt.Sprintf("PCI GPUs: %d, ICDs: %d, SIMD: %s", len(envRep.PCIGPUs), envRep.ICDCount, envRep.CPU.BestSIMD))
+				addLoc("env_probe", "ok",
+					fmt.Sprintf("PCI GPUs: %d, ICDs: %d, SIMD: %s", len(envRep.PCIGPUs), envRep.ICDCount, envRep.CPU.BestSIMD),
+					"doc_detail_env_ok",
+					map[string]string{
+						"gpus": strconv.Itoa(len(envRep.PCIGPUs)),
+						"icds": strconv.Itoa(envRep.ICDCount),
+						"simd": envRep.CPU.BestSIMD,
+					})
 			} else {
 				var warnCodes, infoCodes []string
 				for _, d := range envRep.MissingDeps {
@@ -184,7 +223,13 @@ func RunDoctor(ctx context.Context, appRoot, searchBin, verifierBin, version str
 				if len(warnCodes) > 0 {
 					add("env_probe", "warn", strings.Join(warnCodes, ", "))
 				} else {
-					add("env_probe", "ok", fmt.Sprintf("PCI GPUs: %d; info: %s", len(envRep.PCIGPUs), strings.Join(infoCodes, ", ")))
+					addLoc("env_probe", "ok",
+						fmt.Sprintf("PCI GPUs: %d; info: %s", len(envRep.PCIGPUs), strings.Join(infoCodes, ", ")),
+						"doc_detail_env_info",
+						map[string]string{
+							"gpus": strconv.Itoa(len(envRep.PCIGPUs)),
+							"info": strings.Join(infoCodes, ", "),
+						})
 				}
 			}
 			if envRep.Devices != nil {
@@ -206,7 +251,7 @@ func RunDoctor(ctx context.Context, appRoot, searchBin, verifierBin, version str
 		if listErr != nil {
 			add("compute_devices", "warn", "could not query compute devices: "+listErr.Error())
 		} else if len(devList) == 0 {
-			add("compute_devices", "warn", "no compute devices detected")
+			addLoc("compute_devices", "warn", "no compute devices detected", "doc_detail_no_devices", nil)
 		} else {
 			rep.Devices = devList
 			names := make([]string, 0, len(devList))
@@ -224,7 +269,7 @@ func RunDoctor(ctx context.Context, appRoot, searchBin, verifierBin, version str
 			add("compute_devices", "ok", strings.Join(names, "; "))
 		}
 	} else {
-		add("compute_devices", "warn", "skipped because search binary is missing")
+		addLoc("compute_devices", "warn", "skipped because search binary is missing", "doc_detail_devices_skipped", nil)
 	}
 
 	return rep

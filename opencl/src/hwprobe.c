@@ -145,53 +145,90 @@ static int scan_pci_gpus_setupapi(HwPciGpu *out, int max) {
         return 0;
     }
 
-    static const GUID kDisplayGuid = {
-        0x4d36e968u, 0xe325u, 0x11ceu, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}
+    // EN: Enumerate both Display and ComputeAccelerator device classes so headless TCC/compute
+    // EN: GPUs on Windows are discovered alongside standard display adapters. For ComputeAccelerator
+    // EN: entries, require a PCI\CC_03 display-controller compatible ID so Windows 11 NPUs
+    // EN: (e.g. Intel AI Boost, PCI\CC_12) are not misclassified as GPUs.
+    // RU: Перечисляем оба класса устройств — Display и ComputeAccelerator, чтобы headless
+    // RU: TCC/вычислительные GPU в Windows обнаруживались наряду с обычными видеоадаптерами.
+    // RU: Для ComputeAccelerator требуем PCI\CC_03, чтобы NPU (Intel AI Boost) не считались GPU.
+    static const GUID kGuids[2] = {
+        {0x4d36e968u, 0xe325u, 0x11ceu, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}, // Display
+        {0xf01a9d53u, 0x3ff6u, 0x48d2u, {0x9f, 0x97, 0xc8, 0xa7, 0x00, 0x4b, 0xe1, 0x0c}}, // ComputeAccelerator
     };
-    HDEVINFO hinfo = p_get(&kDisplayGuid, NULL, NULL, DIGCF_PRESENT);
-    if (hinfo == INVALID_HANDLE_VALUE) {
-        dynlib_close(lib);
-        return 0;
-    }
+
+    if (max > HWPROBE_MAX_PCI_GPUS) max = HWPROBE_MAX_PCI_GPUS;
+    char seen_inst[HWPROBE_MAX_PCI_GPUS][256];
+    memset(seen_inst, 0, sizeof seen_inst);
 
     int n = 0;
-    SP_DEVINFO_DATA did;
-    for (DWORD i = 0; n < max; i++) {
-        memset(&did, 0, sizeof did);
-        did.cbSize = sizeof did;
-        if (!p_enum(hinfo, i, &did)) break;
-        WCHAR inst_w[256];
-        memset(inst_w, 0, sizeof inst_w);
-        if (!p_id(hinfo, &did, inst_w, (DWORD)(sizeof inst_w / sizeof inst_w[0]), NULL)) continue;
-        inst_w[(sizeof inst_w / sizeof inst_w[0]) - 1] = 0;
-        WCHAR desc_w[256];
-        memset(desc_w, 0, sizeof desc_w);
-        DWORD reg_type = 0;
-        (void)p_prop(hinfo, &did, SPDRP_DEVICEDESC, &reg_type, (PBYTE)desc_w, (DWORD)sizeof desc_w, NULL);
-        desc_w[(sizeof desc_w / sizeof desc_w[0]) - 1] = 0;
+    for (int gidx = 0; gidx < 2 && n < max; gidx++) {
+        HDEVINFO hinfo = p_get(&kGuids[gidx], NULL, NULL, DIGCF_PRESENT);
+        if (hinfo == INVALID_HANDLE_VALUE) continue;
+        SP_DEVINFO_DATA did;
+        for (DWORD i = 0; n < max; i++) {
+            memset(&did, 0, sizeof did);
+            did.cbSize = sizeof did;
+            if (!p_enum(hinfo, i, &did)) break;
+            WCHAR inst_w[256];
+            memset(inst_w, 0, sizeof inst_w);
+            if (!p_id(hinfo, &did, inst_w, (DWORD)(sizeof inst_w / sizeof inst_w[0]), NULL)) continue;
+            inst_w[(sizeof inst_w / sizeof inst_w[0]) - 1] = 0;
+            WCHAR desc_w[256];
+            memset(desc_w, 0, sizeof desc_w);
+            DWORD reg_type = 0;
+            (void)p_prop(hinfo, &did, SPDRP_DEVICEDESC, &reg_type, (PBYTE)desc_w, (DWORD)sizeof desc_w, NULL);
+            desc_w[(sizeof desc_w / sizeof desc_w[0]) - 1] = 0;
 
-        char inst[256] = "", desc[256] = "";
-        wide_to_utf8(inst_w, inst, sizeof inst);
-        wide_to_utf8(desc_w, desc, sizeof desc);
-        if (ci_contains(desc, "Microsoft Remote Display Adapter") ||
-            ci_contains(desc, "RDPUDD")) continue;
+            char inst[256] = "", desc[256] = "";
+            wide_to_utf8(inst_w, inst, sizeof inst);
+            wide_to_utf8(desc_w, desc, sizeof desc);
+            if (ci_contains(desc, "Microsoft Remote Display Adapter") ||
+                ci_contains(desc, "RDPUDD")) continue;
 
-        uint32_t vid = 0, dev_id = 0;
-        int is_pci = hwprobe_parse_win_pci_id(inst, &vid, &dev_id);
-        int is_basic = (vid == 0x1414u) || ci_contains(desc, "Microsoft Basic") ||
-                       ci_contains(inst, "BASICDISPLAY");
-        if (!is_pci && !is_basic) continue;
+            if (gidx == 1) {
+                WCHAR comp_w[1024];
+                memset(comp_w, 0, sizeof comp_w);
+                DWORD comp_type = 0;
+                int is_display_cc = 0;
+                if (p_prop(hinfo, &did, SPDRP_COMPATIBLEIDS, &comp_type, (PBYTE)comp_w,
+                           (DWORD)(sizeof comp_w - 2 * sizeof(WCHAR)), NULL)) {
+                    for (const WCHAR *cp = comp_w; *cp; cp += wcslen(cp) + 1) {
+                        char cid[128] = "";
+                        wide_to_utf8(cp, cid, sizeof cid);
+                        if (ci_contains(cid, "PCI\\CC_03")) {
+                            is_display_cc = 1;
+                            break;
+                        }
+                    }
+                }
+                if (!is_display_cc) continue;
+            }
 
-        HwPciGpu *g = &out[n++];
-        memset(g, 0, sizeof *g);
-        g->vendor_id = vid ? vid : (is_basic ? 0x1414u : 0u);
-        g->device_id = dev_id;
-        snprintf(g->vendor, sizeof g->vendor, "%s", hwprobe_vendor_name(g->vendor_id));
-        snprintf(g->name, sizeof g->name, "%s", desc[0] ? desc : inst);
-        snprintf(g->pci_slot, sizeof g->pci_slot, "%s", inst);
-        g->is_basic_adapter = is_basic;
+            int dup = 0;
+            for (int k = 0; k < n; k++) {
+                if (_stricmp(seen_inst[k], inst) == 0) { dup = 1; break; }
+            }
+            if (dup) continue;
+
+            uint32_t vid = 0, dev_id = 0;
+            int is_pci = hwprobe_parse_win_pci_id(inst, &vid, &dev_id);
+            int is_basic = (vid == 0x1414u) || ci_contains(desc, "Microsoft Basic") ||
+                           ci_contains(inst, "BASICDISPLAY");
+            if (!is_pci && !is_basic) continue;
+
+            snprintf(seen_inst[n], sizeof seen_inst[n], "%s", inst);
+            HwPciGpu *g = &out[n++];
+            memset(g, 0, sizeof *g);
+            g->vendor_id = vid ? vid : (is_basic ? 0x1414u : 0u);
+            g->device_id = dev_id;
+            snprintf(g->vendor, sizeof g->vendor, "%s", hwprobe_vendor_name(g->vendor_id));
+            snprintf(g->name, sizeof g->name, "%s", desc[0] ? desc : inst);
+            snprintf(g->pci_slot, sizeof g->pci_slot, "%s", inst);
+            g->is_basic_adapter = is_basic;
+        }
+        p_destroy(hinfo);
     }
-    p_destroy(hinfo);
     dynlib_close(lib);
     return n;
 }
@@ -311,7 +348,8 @@ static int count_icd_path(const char *path) {
         size_t l = strlen(de->d_name);
         if (l <= 4 || strcmp(de->d_name + l - 4, ".icd") != 0) continue;
         char full[1024];
-        snprintf(full, sizeof full, "%s/%s", path, de->d_name);
+        int fn = snprintf(full, sizeof full, "%s/%s", path, de->d_name);
+        if (fn <= 0 || (size_t)fn >= sizeof full) continue;
         if (stat(full, &st) == 0 && S_ISREG(st.st_mode) && access(full, R_OK) == 0)
             count++;
     }
@@ -337,12 +375,16 @@ static int count_opencl_icds(void) {
         }
         RegCloseKey(hk);
     }
-    // EN: Modern DCH display drivers often register 64-bit OpenCL ICDs via OpenCLDriverName.
-    // RU: Современные DCH-драйверы часто регистрируют 64-битные OpenCL ICD через OpenCLDriverName.
-    HKEY cls = NULL;
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
-                      "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
-                      0, KEY_READ | KEY_WOW64_64KEY, &cls) == ERROR_SUCCESS) {
+    // EN: Modern DCH display and compute-accelerator drivers register 64-bit OpenCL ICDs via OpenCLDriverName.
+    // RU: Современные DCH-драйверы видеокарт и ускорителей регистрируют 64-битные OpenCL ICD через OpenCLDriverName.
+    static const char *const kClsKeys[2] = {
+        "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
+        "SYSTEM\\CurrentControlSet\\Control\\Class\\{f01a9d53-3ff6-48d2-9f97-c8a7004be10c}",
+    };
+    for (int ci = 0; ci < 2; ci++) {
+        HKEY cls = NULL;
+        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, kClsKeys[ci],
+                          0, KEY_READ | KEY_WOW64_64KEY, &cls) != ERROR_SUCCESS) continue;
         char sub[128];
         DWORD idx = 0;
         for (;;) {
@@ -366,10 +408,35 @@ static int count_opencl_icds(void) {
         RegCloseKey(cls);
     }
 #else
+    // EN: When OCL_ICD_VENDORS is set, ocl-icd searches only that override path (resolving a
+    // EN: bare filename like "nvidia.icd" inside the vendor dir). Otherwise Khronos OpenCL-ICD-Loader
+    // EN: honors OPENCL_VENDOR_PATH, falling back to /etc/OpenCL/vendors and /usr/share/OpenCL/vendors.
+    // RU: При заданной OCL_ICD_VENDORS загрузчик ocl-icd ищет только в этом пути (имя без '/'
+    // RU: ищется в каталоге вендоров). Иначе учитывается OPENCL_VENDOR_PATH, затем системные каталоги.
     const char *env_icd = getenv("OCL_ICD_VENDORS");
-    if (env_icd && env_icd[0]) count += count_icd_path(env_icd);
-    count += count_icd_path("/etc/OpenCL/vendors");
-    count += count_icd_path("/usr/share/OpenCL/vendors");
+    const char *vendor_path = getenv("OPENCL_VENDOR_PATH");
+    if (env_icd && env_icd[0]) {
+        if (!strchr(env_icd, '/')) {
+            const char *dirs[3] = {
+                (vendor_path && vendor_path[0]) ? vendor_path : NULL,
+                "/etc/OpenCL/vendors",
+                "/usr/share/OpenCL/vendors",
+            };
+            for (int di = 0; di < 3 && count == 0; di++) {
+                if (!dirs[di]) continue;
+                char full[1024];
+                int fn = snprintf(full, sizeof full, "%s/%s", dirs[di], env_icd);
+                if (fn > 0 && (size_t)fn < sizeof full) count += count_icd_path(full);
+            }
+        } else {
+            count += count_icd_path(env_icd);
+        }
+    } else if (vendor_path && vendor_path[0]) {
+        count += count_icd_path(vendor_path);
+    } else {
+        count += count_icd_path("/etc/OpenCL/vendors");
+        count += count_icd_path("/usr/share/OpenCL/vendors");
+    }
 #endif
     return count;
 }

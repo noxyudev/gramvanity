@@ -1,10 +1,14 @@
 package search
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -204,7 +208,7 @@ func TestSupervisorReadOnlySecondSidecar(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 		if sup2.View().Active {
-			_ = lock.TerminateVerified(v2.PID, v2.ProcStart)
+			_, _ = lock.TerminateVerified(v2.PID, v2.ProcStart)
 		}
 	}()
 	if sup2.View().ReadOnly || sup2.View().PID == v.PID {
@@ -223,7 +227,7 @@ func TestSupervisorReadOnlySecondSidecar(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	if sup1.View().Active {
-		_ = lock.TerminateVerified(v.PID, v.ProcStart)
+		_, _ = lock.TerminateVerified(v.PID, v.ProcStart)
 		t.Fatalf("sup1 did not stop cleanly")
 	}
 }
@@ -322,7 +326,7 @@ func TestSupervisorStopMismatchRefusesKill(t *testing.T) {
 	}
 	realPID := v.PID
 	realTok := v.ProcStart
-	defer func() { _ = lock.TerminateVerified(realPID, realTok) }()
+	defer func() { _, _ = lock.TerminateVerified(realPID, realTok) }()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -411,7 +415,7 @@ func TestSupervisorCleanExitZeroWithoutStatus(t *testing.T) {
 	}
 	final := sup.View()
 	if final.Active || final.OverlayState != "stopped" || final.OverlayReason != "control" {
-		_ = lock.TerminateVerified(v.PID, v.ProcStart)
+		_, _ = lock.TerminateVerified(v.PID, v.ProcStart)
 		t.Fatalf("expected clean exit-0 without status.json to report stopped/control, got %+v", final)
 	}
 }
@@ -489,5 +493,564 @@ func TestSupervisorRejectsRelativeAndOutOfRootPaths(t *testing.T) {
 	outSpec.OutDir = filepath.Join(outside, "escape")
 	if _, err := sup.Start(outSpec); err == nil {
 		t.Fatal("expected out-of-root out_dir to be rejected")
+	}
+
+	// data/locks/ must be rejected for out_dir and checkpoint_path.
+	lockSpec := baseSpec
+	lockSpec.CheckpointPath = filepath.Join(root, "data", "locks", "gpu-0123456789abcdef0123456789abcdef.lock")
+	if _, err := sup.Start(lockSpec); err == nil {
+		t.Fatal("expected checkpoint_path inside data/locks/ to be rejected")
+	}
+
+	// Existing job directory or checkpoint file must never be overwritten on a new (non-resume) search.
+	existingJob := filepath.Join(root, "data", "jobs", "job-existing")
+	if err := os.MkdirAll(existingJob, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	existingCP := filepath.Join(existingJob, "job.checkpoint")
+	const sentinel = "format = gramvanity-checkpoint\nkey = keep-me\n"
+	if err := os.WriteFile(existingCP, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	existDirSpec := baseSpec
+	existDirSpec.OutDir = existingJob
+	if _, err := sup.Start(existDirSpec); err == nil {
+		t.Fatal("expected existing out_dir to be rejected on non-resume Start")
+	}
+	existCPSpec := baseSpec
+	existCPSpec.CheckpointPath = existingCP
+	if _, err := sup.Start(existCPSpec); err == nil {
+		t.Fatal("expected existing checkpoint_path to be rejected on non-resume Start")
+	}
+	after, err := os.ReadFile(existingCP)
+	if err != nil || string(after) != sentinel {
+		t.Fatalf("existing checkpoint was modified: %q (err=%v)", string(after), err)
+	}
+
+	// Resuming a top-level file inside data/jobs/ must not promote the container directory to jobDir.
+	topLevelCP := filepath.Join(root, "data", "jobs", "job.checkpoint")
+	if err := os.WriteFile(topLevelCP, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	topResSpec := SearchSpec{
+		Power:      65,
+		Verify:     true,
+		ResumeFile: topLevelCP,
+	}
+	if _, err := sup.Start(topResSpec); err == nil {
+		t.Fatal("expected resuming a top-level checkpoint directly in data/jobs/ to be rejected")
+	}
+}
+
+func TestSupervisorConcurrentPollOnceSetPowerRace(t *testing.T) {
+	fakeBin := buildFakeSearch(t)
+	root := t.TempDir()
+	lid, _ := lock.GenerateLaunchID()
+	sup, err := NewSupervisor(root, fakeBin, lid, 18090)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup.SetTimeouts(5*time.Second, 2*time.Second)
+	sup.StartBackground()
+	defer sup.Shutdown()
+
+	_, err = sup.Start(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Verify: true,
+		Targets: []TargetSpec{{Label: "RACE", Suffixes: []string{"TON"}, Count: 1}},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	dl := time.Now().Add(5 * time.Second)
+	for time.Now().Before(dl) {
+		v := sup.View()
+		if v.Status != nil && v.Status.State == "searching" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	// Hammer pollOnce(), SetPower(), and View() concurrently under -race (also clearing uiJobWritten once).
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			_, _ = sup.SetPower(40 + (i % 40))
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		sup.mu.Lock()
+		if sup.active != nil {
+			sup.active.uiJobWritten = false
+		}
+		sup.mu.Unlock()
+		sup.pollOnce()
+		_ = sup.View()
+	}
+	<-done
+
+	if _, err := sup.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	stopDL := time.Now().Add(5 * time.Second)
+	for time.Now().Before(stopDL) && sup.View().Active {
+		time.Sleep(30 * time.Millisecond)
+	}
+	if sup.View().Active {
+		t.Fatal("did not stop cleanly after concurrent pollOnce/SetPower stress")
+	}
+	// Calling pollOnce after exit must never overwrite terminal status.
+	finalBefore := sup.View()
+	sup.pollOnce()
+	finalAfter := sup.View()
+	if finalAfter.Active || (finalBefore.Status != nil && (finalAfter.Status == nil || finalAfter.Status.State != finalBefore.Status.State)) {
+		t.Fatalf("pollOnce corrupted terminal view: before=%+v after=%+v", finalBefore, finalAfter)
+	}
+}
+
+func TestSupervisorResumePassesOutAndPreservesMetadata(t *testing.T) {
+	fakeBin := buildFakeSearch(t)
+	root := t.TempDir()
+	jobDir := filepath.Join(root, "data", "jobs", "job-merged-20261230-010101-abcd")
+	if err := os.MkdirAll(jobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ckpt := filepath.Join(jobDir, "job.checkpoint")
+	if err := os.WriteFile(ckpt, []byte("format = gramvanity-checkpoint\nversion = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origMeta := UIJobMetadata{
+		V:          1,
+		JobID:      filepath.Base(jobDir),
+		LaunchID:   "old-launch",
+		Created:    1700000123.5,
+		Merged:     true,
+		MergedFrom: []string{"job-a", "job-b"},
+		MergedDone: "99999",
+		MergedHits: 3,
+		Spec: SearchSpec{
+			Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65,
+			Targets: []TargetSpec{{Label: "T1", Suffixes: []string{"TON"}, Count: 1}},
+		},
+	}
+	rawMeta, _ := json.MarshalIndent(origMeta, "", "  ")
+	if err := os.WriteFile(filepath.Join(jobDir, "ui-job.json"), rawMeta, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	lid, _ := lock.GenerateLaunchID()
+	sup, err := NewSupervisor(root, fakeBin, lid, 18091)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup.SetTimeouts(5*time.Second, 2*time.Second)
+	sup.StartBackground()
+	defer sup.Shutdown()
+
+	v, err := sup.Start(SearchSpec{
+		ResumeFile:  ckpt,
+		ResumeCount: 7,
+		Power:       65,
+		Verify:      true,
+	})
+	if err != nil {
+		t.Fatalf("Resume Start: %v", err)
+	}
+	if v.Spec == nil || v.Spec.OutDir != jobDir {
+		t.Fatalf("expected Resume to populate OutDir=%q, got %+v", jobDir, v.Spec)
+	}
+	// Wait for pollOnce to confirm run and persist updated ui-job.json.
+	dl := time.Now().Add(5 * time.Second)
+	for time.Now().Before(dl) {
+		if cur := sup.View(); cur.Status != nil && cur.Status.State == "searching" {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	sup.pollOnce()
+	_, _ = sup.Stop()
+	stopDL := time.Now().Add(5 * time.Second)
+	for time.Now().Before(stopDL) && sup.View().Active {
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	saved, ok := readUIJobMeta(jobDir)
+	if !ok {
+		t.Fatal("failed to read updated ui-job.json")
+	}
+	if saved.Created != 1700000123.5 || !saved.Merged || saved.MergedDone != "99999" || saved.MergedHits != 3 {
+		t.Fatalf("resume overwrote preserved metadata: %+v", saved)
+	}
+	if len(saved.Spec.Targets) != 1 || saved.Spec.Targets[0].Count != 7 {
+		t.Fatalf("resume did not update target count to ResumeCount=7: %+v", saved.Spec.Targets)
+	}
+	foundOutFlag := false
+	for i := 0; i+1 < len(saved.Argv); i++ {
+		if saved.Argv[i] == "--out" && saved.Argv[i+1] == jobDir {
+			foundOutFlag = true
+			break
+		}
+	}
+	if !foundOutFlag {
+		t.Fatalf("expected --out %s in resume argv, got %v", jobDir, saved.Argv)
+	}
+}
+
+func TestTailLogBoundedLargeFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "big.log")
+	var sb strings.Builder
+	// Write > 1 MiB (> maxTailLogBytes = 512 KiB) of numbered lines.
+	for i := 1; i <= 20000; i++ {
+		sb.WriteString("2026-12-30T00:00:00Z line-number-")
+		sb.WriteString(strings.Repeat("x", 40))
+		sb.WriteByte(' ')
+		sb.WriteString(fmt.Sprintf("%05d\n", i))
+	}
+	if err := os.WriteFile(p, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines, err := TailLog(p, 10)
+	if err != nil {
+		t.Fatalf("TailLog: %v", err)
+	}
+	if len(lines) != 10 {
+		t.Fatalf("TailLog len=%d, want 10", len(lines))
+	}
+	if !strings.HasSuffix(lines[9], "20000") || !strings.HasSuffix(lines[0], "19991") {
+		t.Fatalf("unexpected tail lines: first=%q last=%q", lines[0], lines[9])
+	}
+}
+
+func TestSetPowerWithoutControlFileReturnsClearError(t *testing.T) {
+	root := t.TempDir()
+	lid, _ := lock.GenerateLaunchID()
+	sup, err := NewSupervisor(root, "", lid, 18092)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup.mu.Lock()
+	sup.active = &managedJob{
+		jobID:           "job-cli",
+		jobDir:          filepath.Join(root, "results", "job-cli"),
+		controlPath:     "",
+		pid:             os.Getpid(),
+		adopted:         true,
+		confirmedOwnDir: true,
+		phase:           "running",
+	}
+	sup.mu.Unlock()
+	if _, err := sup.SetPower(50); err == nil || !strings.Contains(err.Error(), "no control file") {
+		t.Fatalf("expected clear 'no control file' error, got %v", err)
+	}
+}
+
+func TestSupervisorClaimBusyDemoteRecoverAndAdoptUpgrade(t *testing.T) {
+	root := t.TempDir()
+	jobDir := filepath.Join(root, "data", "jobs", "job-claim-test")
+	if err := os.MkdirAll(jobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ckpt := filepath.Join(jobDir, "job.checkpoint")
+	if err := os.WriteFile(ckpt, []byte("format = gramvanity-checkpoint\nversion = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pre-held ui-job.lock blocks Resume Start immediately.
+	holder, err := lock.AcquireJobClaim(jobDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lid1, _ := lock.GenerateLaunchID()
+	sup1, err := NewSupervisor(root, "", lid1, 18093)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sup1.Shutdown()
+	if _, err := sup1.Start(SearchSpec{ResumeFile: ckpt, Power: 65, Verify: true}); err == nil || !strings.Contains(err.Error(), "another UI instance") {
+		_ = holder.Release()
+		t.Fatalf("expected busy claim error on Resume Start, got %v", err)
+	}
+
+	// 2. Non-adopted job hitting ErrBusy in pollOnce demotes to readOnly=true, then recovers to readOnly=false once released.
+	tok, _ := lock.CurrentProcStart()
+	sup1.mu.Lock()
+	sup1.active = &managedJob{
+		jobID:           "job-claim-test",
+		jobDir:          jobDir,
+		launchID:        lid1,
+		pid:             os.Getpid(),
+		procStart:       tok,
+		phase:           "running",
+		confirmedOwnDir: true,
+		uiJobWritten:    true,
+	}
+	sup1.mu.Unlock()
+
+	sup1.pollOnce()
+	if !sup1.View().ReadOnly {
+		_ = holder.Release()
+		t.Fatal("expected pollOnce ErrBusy to demote non-adopted job to readOnly=true")
+	}
+
+	// Release external lock -> pollOnce acquires claim and clears readOnly=false!
+	_ = holder.Release()
+	sup1.pollOnce()
+	if sup1.View().ReadOnly {
+		t.Fatal("expected pollOnce to clear readOnly=false after acquiring freed claim")
+	}
+
+	// 3. While sup1 is live and starting=false, sup2 adopts read-only and pollOnce does NOT steal while sup1 is live.
+	sup1.persistInstance()
+	lid2, _ := lock.GenerateLaunchID()
+	sup2, err := NewSupervisor(root, "", lid2, 18094)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sup2.Shutdown()
+
+	adopted, err := sup2.Adopt()
+	if err != nil || !adopted || !sup2.View().ReadOnly {
+		t.Fatalf("expected sup2 to adopt read-only while sup1 is live: adopted=%v view=%+v err=%v", adopted, sup2.View(), err)
+	}
+	sup2.pollOnce()
+	if !sup2.View().ReadOnly {
+		t.Fatal("sup2 must not steal ownership while sup1 is live")
+	}
+
+	// 4. Once sup1 shuts down (releasing claim + leaving liveSupervisors), sup2 upgrades to readOnly=false,
+	// unless sup2.starting is true.
+	sup1.Shutdown()
+	sup2.mu.Lock()
+	sup2.starting = true
+	sup2.mu.Unlock()
+	sup2.pollOnce()
+	if !sup2.View().ReadOnly {
+		t.Fatal("sup2 must not acquire claim while s.starting=true")
+	}
+	sup2.mu.Lock()
+	sup2.starting = false
+	sup2.mu.Unlock()
+	sup2.pollOnce()
+	if sup2.View().ReadOnly {
+		t.Fatal("expected sup2 to upgrade from readOnly=true to readOnly=false after sup1 exited")
+	}
+}
+
+func TestStatusChangedDetectsInPlaceUpdatesSameTS(t *testing.T) {
+	age1, age2 := 4.0, 8.0
+	base := func() *Status {
+		cnt := "1"
+		return &Status{
+			TS: 1760000000.1, State: "searching", Phrases: "100", Power: 65, Hits: 0, Rate: 1000,
+			CheckpointAgeS: &age1,
+			Devices:        []StatusDevice{{Index: 0, Power: 65, Rate: 1000, Phrases: "100", State: "searching"}},
+			Targets:        []StatusTarget{{ID: "T1", Hits: 0, Done: false, Count: &cnt}},
+			RecentHits:     []StatusHit{{Index: "1", UQ: "UQ1", Verified: true, Saved: true}},
+		}
+	}
+	if statusChanged(base(), base()) {
+		t.Fatal("identical status should not be reported as changed")
+	}
+	modPower := base()
+	modPower.Power = 80
+	if !statusChanged(base(), modPower) {
+		t.Fatal("Power change with same TS not detected")
+	}
+	modAge := base()
+	modAge.CheckpointAgeS = &age2
+	if !statusChanged(base(), modAge) {
+		t.Fatal("CheckpointAgeS change with same TS not detected")
+	}
+	modDev := base()
+	modDev.Devices[0].Power = 75
+	if !statusChanged(base(), modDev) {
+		t.Fatal("Devices[0].Power change with same TS not detected")
+	}
+	modTgt := base()
+	modTgt.Targets[0].Done = true
+	if !statusChanged(base(), modTgt) {
+		t.Fatal("Targets[0].Done change with same TS not detected")
+	}
+	modHit := base()
+	modHit.RecentHits[0].Saved = false
+	if !statusChanged(base(), modHit) {
+		t.Fatal("RecentHits[0].Saved change with same TS not detected")
+	}
+}
+
+func TestEscalateStopSkipsControlWaitWhenNoControlFile(t *testing.T) {
+	root := t.TempDir()
+	lid, _ := lock.GenerateLaunchID()
+	sup, err := NewSupervisor(root, "", lid, 18095)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Very long stopWait (20s): without controlPath, escalateStop must finish almost immediately.
+	sup.SetTimeouts(20*time.Second, 2*time.Second)
+	defer sup.Shutdown()
+
+	sup.mu.Lock()
+	sup.active = &managedJob{
+		jobID:           "job-no-ctrl",
+		jobDir:          filepath.Join(root, "results", "job-no-ctrl"),
+		controlPath:     "",
+		pid:             99999998,
+		procStart:       "dead-token",
+		adopted:         true,
+		confirmedOwnDir: true,
+		phase:           "running",
+	}
+	sup.mu.Unlock()
+
+	t0 := time.Now()
+	if _, err := sup.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	dl := time.Now().Add(3 * time.Second)
+	for time.Now().Before(dl) && sup.View().Active {
+		time.Sleep(20 * time.Millisecond)
+	}
+	elapsed := time.Since(t0)
+	if sup.View().Active {
+		t.Fatalf("expected Stop without controlPath on dead PID to finalize quickly, still active after %v", elapsed)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("escalateStop waited %v instead of skipping 20s control wait", elapsed)
+	}
+	if sup.View().OverlayReason == "hard_kill" {
+		t.Fatalf("already-dead PID must not be marked hard_kill: %+v", sup.View())
+	}
+}
+
+func TestSupervisorSetPower(t *testing.T) {
+	fakeBin := buildFakeSearch(t)
+	root := t.TempDir()
+	lid, _ := lock.GenerateLaunchID()
+	sup, err := NewSupervisor(root, fakeBin, lid, 18089)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup.SetTimeouts(5*time.Second, 2*time.Second)
+	sup.StartBackground()
+	defer sup.Shutdown()
+
+	if _, err := sup.SetPower(0); err == nil {
+		t.Fatal("expected SetPower(0) error")
+	}
+	if _, err := sup.SetPower(101); err == nil {
+		t.Fatal("expected SetPower(101) error")
+	}
+	if _, err := sup.SetPower(50); err == nil {
+		t.Fatal("expected SetPower while idle to fail")
+	}
+
+	v, err := sup.Start(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Verify: true,
+		Targets: []TargetSpec{{Label: "T", Suffixes: []string{"TON"}, Count: 1}},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cur := sup.View()
+		if cur.Status != nil && cur.Status.State == "searching" {
+			v = cur
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if v.Status == nil || v.Status.State != "searching" {
+		t.Fatalf("did not reach searching: %+v", v)
+	}
+
+	pv, err := sup.SetPower(42)
+	if err != nil {
+		t.Fatalf("SetPower(42): %v", err)
+	}
+	if pv.Spec == nil || pv.Spec.Power != 42 {
+		t.Fatalf("expected updated spec.power=42, got %+v", pv.Spec)
+	}
+	raw, err := os.ReadFile(v.ControlPath)
+	if err != nil || string(raw) != "power 42\n" {
+		t.Fatalf("control file = %q (err=%v), want %q", string(raw), err, "power 42\n")
+	}
+
+	if _, err := sup.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, err := sup.SetPower(80); err == nil {
+		t.Fatal("SetPower after Stop must be rejected so stop token is never overwritten")
+	}
+	rawAfter, err := os.ReadFile(v.ControlPath)
+	if err != nil || string(rawAfter) != "stop\n" {
+		t.Fatalf("control file after stop = %q (err=%v), want stop\\n", string(rawAfter), err)
+	}
+	stopDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(stopDeadline) {
+		if !sup.View().Active {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if sup.View().Active {
+		t.Fatal("fakesearch did not exit after Stop")
+	}
+}
+
+func TestSupervisorConcurrentPollOnceNeverSelfDemotes(t *testing.T) {
+	fakeBin := buildFakeSearch(t)
+	root := t.TempDir()
+	lid, _ := lock.GenerateLaunchID()
+	sup, err := NewSupervisor(root, fakeBin, lid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup.StartBackground()
+	sup.StartBackground() // idempotency check
+	defer sup.Shutdown()
+
+	if _, err := sup.Start(SearchSpec{
+		Mode: "tg-wallet", Form: "uq", Net: "mainnet", Power: 65, Verify: true,
+		Targets: []TargetSpec{{Label: "CLAIM", Suffixes: []string{"TON"}, Count: 1}},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	dl := time.Now().Add(5 * time.Second)
+	for time.Now().Before(dl) {
+		v := sup.View()
+		if v.Status != nil && v.Status.State == "searching" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Hammer pollOnce concurrently from 6 goroutines; claim acquisition must stay serialized
+	// and never transiently demote our own owned job to readOnly.
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				sup.pollOnce()
+				if sup.View().ReadOnly {
+					t.Errorf("owned job transiently self-demoted to readOnly during concurrent pollOnce")
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if _, err := sup.Stop(); err != nil {
+		t.Fatalf("Stop after concurrent pollOnce: %v", err)
+	}
+	stopDL := time.Now().Add(5 * time.Second)
+	for time.Now().Before(stopDL) && sup.View().Active {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if sup.View().Active {
+		t.Fatal("fakesearch did not exit after Stop")
 	}
 }

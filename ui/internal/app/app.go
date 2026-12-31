@@ -133,6 +133,9 @@ func Run(opts Options) error {
 				opts.Lang.Tr("Opening existing gramvanity UI instance",
 					"Открываю существующий экземпляр gramvanity UI"),
 				u, live[0].UIPID, live[0].LaunchID)
+			fmt.Println(opts.Lang.Tr(
+				"Note: if you closed your browser and see 401, click Open in the system tray or run `gramvanity-ui --stop` and start again.",
+				"Примечание: если браузер был закрыт и открывается 401, нажмите «Открыть» в системном трее или выполните `gramvanity-ui --stop` и запустите снова."))
 			if !opts.NoOpen && !opts.Background {
 				_ = OpenBrowser(u)
 			}
@@ -166,6 +169,15 @@ func Run(opts Options) error {
 		return err
 	}
 	sup.SetUIPort(srv.Port())
+
+	// Register OS signal & Windows named stop event BEFORE publishing the instance record
+	// so `gramvanity-ui --stop` can never race startup and fall through to TerminateProcess.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	stopEventCh, cleanupStopEvent := lock.WatchStopEvent(launchID)
+	defer cleanupStopEvent()
 
 	// Write initial per-sidecar instance record (no raw tokens!).
 	tok, err := lock.CurrentProcStart()
@@ -208,18 +220,29 @@ func Run(opts Options) error {
 		}
 	}
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-
 	quitCh := make(chan struct{})
 	var quitOnce sync.Once
 	closeQuitOnce := func() { quitOnce.Do(func() { close(quitCh) }) }
 	defer closeQuitOnce()
 
+	var runClockMu sync.Mutex
+	var activeRunID string
+	var activeRunStart time.Time
+	var activeRunFromLock bool
+	initCfg, initCfgErr := store.LoadSettings()
+	if initCfgErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not load settings.json (using defaults): %v\n", initCfgErr)
+		initCfg = config.DefaultSettings()
+	}
+	cachedLang := "en"
+	if initCfg.Lang == "ru" {
+		cachedLang = "ru"
+	}
+
 	var trayCtrl tray.Controller
-	if cfg, cerr := store.LoadSettings(); cerr == nil && cfg.TrayEnabled {
+	if initCfg.TrayEnabled {
 		trayCtrl = tray.Start(tray.Callbacks{
-			OnOpen: func() { _ = OpenBrowser(srv.BaseURL()) },
+			OnOpen: func() { _ = OpenBrowser(srv.MintBootstrapURL()) },
 			OnStop: func() { _, _ = sup.Stop() },
 			OnCopyLastAddr: func() {
 				v := sup.View()
@@ -231,6 +254,42 @@ func Run(opts Options) error {
 					_ = tray.CopyClipboardText(addr)
 				}
 			},
+			// Leave OnCopyAddr nil so tray_windows copies with popup HWND ownership
+			// and only flashes green when SetClipboardData actually succeeds.
+			GetSnapshot: func() tray.Snapshot {
+				v := sup.View()
+				runClockMu.Lock()
+				lang := cachedLang
+				var elapsedS int
+				if v.Active && !activeRunStart.IsZero() {
+					elapsedS = int(time.Since(activeRunStart).Seconds())
+				}
+				runClockMu.Unlock()
+				snap := tray.Snapshot{
+					Active:   v.Active,
+					ReadOnly: v.ReadOnly,
+					Lang:     lang,
+					ElapsedS: elapsedS,
+				}
+				if v.Status != nil {
+					snap.Rate = v.Status.Rate
+					snap.Hits = v.Status.Hits
+					if len(v.Status.RecentHits) > 0 {
+						addrs := make([]string, 0, len(v.Status.RecentHits))
+						for _, h := range v.Status.RecentHits {
+							a := h.UQ
+							if a == "" {
+								a = h.EQ
+							}
+							if a != "" {
+								addrs = append(addrs, a)
+							}
+						}
+						snap.Addresses = addrs
+					}
+				}
+				return snap
+			},
 			OnQuit: closeQuitOnce,
 		})
 	} else if runtime.GOOS != "windows" {
@@ -239,36 +298,206 @@ func Run(opts Options) error {
 	}
 	if trayCtrl != nil {
 		defer trayCtrl.Close()
-		subCh, unsub := sup.Subscribe()
-		defer unsub()
-		go func() {
-			lastHits := -1
-			lastRun := ""
-			for {
-				select {
-				case <-quitCh:
-					return
-				case v, ok := <-subCh:
-					if !ok {
-						return
-					}
-					if v.Status == nil {
-						continue
-					}
-					if v.Run != lastRun {
-						lastRun = v.Run
-						lastHits = v.Status.Hits
-						continue
-					}
-					if lastHits >= 0 && v.Status.Hits > lastHits {
-						trayCtrl.Notify("gramvanity",
-							fmt.Sprintf("New vanity hit found (total: %d)", v.Status.Hits))
-					}
-					lastHits = v.Status.Hits
-				}
-			}
-		}()
 	}
+
+	subCh, unsub := sup.Subscribe()
+	defer unsub()
+	var subWG sync.WaitGroup
+	subWG.Add(1)
+	go func() {
+		defer subWG.Done()
+		type devDwell struct {
+			power       int
+			steadySince time.Time
+			lastSavedAt time.Time
+		}
+		notifInited := false
+		lastHits := -1
+		lastRun := ""
+		lastState := ""
+		dwellByDev := make(map[int]devDwell)
+		dwellRun := ""
+
+		recordSearchSpeed := func(v search.ActiveView, force bool) {
+			st := v.Status
+			if st == nil || st.Mode == "" {
+				return
+			}
+			now := time.Now()
+			if v.Run != dwellRun {
+				dwellRun = v.Run
+				dwellByDev = make(map[int]devDwell)
+			}
+			minDwell := 15 * time.Second
+			if force {
+				minDwell = 10 * time.Second
+			}
+			maybeRecord := func(devIdx int, gpu, backend, opencl string, power int, rate float64) {
+				if gpu == "" || rate <= 0 || power < 1 || power > 100 {
+					return
+				}
+				dw, ok := dwellByDev[devIdx]
+				if !ok || dw.power != power {
+					dwellByDev[devIdx] = devDwell{power: power, steadySince: now}
+					return
+				}
+				if now.Sub(dw.steadySince) < minDwell {
+					return
+				}
+				if !force && !dw.lastSavedAt.IsZero() && now.Sub(dw.lastSavedAt) < 30*time.Second {
+					return
+				}
+				dw.lastSavedAt = now
+				dwellByDev[devIdx] = dw
+				_, _ = store.UpsertBenchProfile(config.BenchProfile{
+					GPU:     gpu,
+					Backend: backend,
+					OpenCL:  opencl,
+					Mode:    st.Mode,
+					Form:    st.Form,
+					Power:   power,
+					Threads: st.Threads,
+					Device:  devIdx,
+					Verify:  st.Verify,
+					Rate:    rate,
+					Source:  "search",
+				})
+			}
+
+			if len(st.Devices) > 0 {
+				for _, d := range st.Devices {
+					maybeRecord(d.Index, d.Name, d.Backend, d.Runtime, d.Power, d.Rate)
+				}
+				return
+			}
+			maybeRecord(st.Device, st.GPU, st.Backend, st.OpenCL, st.Power, st.Rate)
+		}
+
+		for {
+			select {
+			case <-quitCh:
+				return
+			case v, ok := <-subCh:
+				if !ok {
+					return
+				}
+				// Load settings once per tick and only read run.lock until activeRunFromLock is resolved
+				// (never block the Win32 UI thread on disk I/O).
+				curCfg, curCfgErr := store.LoadSettings()
+				nextLang := ""
+				if curCfgErr == nil {
+					if curCfg.Lang == "ru" {
+						nextLang = "ru"
+					} else {
+						nextLang = "en"
+					}
+				}
+				rid := v.LaunchID
+				if rid == "" {
+					rid = v.Run
+				}
+				runClockMu.Lock()
+				needLockRead := v.Active && v.JobDir != "" && v.PID > 0 && (!activeRunFromLock || rid != activeRunID)
+				runClockMu.Unlock()
+
+				var lockStart time.Time
+				if needLockRead {
+					if rl, rerr := search.ReadRunLock(filepath.Join(v.JobDir, "run.lock")); rerr == nil && rl.Started > 0 &&
+						rl.PID == v.PID && (v.Run == "" || rl.Run == v.Run) {
+						lockStart = time.UnixMilli(int64(rl.Started * 1000))
+					}
+				}
+
+				runClockMu.Lock()
+				if nextLang != "" {
+					cachedLang = nextLang
+				}
+				if v.Active {
+					if rid != activeRunID || activeRunStart.IsZero() {
+						activeRunID = rid
+						activeRunStart = time.Now()
+						activeRunFromLock = false
+					}
+					if !activeRunFromLock && !lockStart.IsZero() {
+						activeRunStart = lockStart
+						activeRunFromLock = true
+					}
+				} else {
+					activeRunID = ""
+					activeRunStart = time.Time{}
+					activeRunFromLock = false
+				}
+				runClockMu.Unlock()
+
+				if v.Status == nil {
+					if !notifInited {
+						notifInited = true
+					}
+					continue
+				}
+				stName := v.OverlayState
+				if stName == "" {
+					stName = v.Status.State
+				}
+				if v.Status.State == "searching" && v.Status.Rate > 0 {
+					recordSearchSpeed(v, false)
+				} else if v.Status.IsTerminal() && v.Status.Rate > 0 {
+					recordSearchSpeed(v, true)
+				}
+
+				if !notifInited {
+					notifInited = true
+					lastRun = v.Run
+					lastHits = v.Status.Hits
+					lastState = stName
+					continue
+				}
+
+				isNewRun := v.Run != lastRun
+				if isNewRun {
+					lastRun = v.Run
+					if v.Adopted {
+						lastHits = v.Status.Hits
+						lastState = stName
+						continue
+					}
+					lastHits = 0
+					lastState = ""
+				}
+
+				if trayCtrl != nil && !srv.HasActiveClients() {
+					if curCfgErr == nil && curCfg.NotificationsEnabled {
+						isRu := curCfg.Lang == "ru"
+						if lastHits >= 0 && v.Status.Hits > lastHits {
+							if isRu {
+								trayCtrl.Notify("Найден адрес",
+									fmt.Sprintf("Всего найдено: %d · Нажмите, чтобы открыть", v.Status.Hits))
+							} else {
+								trayCtrl.Notify("Vanity address found",
+									fmt.Sprintf("Total found: %d · Click to open", v.Status.Hits))
+							}
+						} else if stName != lastState && stName == "completed" {
+							if isRu {
+								trayCtrl.Notify("Поиск завершён",
+									fmt.Sprintf("Найдено адресов: %d · Все цели выполнены", v.Status.Hits))
+							} else {
+								trayCtrl.Notify("Search completed",
+									fmt.Sprintf("Addresses found: %d · All targets done", v.Status.Hits))
+							}
+						} else if stName != lastState && stName == "failed" {
+							if isRu {
+								trayCtrl.Notify("Ошибка поиска", "Поиск остановлен с ошибкой · Откройте логи")
+							} else {
+								trayCtrl.Notify("Search failed", "Search stopped with error · Open logs")
+							}
+						}
+					}
+				}
+				lastHits = v.Status.Hits
+				lastState = stName
+			}
+		}
+	}()
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve() }()
@@ -277,10 +506,15 @@ func Run(opts Options) error {
 	case <-sigCh:
 		fmt.Println(opts.Lang.Tr("\nShutting down gramvanity UI (running searches continue)...",
 			"\nОстанавливаю gramvanity UI (запущенные поиски продолжают работу)..."))
+	case <-stopEventCh:
+		fmt.Println(opts.Lang.Tr("\nShutting down gramvanity UI via --stop (running searches continue)...",
+			"\nОстанавливаю gramvanity UI по команде --stop (запущенные поиски продолжают работу)..."))
 	case <-quitCh:
 		fmt.Println(opts.Lang.Tr("\nShutting down gramvanity UI from tray (running searches continue)...",
 			"\nОстанавливаю gramvanity UI из трея (запущенные поиски продолжают работу)..."))
 	case err := <-errCh:
+		closeQuitOnce()
+		subWG.Wait()
 		keepRec := sup.HasLiveOwnedJob()
 		sup.Shutdown()
 		if !keepRec {
@@ -289,6 +523,8 @@ func Run(opts Options) error {
 		return err
 	}
 
+	closeQuitOnce()
+	subWG.Wait()
 	keepRec := sup.HasLiveOwnedJob()
 	_ = srv.Close()
 	sup.Shutdown()
@@ -328,23 +564,43 @@ func runStopInstances(root string, lang i18n.Lang) error {
 		if inst.UIPID == os.Getpid() {
 			continue
 		}
-		sent, err := lock.SoftSignalVerified(inst.UIPID, inst.UIProcStart)
-		if err == nil && sent {
-			stopped++
-			continue
+		softSent := lock.SignalStopEvent(inst.LaunchID)
+		if !softSent {
+			if sent, err := lock.SoftSignalVerified(inst.UIPID, inst.UIProcStart); err == nil && sent {
+				softSent = true
+			}
 		}
-		if err := lock.TerminateVerified(inst.UIPID, inst.UIProcStart); err == nil {
-			hasLiveJob := false
-			for _, jr := range inst.Jobs {
-				if jr.PID > 0 && jr.ProcStart != "" && jr.State != "exited" {
-					if alive, verified, verr := lock.VerifyProcess(jr.PID, jr.ProcStart); verr == nil && alive && verified {
-						hasLiveJob = true
-						break
+		if softSent {
+			// Wait up to 5s for graceful shutdown (srv.Close + sup.Shutdown + tray.Close).
+			dl := time.Now().Add(5 * time.Second)
+			exited := false
+			for time.Now().Before(dl) {
+				alive, verified, verr := lock.VerifyProcess(inst.UIPID, inst.UIProcStart)
+				if verr == nil && (!alive || !verified) {
+					exited = true
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			if exited {
+				stopped++
+				continue
+			}
+		}
+		if killed, err := lock.TerminateVerified(inst.UIPID, inst.UIProcStart); err == nil {
+			if killed {
+				hasLiveOrUnknownJob := false
+				for _, jr := range inst.Jobs {
+					if jr.PID > 0 && jr.ProcStart != "" && jr.State != "exited" {
+						if alive, verified, verr := lock.VerifyProcess(jr.PID, jr.ProcStart); verr != nil || (alive && verified) {
+							hasLiveOrUnknownJob = true
+							break
+						}
 					}
 				}
-			}
-			if !hasLiveJob {
-				_ = lock.RemoveInstanceRecord(root, inst.LaunchID)
+				if !hasLiveOrUnknownJob {
+					_ = lock.RemoveInstanceRecord(root, inst.LaunchID)
+				}
 			}
 			stopped++
 		}

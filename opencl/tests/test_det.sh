@@ -527,11 +527,14 @@ check "a finished target stops counting, the other keeps going" \
 check "per-target counters" "$(target_hits "$CK" A)/$(target_hits "$CK" B)" "1/2"
 check "two saved addresses = two unique hits" "$(unique_hits "$CK")" "2"
 grep -q 'all target counts reached' "$OUT"/stop-* 2>/dev/null && ok "stop report says all target counts were reached" || bad "stop report says all target counts were reached"
+# EN: RangeScheduler stops mid-span at hit.index + 1 (index 0 hits A+B, index 1 hits B -> next=2).
+# RU: RangeScheduler останавливается в середине пачки на hit.index + 1 (индекс 0: A+B, индекс 1: B -> next=2).
+check "target completion stops mid-span without skipping unchecked indices" "$(next_index "$CK")" "2"
 
 # EN: d) resume and raise one target's count: no rewind, the other target is unchanged
 # RU: d) продолжаем и повышаем счётчик одной цели: отката нет, вторая цель не меняется
 "$BIN" --mode bip39-12 --resume "$CK" --tries 10 --no-verify --target A --count 3 > "$TMP/t8d.log" 2>&1
-check "resume continues after the last checked index" "$(next_index "$CK")" "16394"
+check "resume continues after the last checked index" "$(next_index "$CK")" "4"
 check "raised count is applied to the named target only" "$(target_hits "$CK" A)/$(target_hits "$CK" B)" "3/2"
 check "unique hits after resume" "$(unique_hits "$CK")" "4"
 check "resume wrote exactly the two new hits" "$(ls "$OUT" 2>/dev/null | grep -c '^hit-')" "4"
@@ -743,7 +746,7 @@ if "$PY" -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True 
 else
     bad "pattern-info unreachable prefix ($PINFO_IMP)"
 fi
-for badflag in "--tries 100" "--run-lock" "--bench 0" "--status $TMP/x.json" "--control $TMP/c.txt" "--out $TMP/o" "--checkpoint-interval 30"; do
+for badflag in "--tries 100" "--run-lock" "--bench 1" "--status $TMP/x.json" "--control $TMP/c.txt" "--out $TMP/o" "--checkpoint-interval 30"; do
     if "$BIN" --pattern-info --suffix AAAA $badflag >"$TMP/t14_bad.log" 2>&1; then
         bad "pattern-info rejects forbidden flag: $badflag"
     else

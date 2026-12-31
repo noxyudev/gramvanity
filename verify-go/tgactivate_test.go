@@ -18,11 +18,21 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"io"
+	"math"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/tyler-smith/go-bip39"
+	"github.com/xssnick/tonutils-go/ton/wallet"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
@@ -197,4 +207,276 @@ func TestTgParseBalance(t *testing.T) {
 			t.Fatalf("tgParseBalance(%q) = %v, nil error; want an error", bad, n)
 		}
 	}
+}
+
+func TestVerifyLineStrictModeAndNet(t *testing.T) {
+	decode := func(b []byte) map[string]any {
+		t.Helper()
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatalf("invalid json %q: %v", string(b), err)
+		}
+		return m
+	}
+
+	// Valid default (w5), explicit w5+mainnet, tg mainnet, tg testnet, and malformed JSON.
+	w5Words := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+	w5Req, _ := json.Marshal(map[string]string{"words": w5Words})
+	if m := decode(verifyLine(w5Req)); m["error"] != nil || m["as"] != "bip39" {
+		t.Fatalf("default w5: %+v", m)
+	}
+	w5ExpReq, _ := json.Marshal(map[string]string{"words": w5Words, "mode": "w5", "net": "mainnet"})
+	if m := decode(verifyLine(w5ExpReq)); m["error"] != nil || m["as"] != "bip39" {
+		t.Fatalf("explicit w5+mainnet: %+v", m)
+	}
+	tgMainReq, _ := json.Marshal(map[string]string{"words": tgTestPhrase, "mode": "tg", "net": "mainnet"})
+	if m := decode(verifyLine(tgMainReq)); m["error"] != nil || m["uq"] != tgTestMainnetUQ {
+		t.Fatalf("tg mainnet: %+v", m)
+	}
+	tgReq, _ := json.Marshal(map[string]string{"words": tgTestPhrase, "mode": "tg", "net": "testnet"})
+	tgResp := decode(verifyLine(tgReq))
+	if tgResp["error"] != nil || tgResp["uq"] != tgTestTestnetUQ {
+		t.Fatalf("tg testnet: %+v", tgResp)
+	}
+	if _, hasSignTon := tgResp["signTonValid"]; !hasSignTon {
+		t.Fatalf("tg 24-word response missing signTonValid: %+v", tgResp)
+	}
+	if m := decode(verifyLine([]byte("{not-json"))); m["error"] != "bad json" {
+		t.Fatalf("bad json: got %+v", m)
+	}
+
+	// Unknown mode or net must return an explicit JSON error (never silent fallback).
+	for _, tc := range []struct {
+		name string
+		req  map[string]string
+		want string
+	}{
+		{"bogus_mode", map[string]string{"words": tgTestPhrase, "mode": "bogus_mode"}, "unsupported mode"},
+		{"bogus_net_w5", map[string]string{"words": tgTestPhrase, "net": "bogus_net"}, "unsupported net"},
+		{"bogus_net_tg", map[string]string{"words": tgTestPhrase, "mode": "tg", "net": "devnet"}, "unsupported net"},
+		{"w5_testnet", map[string]string{"words": tgTestPhrase, "mode": "w5", "net": "testnet"}, "testnet is only supported"},
+		{"default_mode_testnet", map[string]string{"words": tgTestPhrase, "net": "testnet"}, "testnet is only supported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := json.Marshal(tc.req)
+			m := decode(verifyLine(b))
+			errStr, _ := m["error"].(string)
+			if !strings.Contains(errStr, tc.want) {
+				t.Fatalf("%s: got %+v, want error containing %q", tc.name, m, tc.want)
+			}
+		})
+	}
+}
+
+func TestTgCheckTonValidBothHalvesAnd12Word(t *testing.T) {
+	// Deterministically locate one throwaway 12-word BIP39 half that also satisfies TON seed check.
+	var tonValidHalf []string
+	var ent [16]byte
+	for i := 0; i < 4096; i++ {
+		ent[14] = byte(i >> 8)
+		ent[15] = byte(i)
+		phrase, err := bip39.NewMnemonic(ent[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws := strings.Fields(phrase)
+		if k, err := wallet.SeedToPrivateKeyWithOptions(ws); err == nil {
+			clear(k)
+			tonValidHalf = ws
+			break
+		}
+	}
+	if len(tonValidHalf) != 12 {
+		t.Fatal("failed to find deterministic TON-valid 12-word BIP39 half")
+	}
+	nonTonHalf := splitWords(tgTestPhrase)[:12]
+
+	// 1. TON-valid signing half only -> tonValid=true, signTonValid=true.
+	r1 := tgCheck(append(append([]string(nil), nonTonHalf...), tonValidHalf...), "mainnet")
+	if r1["tonValid"] != true || r1["signTonValid"] != true {
+		t.Fatalf("TON-valid signing half: got tonValid=%v signTonValid=%v", r1["tonValid"], r1["signTonValid"])
+	}
+	// 2. TON-valid anchor half only -> tonValid=true, signTonValid=false.
+	r2 := tgCheck(append(append([]string(nil), tonValidHalf...), nonTonHalf...), "mainnet")
+	if r2["tonValid"] != true || r2["signTonValid"] != false {
+		t.Fatalf("TON-valid anchor half: got tonValid=%v signTonValid=%v", r2["tonValid"], r2["signTonValid"])
+	}
+	// 3. 12-word anchor-only phrase -> signTonValid omitted.
+	r3 := tgCheck(nonTonHalf, "mainnet")
+	if _, has := r3["signTonValid"]; has {
+		t.Fatalf("12-word tgCheck must omit signTonValid, got %+v", r3)
+	}
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("boom-io") }
+
+func TestRunVerifyScannerErrors(t *testing.T) {
+	var out bytes.Buffer
+	// 1. Overlong line (> 1 MiB scanner buffer) returns bufio.ErrTooLong.
+	huge := strings.NewReader(strings.Repeat("x", (1<<20)+16) + "\n")
+	if err := runVerify(huge, &out); err == nil {
+		t.Fatal("expected scanner error on >1 MiB line, got nil")
+	}
+	// 2. Underlying reader I/O error propagates.
+	if err := runVerify(errReader{}, &out); err == nil || !strings.Contains(err.Error(), "boom-io") {
+		t.Fatalf("expected boom-io error, got %v", err)
+	}
+}
+
+func TestTgParseSeqnoBounds(t *testing.T) {
+	if v, err := tgParseSeqno(big.NewInt(0)); err != nil || v != 0 {
+		t.Fatalf("seqno 0: got %d, %v", v, err)
+	}
+	if v, err := tgParseSeqno(big.NewInt(math.MaxUint32)); err != nil || v != math.MaxUint32 {
+		t.Fatalf("seqno MaxUint32: got %d, %v", v, err)
+	}
+	over64 := new(big.Int).Lsh(big.NewInt(1), 80)
+	for _, bad := range []*big.Int{nil, big.NewInt(-1), big.NewInt(math.MaxUint32 + 1), over64} {
+		if v, err := tgParseSeqno(bad); err == nil {
+			t.Fatalf("seqno %v: expected error, got %d", bad, v)
+		}
+	}
+}
+
+func TestTgActivateConflictingFlagsAndExplorerURL(t *testing.T) {
+	if code, msg := runActivateCapture([]string{"--phrase", tgTestPhrase, "--hit", "hit.txt"}); code == 0 || !strings.Contains(msg, "--phrase and --hit") {
+		t.Fatalf("--phrase + --hit: code=%d stderr=%q", code, msg)
+	}
+	if code, msg := runActivateCapture([]string{"--phrase", "", "--hit", "hit.txt"}); code == 0 || !strings.Contains(msg, "--phrase and --hit") {
+		t.Fatalf("empty --phrase + --hit: code=%d stderr=%q", code, msg)
+	}
+	if code, msg := runActivateCapture([]string{"--phrase", tgTestPhrase, "--check", "--send"}); code == 0 || !strings.Contains(msg, "--check and --send") {
+		t.Fatalf("--check + --send: code=%d stderr=%q", code, msg)
+	}
+	if code, msg := runActivateCapture([]string{"--phrase"}); code == 0 || !strings.Contains(msg, "missing value") {
+		t.Fatalf("missing --phrase value: code=%d stderr=%q", code, msg)
+	}
+	if got := tgExplorerURL(false, tgTestMainnetUQ); got != "https://tonviewer.com/"+tgTestMainnetUQ {
+		t.Fatalf("mainnet explorer URL = %q", got)
+	}
+	if got := tgExplorerURL(true, tgTestTestnetUQ); got != "https://testnet.tonviewer.com/"+tgTestTestnetUQ {
+		t.Fatalf("testnet explorer URL = %q", got)
+	}
+}
+
+func TestTonClientRetriesBodyLimitAndTimeout(t *testing.T) {
+	noDelay := func(int) time.Duration { return 0 }
+
+	// 1. Retries transient 502/503/504/429 and succeeds on 200.
+	t.Run("transient_retries_succeed", func(t *testing.T) {
+		statuses := []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusTooManyRequests, http.StatusOK}
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			idx := int(calls.Add(1)) - 1
+			if idx >= len(statuses) {
+				idx = len(statuses) - 1
+			}
+			w.WriteHeader(statuses[idx])
+			if statuses[idx] == http.StatusOK {
+				_, _ = w.Write([]byte(`{"ok":true,"result":{"state":"uninitialized","balance":"0","code":""}}`))
+			}
+		}))
+		defer srv.Close()
+		rpc := &tgRPC{base: srv.URL, http: srv.Client(), retryDelay: noDelay}
+		st, err := rpc.state(tgTestMainnetUQ)
+		if err != nil {
+			t.Fatalf("expected retry success, got err: %v", err)
+		}
+		if st.State != "uninitialized" || calls.Load() != 5 {
+			t.Fatalf("got state=%+v calls=%d, want uninitialized & 5", st, calls.Load())
+		}
+	})
+
+	// 2. Persistent 503 fails after exhausting retries (6 total attempts: 0..5).
+	t.Run("persistent_503_fails", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+		rpc := &tgRPC{base: srv.URL, http: srv.Client(), retryDelay: noDelay}
+		if _, err := rpc.state(tgTestMainnetUQ); err == nil || !strings.Contains(err.Error(), "HTTP 503") {
+			t.Fatalf("expected HTTP 503 error, got: %v", err)
+		}
+		if calls.Load() != 6 {
+			t.Fatalf("expected 6 attempts, got %d", calls.Load())
+		}
+	})
+
+	// 3. POST retry (sendBoc) preserves JSON body intact across retries.
+	t.Run("post_retry_preserves_body", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			b, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(b), `"boc":"TESTBOC"`) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if n < 3 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true,"result":{}}`))
+		}))
+		defer srv.Close()
+		rpc := &tgRPC{base: srv.URL, http: srv.Client(), retryDelay: noDelay}
+		if err := rpc.sendBoc("TESTBOC"); err != nil {
+			t.Fatalf("POST retry failed: %v", err)
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("expected 3 POST attempts, got %d", calls.Load())
+		}
+	})
+
+	// 4. Exact 8 MiB body is accepted, while 8 MiB + 1 byte is rejected cleanly.
+	t.Run("exact_limit_and_oversized_body", func(t *testing.T) {
+		prefix := `{"ok":true,"result":{"state":"uninitialized","balance":"0","code":"`
+		suffix := `"}}`
+		padLen := maxRPCResponseBytes - len(prefix) - len(suffix)
+		exactPayload := prefix + strings.Repeat("A", padLen) + suffix
+		if len(exactPayload) != maxRPCResponseBytes {
+			t.Fatalf("exactPayload len=%d, want %d", len(exactPayload), maxRPCResponseBytes)
+		}
+		srvExact := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(exactPayload))
+		}))
+		defer srvExact.Close()
+		rpcExact := &tgRPC{base: srvExact.URL, http: srvExact.Client(), retryDelay: noDelay}
+		if st, err := rpcExact.state(tgTestMainnetUQ); err != nil || st.State != "uninitialized" {
+			t.Fatalf("exact 8 MiB body should succeed: st=%+v err=%v", st, err)
+		}
+
+		srvOver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(exactPayload))
+			_, _ = w.Write([]byte(" "))
+		}))
+		defer srvOver.Close()
+		rpcOver := &tgRPC{base: srvOver.URL, http: srvOver.Client(), retryDelay: noDelay}
+		if _, err := rpcOver.state(tgTestMainnetUQ); err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("expected body limit error on 8 MiB + 1, got: %v", err)
+		}
+	})
+
+	// 5. Client timeout surfaces cleanly.
+	t.Run("client_timeout", func(t *testing.T) {
+		done := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-done:
+			case <-r.Context().Done():
+			}
+		}))
+		defer func() { close(done); srv.Close() }()
+		rpc := &tgRPC{base: srv.URL, http: &http.Client{Timeout: 80 * time.Millisecond}, retryDelay: noDelay}
+		if _, err := rpc.state(tgTestMainnetUQ); err == nil {
+			t.Fatal("expected timeout error, got nil")
+		}
+	})
 }

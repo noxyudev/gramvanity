@@ -52,7 +52,7 @@ func (c *Client) PatternInfo(ctx context.Context, spec SearchSpec) (*PatternInfo
 
 // ListDevices runs --list-devices --json (no GPU lock, no context).
 func (c *Client) ListDevices(ctx context.Context) (*DevicesResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	out, err := c.runJSON(ctx, BuildListDevicesArgs())
 	if err != nil {
@@ -67,7 +67,7 @@ func (c *Client) ListDevices(ctx context.Context) (*DevicesResponse, error) {
 
 // ProbeEnv runs --probe-env --json (no GPU lock, no files written, zero secrets).
 func (c *Client) ProbeEnv(ctx context.Context) (*ProbeEnvResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	out, err := c.runJSON(ctx, BuildProbeEnvArgs())
 	if err != nil {
@@ -99,7 +99,8 @@ func (c *Client) CheckpointInfo(ctx context.Context, path string) (*CheckpointIn
 	return &resp, nil
 }
 
-// Reveal runs --reveal FILE INDEX --json in memory without logging the secret output.
+// Reveal runs --reveal FILE INDEX --json in memory without logging the secret output
+// and scrubs the raw stdout buffer before returning.
 func (c *Client) Reveal(ctx context.Context, checkpointPath, index string) (*RevealResponse, error) {
 	args, err := BuildRevealArgs(checkpointPath, index)
 	if err != nil {
@@ -107,10 +108,25 @@ func (c *Client) Reveal(ctx context.Context, checkpointPath, index string) (*Rev
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := c.runJSON(ctx, args)
-	if err != nil {
-		return nil, err
+	cmd := exec.CommandContext(ctx, c.BinPath, args...)
+	configureDetached(cmd)
+	var stdout, stderr bytes.Buffer
+	stdout.Grow(4096)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	defer func() {
+		b := stdout.Bytes()
+		clear(b[:cap(b)])
+		stdout.Reset()
+	}()
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, fmt.Errorf("%s", msg)
 	}
+	out := bytes.TrimSpace(stdout.Bytes())
 	var resp RevealResponse
 	if err := json.Unmarshal(out, &resp); err != nil {
 		return nil, fmt.Errorf("decode reveal: %w", err)

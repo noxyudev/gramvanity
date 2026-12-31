@@ -1,0 +1,44 @@
+name: Bug report
+description: Report a crash, wrong address, UI bug, or build failure
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security note:** Never paste real seed phrases, hit files, or checkpoints here.
+        For security vulnerabilities, use [Security Advisories](https://github.com/noxyudev/gramvanity/security/advisories/new).
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened and what did you expect to happen?
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Commands, flags, or UI steps that trigger the issue
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, GPU/driver, backend (OpenCL/CUDA/CPU), and version or commit hash
+      placeholder: |
+        - OS: Windows 11 / Ubuntu 24.04
+        - GPU: NVIDIA RTX ... / AMD ... / Intel ...
+        - Version: vX.Y.Z or commit
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs / output
+      description: Paste sanitized output (remove any seed phrases or personal paths)
+      render: text

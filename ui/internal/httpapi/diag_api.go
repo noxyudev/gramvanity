@@ -22,12 +22,26 @@ func (s *Server) verifierBinPath() string {
 	return filepath.Join(s.appRoot, "verify-go", name)
 }
 
-// handleDoctor returns the redacted DoctorReport JSON (never includes phrases, keys, or tokens).
+// handleDoctor runs environment diagnostics and returns the redacted DoctorReport JSON
+// (POST because it probes writability of config/, data/, logs/ and spawns subprocesses).
 func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodPost {
 		WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 		return
 	}
+	s.mu.Lock()
+	if s.doctorRunning {
+		s.mu.Unlock()
+		WriteJSON(w, http.StatusConflict, map[string]any{"error": "system check is already running"})
+		return
+	}
+	s.doctorRunning = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.doctorRunning = false
+		s.mu.Unlock()
+	}()
 	searchBin := ""
 	if s.client != nil {
 		searchBin = s.client.BinPath
@@ -47,6 +61,19 @@ func (s *Server) handleSelftest(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "search binary unavailable"})
 		return
 	}
+	s.mu.Lock()
+	if s.selftestRunning {
+		s.mu.Unlock()
+		WriteJSON(w, http.StatusConflict, map[string]any{"error": "a self-test is already running"})
+		return
+	}
+	s.selftestRunning = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.selftestRunning = false
+		s.mu.Unlock()
+	}()
 	out, err := s.client.SelftestDet(r.Context())
 	ok := err == nil
 	errMsg := ""
@@ -119,6 +146,10 @@ func (s *Server) handleBench(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid backend: %q", req.Backend)})
 		return
 	}
+	if err := s.validateSelectedDevicesBackend(r, nil, req.Device, req.Backend); err != nil {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 
 	if s.supervisor != nil && s.supervisor.View().Active {
 		WriteJSON(w, http.StatusConflict, map[string]any{"error": "cannot run benchmark while a search is active; stop it first"})
@@ -154,19 +185,11 @@ func (s *Server) handleBench(w http.ResponseWriter, r *http.Request) {
 	rate, hasRate := diag.ParseBenchRate(out)
 	var savedProfile *config.BenchProfile
 	if hasRate && s.store != nil {
-		gpuName := "Unknown GPU"
-		openclVer := ""
-		driverVer := ""
-		effBackend := req.Backend
-		if devs, derr := s.getDevicesCached(r, false); derr == nil {
-			n, v, drv, eb := resolveDeviceForBackend(devs.Devices, req.Device, req.Backend)
-			if n != "" {
-				gpuName = n
-			}
-			openclVer = v
-			driverVer = drv
-			effBackend = eb
+		var devList []search.DeviceInfo
+		if devs, derr := s.getDevicesCached(r, false); derr == nil && devs != nil {
+			devList = devs.Devices
 		}
+		gpuName, openclVer, driverVer, effBackend, resolvedDev := resolveBenchProfileDevice(devList, req.Device, req.Backend, out)
 		if prof, perr := s.store.UpsertBenchProfile(config.BenchProfile{
 			GPU:     gpuName,
 			Backend: effBackend,
@@ -176,9 +199,10 @@ func (s *Server) handleBench(w http.ResponseWriter, r *http.Request) {
 			Form:    req.Form,
 			Power:   req.Power,
 			Threads: req.Threads,
-			Device:  req.Device,
+			Device:  resolvedDev,
 			Verify:  true,
 			Rate:    rate,
+			Source:  "bench",
 		}); perr == nil {
 			savedProfile = &prof
 		}

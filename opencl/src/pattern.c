@@ -288,17 +288,25 @@ static void pattern_add(Pattern **arr, int *count, int *cap, const char *s, int 
             const char *close = strchr(s + i, ']');
             if (!close || close == s + i + 1) die(tr("unclosed [ in pattern", "незакрытая [ в шаблоне"));
             size_t j = i + 1, end = (size_t)(close - s);
+            int added = 0;
             while (j < end) {
                 if (j + 2 < end && s[j + 1] == '-') {
                     if ((unsigned char)s[j] > (unsigned char)s[j + 2]) die(tr("bad range in pattern", "неверный диапазон в шаблоне"));
                     for (int c = (unsigned char)s[j]; c <= (unsigned char)s[j + 2]; c++)
-                        if (is_b64(c)) allow(set, c, ignore_case);
+                        if (is_b64(c)) {
+                            allow(set, c, ignore_case);
+                            added = 1;
+                        }
                     j += 3;
                 } else {
                     allow(set, (unsigned char)s[j], ignore_case);
+                    added = 1;
                     j++;
                 }
             }
+            if (!added)
+                die(tr("character class in pattern matches no valid address characters",
+                       "символьный класс в шаблоне не содержит допустимых символов адреса"));
             i = end + 1;
         } else {
             allow(set, (unsigned char)s[i], ignore_case);
@@ -402,9 +410,18 @@ void targets_bind_out_dirs(void) {
         if (!targets[i].out_given) snprintf(targets[i].out_dir, sizeof targets[i].out_dir, "%s", job_dir);
 }
 
-// EN: the first character after the form tag is the top two bits of the account id
-// RU: первый символ после тега формы — старшие два бита id аккаунта
+// EN: the first character after the form tag is the top two bits of the account id;
+// EN: also reject any compiled pattern containing a slot with zero allowed bytes.
+// RU: первый символ после тега формы — старшие два бита id аккаунта;
+// RU: также отклоняем любой скомпилированный шаблон с пустой маской в любой позиции.
 int pattern_possible(const Pattern *p) {
+    if (!p || p->len <= 0) return 0;
+    for (int pos = 0; pos < p->len; pos++) {
+        int any = 0;
+        for (int c = 0; c < 256; c++)
+            if (p->set[pos][c]) { any = 1; break; }
+        if (!any) return 0;
+    }
     if (!p->prefix) return 1;
     static const char first[] = "ABCD";
     for (int k = 0; k < 4; k++)

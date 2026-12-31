@@ -30,6 +30,8 @@ struct ComputeContext {
     cl_program prog;
     cl_kernel kinit, kiter, kslip, ked;
     cl_mem salt_mnemonic, salt_ton_version, salt_ton_default, mkey, edtab;
+    uint64_t global_mem;
+    uint64_t max_alloc;
     size_t local;
     // EN: Adaptive PBKDF2 chunk: iterations per kernel launch, tuned to keep each launch ~0.25 s.
     // EN: Until measured, 16384 threads x 64 iterations is short even on weak GPUs.
@@ -129,7 +131,40 @@ static cl_mem make_mkey_buf(cl_context clctx, cl_int *err_out) {
 }
 
 static int ocl_probe(char *diag, size_t diag_cap) {
-    return ocl_load(diag, diag_cap);
+    if (!ocl_load(diag, diag_cap)) return 0;
+    cl_uint np = 0;
+    cl_int err = g_cl.clGetPlatformIDs(0, NULL, &np);
+    if (err != CL_SUCCESS || np == 0) {
+        if (diag && diag_cap)
+            snprintf(diag, diag_cap, "no OpenCL platforms found (err=%d)", (int)err);
+        return 0;
+    }
+    cl_uint cap = np > 256 ? 256 : np;
+    cl_platform_id *plats = (cl_platform_id *)calloc(cap, sizeof *plats);
+    if (!plats) {
+        if (diag && diag_cap)
+            snprintf(diag, diag_cap, "out of memory enumerating OpenCL platforms");
+        return 0;
+    }
+    cl_uint got = 0;
+    if (g_cl.clGetPlatformIDs(cap, plats, &got) != CL_SUCCESS) {
+        free(plats);
+        if (diag && diag_cap)
+            snprintf(diag, diag_cap, "failed to enumerate OpenCL platforms");
+        return 0;
+    }
+    if (got > cap) got = cap;
+    for (cl_uint p = 0; p < got; p++) {
+        cl_uint nd = 0;
+        if (g_cl.clGetDeviceIDs(plats[p], CL_DEVICE_TYPE_GPU, 0, NULL, &nd) == CL_SUCCESS && nd > 0) {
+            free(plats);
+            return 1;
+        }
+    }
+    free(plats);
+    if (diag && diag_cap)
+        snprintf(diag, diag_cap, "no OpenCL GPU devices found");
+    return 0;
 }
 
 static int ocl_has_ext(cl_device_id dev, const char *name) {
@@ -238,19 +273,21 @@ static int ocl_enumerate(BackendDeviceDesc *out, int max) {
                 info->backend_ordinal = n;
                 info->native_handle = (void *)devs[d];
                 cl_uint cu = 0, vid = 0;
-                cl_ulong gmem = 0;
+                cl_ulong gmem = 0, malloc_sz = 0;
                 cl_bool unified = CL_FALSE;
                 g_cl.clGetDeviceInfo(devs[d], CL_DEVICE_NAME, sizeof info->name, info->name, NULL);
                 g_cl.clGetDeviceInfo(devs[d], CL_DEVICE_VERSION, sizeof info->runtime_ver, info->runtime_ver, NULL);
                 g_cl.clGetDeviceInfo(devs[d], CL_DRIVER_VERSION, sizeof info->driver_ver, info->driver_ver, NULL);
                 cl_int cu_rc = g_cl.clGetDeviceInfo(devs[d], CL_DEVICE_MAX_COMPUTE_UNITS, sizeof cu, &cu, NULL);
                 g_cl.clGetDeviceInfo(devs[d], CL_DEVICE_VENDOR_ID, sizeof vid, &vid, NULL);
-                g_cl.clGetDeviceInfo(devs[d], CL_DEVICE_GLOBAL_MEM_SIZE, sizeof gmem, &gmem, NULL);
+                cl_int gmem_rc = g_cl.clGetDeviceInfo(devs[d], CL_DEVICE_GLOBAL_MEM_SIZE, sizeof gmem, &gmem, NULL);
+                cl_int msz_rc = g_cl.clGetDeviceInfo(devs[d], CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof malloc_sz, &malloc_sz, NULL);
                 cl_int uni_rc = g_cl.clGetDeviceInfo(devs[d], CL_DEVICE_HOST_UNIFIED_MEMORY, sizeof unified, &unified, NULL);
                 if (uni_rc != CL_SUCCESS) unified = CL_FALSE;
                 info->compute_units = cu_rc == CL_SUCCESS ? (uint32_t)cu : 0;
                 info->vendor_id = (uint32_t)vid;
-                info->global_mem = (uint64_t)gmem;
+                info->global_mem = gmem_rc == CL_SUCCESS ? (uint64_t)gmem : 0;
+                info->max_alloc = msz_rc == CL_SUCCESS ? (uint64_t)malloc_sz : 0;
                 info->kind = unified ? DEV_TYPE_IGPU : DEV_TYPE_DGPU;
                 if (unified) info->flags |= 1;
                 if (unified && cu_rc == CL_SUCCESS && cu > 0 && cu <= 2) info->flags |= 2;
@@ -302,6 +339,18 @@ static ComputeContext *ocl_ctx_create(const BackendDeviceDesc *dev, int compute_
         return NULL;
     }
     ctx->dev = (cl_device_id)dev->native_handle;
+    ctx->global_mem = dev->global_mem;
+    ctx->max_alloc = dev->max_alloc;
+    if (!ctx->global_mem) {
+        cl_ulong gmem = 0;
+        if (g_cl.clGetDeviceInfo(ctx->dev, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof gmem, &gmem, NULL) == CL_SUCCESS)
+            ctx->global_mem = (uint64_t)gmem;
+    }
+    if (!ctx->max_alloc) {
+        cl_ulong msz = 0;
+        if (g_cl.clGetDeviceInfo(ctx->dev, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof msz, &msz, NULL) == CL_SUCCESS)
+            ctx->max_alloc = (uint64_t)msz;
+    }
     ctx->chunk_iters = 64;
 
     cl_int e = CL_SUCCESS;
@@ -353,9 +402,23 @@ static ComputeContext *ocl_ctx_create(const BackendDeviceDesc *dev, int compute_
         ocl_ctx_destroy(ctx);
         return NULL;
     }
-    size_t wg = 64, maxwg = 0;
-    g_cl.clGetKernelWorkGroupInfo(ctx->kiter, ctx->dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof maxwg, &maxwg, NULL);
-    ctx->local = maxwg && maxwg < wg ? maxwg : wg;
+    // EN: Query CL_KERNEL_WORK_GROUP_SIZE across all 4 kernels (edpub can use more registers
+    // EN: than pbkdf2_iter) and round down to a power of two <= 64 (at least 1).
+    // RU: Запрашиваем CL_KERNEL_WORK_GROUP_SIZE у всех 4 ядер (edpub может требовать больше
+    // RU: регистров, чем pbkdf2_iter) и округляем вниз до степени двойки <= 64 (не ниже 1).
+    size_t wg = 64;
+    cl_kernel ks[4] = {ctx->kinit, ctx->kiter, ctx->kslip, ctx->ked};
+    for (int i = 0; i < 4; i++) {
+        size_t maxwg = 0;
+        if (g_cl.clGetKernelWorkGroupInfo(ks[i], ctx->dev, CL_KERNEL_WORK_GROUP_SIZE,
+                                          sizeof maxwg, &maxwg, NULL) == CL_SUCCESS &&
+            maxwg > 0 && maxwg < wg) {
+            wg = maxwg;
+        }
+    }
+    size_t pow2 = 1;
+    while ((pow2 << 1) <= wg) pow2 <<= 1;
+    ctx->local = pow2;
 
     uint64_t w[16];
     salt_block(SALT_MNEMONIC, 8, w);
@@ -597,10 +660,8 @@ static void ocl_set_chunk_iters(ComputeContext *ctx, uint32_t chunk_iters) {
 }
 
 static void ocl_batch_bounds(const ComputeContext *ctx, int mode, uint32_t *init_n, uint32_t *max_n) {
-    (void)ctx;
     (void)mode;
-    if (init_n) *init_n = 16384u;
-    if (max_n) *max_n = (1u << 20);
+    backend_gpu_batch_bounds(ctx ? ctx->global_mem : 0, ctx ? ctx->max_alloc : 0, init_n, max_n);
 }
 
 const ComputeBackend g_backend_opencl = {

@@ -385,7 +385,7 @@ void sched_cancel_bip(RangeScheduler *rs, int slot) {
 
 // ---------------------------------------------------------------- TON-24 stage 1
 
-int sched_alloc_ton_s1(RangeScheduler *rs, uint32_t want, int *slot_out,
+int sched_alloc_ton_s1(RangeScheduler *rs, uint32_t want, int is_gpu, int *slot_out,
                        uint64_t *base_out, uint32_t *got_out, int *backfill_out) {
     *slot_out = -1;
     *base_out = 0;
@@ -394,8 +394,43 @@ int sched_alloc_ton_s1(RangeScheduler *rs, uint32_t want, int *slot_out,
     if (want == 0) return 0;
 
     mutex_lock(&rs->mu);
+    int can_drain_s2 = is_gpu || rs->n_gpu_workers == 0;
+    // EN: In --random mode there is no index range or checkpoint ordering; bypass s1_ring so a
+    // EN: fast GPU is never stalled behind a slower worker across SCHED_RING_CAP batches, while
+    // EN: still respecting TON_FIFO_HIGH_WATER backpressure on the survivor queue. Stage-2-capable
+    // EN: workers return 0 immediately on high-water so they drain ton_fifo instead of deadlocking.
+    // RU: В режиме --random нет диапазона индексов и упорядочивания checkpoint; обходим s1_ring,
+    // RU: чтобы быстрый GPU не тормозился за медленным воркером на лимите SCHED_RING_CAP, но
+    // RU: сохраняем обратное давление TON_FIFO_HIGH_WATER на очереди выживших. Воркеры стадии 2
+    // RU: при переполнении сразу возвращают 0, чтобы разобрать ton_fifo без взаимной блокировки.
+    if (!rs->det_enabled) {
+        for (;;) {
+            if (rs->stop_alloc || g_stop || g_ctrl_stop || rs->exhausted) {
+                mutex_unlock(&rs->mu);
+                return 0;
+            }
+            if (rs->ton_fifo_n < TON_FIFO_HIGH_WATER) break;
+            if (can_drain_s2) {
+                mutex_unlock(&rs->mu);
+                return 0;
+            }
+            cond_wait_ms(&rs->cv, &rs->mu, 100);
+        }
+        rs->s1_allocated += want;
+        *slot_out = 0;
+        *base_out = 0;
+        *got_out = want;
+        *backfill_out = 0;
+        mutex_unlock(&rs->mu);
+        return 1;
+    }
+
     for (;;) {
         if (rs->stop_alloc || g_stop || g_ctrl_stop || rs->exhausted) {
+            mutex_unlock(&rs->mu);
+            return 0;
+        }
+        if (can_drain_s2 && rs->ton_fifo_n >= TON_FIFO_HIGH_WATER) {
             mutex_unlock(&rs->mu);
             return 0;
         }
@@ -406,31 +441,27 @@ int sched_alloc_ton_s1(RangeScheduler *rs, uint32_t want, int *slot_out,
     int is_bf = 0;
     uint32_t got = 0;
     uint64_t base = 0;
-    if (rs->det_enabled) {
-        mutex_lock(&stat_lock);
-        if (det.backfill_end > det.backfill_base) {
-            is_bf = 1;
-            base = det.backfill_base;
-            uint64_t rem = det.backfill_end - det.backfill_base;
-            got = rem > (uint64_t)want ? want : (uint32_t)rem;
-            det.backfill_base += got;
-        } else {
-            uint64_t rem = det.has_end
-                               ? (det.end > det.cursor ? det.end - det.cursor : 0)
-                               : (UINT64_MAX - det.cursor);
-            if (rem == 0) {
-                mutex_unlock(&stat_lock);
-                mutex_unlock(&rs->mu);
-                return 0;
-            }
-            got = rem > (uint64_t)want ? want : (uint32_t)rem;
-            base = det.cursor;
-            det.cursor += got;
-        }
-        mutex_unlock(&stat_lock);
+    mutex_lock(&stat_lock);
+    if (det.backfill_end > det.backfill_base) {
+        is_bf = 1;
+        base = det.backfill_base;
+        uint64_t rem = det.backfill_end - det.backfill_base;
+        got = rem > (uint64_t)want ? want : (uint32_t)rem;
+        det.backfill_base += got;
     } else {
-        got = want;
+        uint64_t rem = det.has_end
+                           ? (det.end > det.cursor ? det.end - det.cursor : 0)
+                           : (UINT64_MAX - det.cursor);
+        if (rem == 0) {
+            mutex_unlock(&stat_lock);
+            mutex_unlock(&rs->mu);
+            return 0;
+        }
+        got = rem > (uint64_t)want ? want : (uint32_t)rem;
+        base = det.cursor;
+        det.cursor += got;
     }
+    mutex_unlock(&stat_lock);
 
     int slot = (rs->s1_head + rs->s1_count) % SCHED_RING_CAP;
     SchedSpan *sp = &rs->s1_ring[slot];
@@ -477,7 +508,8 @@ static int fifo_append_locked(RangeScheduler *rs, const TonCand *items, uint32_t
     return 0;
 }
 
-int sched_complete_ton_s1(RangeScheduler *rs, int slot, TonCand *local_surv, uint32_t n_local) {
+int sched_complete_ton_s1(RangeScheduler *rs, int slot, uint32_t done_count,
+                          TonCand *local_surv, uint32_t n_local) {
     int advanced = 0;
     int non_bf_advanced = 0;
     int merge_err = 0;
@@ -485,6 +517,20 @@ int sched_complete_ton_s1(RangeScheduler *rs, int slot, TonCand *local_surv, uin
     int do_autosave = 0;
 
     mutex_lock(&rs->mu);
+    if (!rs->det_enabled) {
+        if (local_surv && n_local > 0) {
+            if (fifo_append_locked(rs, local_surv, n_local) != 0)
+                merge_err = -1;
+        }
+        if (local_surv) {
+            crypto_wipe(local_surv, (size_t)n_local * sizeof(TonCand));
+            free(local_surv);
+        }
+        if (!merge_err) rs->s1_committed += done_count;
+        cond_broadcast(&rs->cv);
+        mutex_unlock(&rs->mu);
+        return merge_err;
+    }
     if (slot < 0 || slot >= SCHED_RING_CAP || !rs->s1_ring[slot].in_use) {
         if (local_surv) {
             crypto_wipe(local_surv, (size_t)n_local * sizeof(TonCand));
@@ -515,7 +561,7 @@ int sched_complete_ton_s1(RangeScheduler *rs, int slot, TonCand *local_surv, uin
         }
         hd->surv = NULL;
         hd->n_surv = 0;
-        if (rs->det_enabled && !hd->backfill && hd->base + hd->count > new_s1) {
+        if (!hd->backfill && hd->base + hd->count > new_s1) {
             new_s1 = hd->base + hd->count;
             non_bf_advanced = 1;
         }
@@ -529,7 +575,7 @@ int sched_complete_ton_s1(RangeScheduler *rs, int slot, TonCand *local_surv, uin
     rs->s1_watermark = new_s1;
 
     mutex_lock(&stat_lock);
-    if (rs->det_enabled && non_bf_advanced && new_s1 > det.s1_next)
+    if (non_bf_advanced && new_s1 > det.s1_next)
         det.s1_next = new_s1;
     saved_at = det.last_save;
     mutex_unlock(&stat_lock);
@@ -544,6 +590,11 @@ int sched_complete_ton_s1(RangeScheduler *rs, int slot, TonCand *local_surv, uin
 
 void sched_cancel_ton_s1(RangeScheduler *rs, int slot) {
     mutex_lock(&rs->mu);
+    if (!rs->det_enabled) {
+        cond_broadcast(&rs->cv);
+        mutex_unlock(&rs->mu);
+        return;
+    }
     if (slot >= 0 && slot < SCHED_RING_CAP && rs->s1_ring[slot].in_use && !rs->s1_ring[slot].completed) {
         SchedSpan *sp = &rs->s1_ring[slot];
         sp->cancelled = 1;
@@ -586,7 +637,7 @@ int sched_alloc_ton_s2(RangeScheduler *rs, uint32_t maxn, int is_gpu, int force_
         mutex_unlock(&rs->mu);
         return 0;
     }
-    if (rs->s2_count >= SCHED_RING_CAP || rs->ton_fifo_n == 0) {
+    if ((rs->det_enabled && rs->s2_count >= SCHED_RING_CAP) || rs->ton_fifo_n == 0) {
         mutex_unlock(&rs->mu);
         return 0;
     }
@@ -616,11 +667,19 @@ int sched_alloc_ton_s2(RangeScheduler *rs, uint32_t maxn, int is_gpu, int force_
     memcpy(buf, rs->ton_fifo, (size_t)take * sizeof(TonCand));
     uint64_t upto = rs->det_enabled ? (buf[take - 1].index + 1) : 0;
     uint32_t rem = rs->ton_fifo_n - take;
-    crypto_wipe(rs->ton_fifo, (size_t)take * sizeof(TonCand));
     if (rem > 0) memmove(rs->ton_fifo, rs->ton_fifo + take, (size_t)rem * sizeof(TonCand));
+    crypto_wipe(rs->ton_fifo + rem, (size_t)take * sizeof(TonCand));
     rs->ton_fifo_n = rem;
     if (prev_n >= TON_FIFO_HIGH_WATER && rs->ton_fifo_n < TON_FIFO_HIGH_WATER)
         cond_broadcast(&rs->cv);
+
+    if (!rs->det_enabled) {
+        *slot_out = 0;
+        *cands_out = buf;
+        *n_out = take;
+        mutex_unlock(&rs->mu);
+        return 1;
+    }
 
     int slot = (rs->s2_head + rs->s2_count) % SCHED_RING_CAP;
     SchedSpan *sp = &rs->s2_ring[slot];
@@ -653,6 +712,14 @@ void sched_complete_ton_s2_hits(RangeScheduler *rs, int slot, uint32_t done_coun
             }
         }
         wipe_free_hits(hits, n_hits);
+        mutex_lock(&rs->mu);
+        rs->s2_committed += done_count;
+        mutex_lock(&stat_lock);
+        total_done += done_count;
+        mutex_unlock(&stat_lock);
+        cond_broadcast(&rs->cv);
+        mutex_unlock(&rs->mu);
+        return;
     }
 
     int advanced_any = 0;
@@ -662,10 +729,10 @@ void sched_complete_ton_s2_hits(RangeScheduler *rs, int slot, uint32_t done_coun
     mutex_lock(&rs->mu);
     if (slot < 0 || slot >= SCHED_RING_CAP || !rs->s2_ring[slot].in_use) {
         mutex_unlock(&rs->mu);
-        if (rs->det_enabled) wipe_free_hits(hits, n_hits);
+        wipe_free_hits(hits, n_hits);
         return;
     }
-    if (rs->det_enabled && rs->targets_completed) {
+    if (rs->targets_completed) {
         // EN: Note: keep targets_completed distinct from stop_alloc so workers_stop_and_join()
         // EN: ton-24 flush still drains survivors while stop_alloc == 1.
         // RU: targets_completed отделён от stop_alloc, чтобы сброс выживших ton-24 работал.
@@ -674,10 +741,8 @@ void sched_complete_ton_s2_hits(RangeScheduler *rs, int slot, uint32_t done_coun
         wipe_free_hits(hits, n_hits);
         return;
     }
-    if (rs->det_enabled) {
-        rs->s2_ring[slot].hits = hits;
-        rs->s2_ring[slot].n_hits = n_hits;
-    }
+    rs->s2_ring[slot].hits = hits;
+    rs->s2_ring[slot].n_hits = n_hits;
     rs->s2_ring[slot].completed = 1;
 
     mutex_lock(&stat_lock);
@@ -691,7 +756,7 @@ void sched_complete_ton_s2_hits(RangeScheduler *rs, int slot, uint32_t done_coun
     }
     rs->draining_s2 = 1;
 
-    int stop_all = rs->det_enabled ? rs->targets_completed : 0;
+    int stop_all = rs->targets_completed;
     for (;;) {
         DrainedSpan drained[16];
         int nd = 0;
@@ -718,12 +783,12 @@ void sched_complete_ton_s2_hits(RangeScheduler *rs, int slot, uint32_t done_coun
         int have_commit = 0;
         uint64_t committed_count = 0;
         for (int i = 0; i < nd; i++) {
-            if (rs->det_enabled && !stop_all && all_targets_done()) stop_all = 1;
+            if (!stop_all && all_targets_done()) stop_all = 1;
             if (stop_all) {
                 wipe_free_hits(drained[i].hits, drained[i].n_hits);
                 continue;
             }
-            if (rs->det_enabled && drained[i].n_hits > 0) {
+            if (drained[i].n_hits > 0) {
                 for (uint32_t k = 0; k < drained[i].n_hits; k++) {
                     if (all_targets_done()) {
                         stop_all = 1;
@@ -741,17 +806,15 @@ void sched_complete_ton_s2_hits(RangeScheduler *rs, int slot, uint32_t done_coun
             }
             wipe_free_hits(drained[i].hits, drained[i].n_hits);
             if (!stop_all) {
-                if (rs->det_enabled) {
-                    commit_upto = drained[i].base;
-                    have_commit = 1;
-                }
+                commit_upto = drained[i].base;
+                have_commit = 1;
                 committed_count += drained[i].count;
             }
         }
 
         mutex_lock(&rs->mu);
         rs->s2_committed += committed_count;
-        if (rs->det_enabled && have_commit && commit_upto > rs->s2_watermark) {
+        if (have_commit && commit_upto > rs->s2_watermark) {
             rs->s2_watermark = commit_upto;
             advanced_any = 1;
             mutex_lock(&stat_lock);
@@ -783,7 +846,7 @@ void sched_complete_ton_s2(RangeScheduler *rs, int slot, uint32_t done_count) {
 
 void sched_cancel_ton_s2(RangeScheduler *rs, int slot) {
     mutex_lock(&rs->mu);
-    if (slot >= 0 && slot < SCHED_RING_CAP && rs->s2_ring[slot].in_use && !rs->s2_ring[slot].completed) {
+    if (rs->det_enabled && slot >= 0 && slot < SCHED_RING_CAP && rs->s2_ring[slot].in_use && !rs->s2_ring[slot].completed) {
         rs->s2_ring[slot].cancelled = 1;
     }
     cond_broadcast(&rs->cv);

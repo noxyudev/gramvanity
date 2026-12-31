@@ -93,7 +93,7 @@ func LoadAllInstanceRecords(appRoot string) ([]InstanceRecord, error) {
 		if !strings.HasPrefix(name, "ui-run-") || !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, name))
+		raw, err := ReadFileShared(filepath.Join(dir, name))
 		if err != nil {
 			continue
 		}
@@ -101,7 +101,7 @@ func LoadAllInstanceRecords(appRoot string) ([]InstanceRecord, error) {
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			continue
 		}
-		if rec.LaunchID == "" {
+		if rec.LaunchID == "" || name != "ui-run-"+rec.LaunchID+".json" {
 			continue
 		}
 		out = append(out, rec)
@@ -124,4 +124,42 @@ func ListLiveInstances(appRoot string) ([]InstanceRecord, error) {
 		}
 	}
 	return live, nil
+}
+
+// PruneStaleInstanceRecords removes old config/ui-run-*.json files (excluding excludeLaunchID)
+// only when both the sidecar PID and every recorded job PID are verified dead (err == nil && !alive).
+func PruneStaleInstanceRecords(appRoot, excludeLaunchID string) int {
+	all, err := LoadAllInstanceRecords(appRoot)
+	if err != nil {
+		return 0
+	}
+	pruned := 0
+	for _, rec := range all {
+		if rec.LaunchID == "" || rec.LaunchID == excludeLaunchID {
+			continue
+		}
+		if rec.UIPID > 0 && rec.UIProcStart != "" {
+			alive, verified, verr := VerifyProcess(rec.UIPID, rec.UIProcStart)
+			if verr != nil || (alive && verified) {
+				continue
+			}
+		}
+		anyLiveOrUnknown := false
+		for _, jr := range rec.Jobs {
+			if jr.PID > 0 && jr.ProcStart != "" && jr.State != "exited" {
+				alive, verified, verr := VerifyProcess(jr.PID, jr.ProcStart)
+				if verr != nil || (alive && verified) {
+					anyLiveOrUnknown = true
+					break
+				}
+			}
+		}
+		if anyLiveOrUnknown {
+			continue
+		}
+		if err := RemoveInstanceRecord(appRoot, rec.LaunchID); err == nil {
+			pruned++
+		}
+	}
+	return pruned
 }

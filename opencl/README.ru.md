@@ -55,11 +55,13 @@ OpenCL; для Intel установите `sudo apt install intel-opencl-icd`.
 
 ```sh
 pacman -S --needed make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-opencl-headers
-# Нужно только в рантайме для GPU-поиска (OpenCL загружается динамически, без линковки):
-pacman -S --needed mingw-w64-ucrt-x86_64-opencl-icd
 cd /c/path/to/gramvanity/opencl
 make
 ```
+
+В рантайме на Windows `gramvanity.exe` динамически загружает системные `nvcuda.dll` и `OpenCL.dll`
+из `System32` (устанавливаются вместе с драйвером видеокарты NVIDIA/AMD/Intel), поэтому отдельный
+пакет OpenCL ICD из MSYS2 не требуется.
 
 Если линковка падает с `undefined reference to BCryptGenRandom`, Makefile не определил Windows
 (`OS` не равен `Windows_NT`, что бывает, когда MSYS2 запускают из другой оболочки, а не открывают

@@ -43,6 +43,8 @@ typedef struct {
     uint32_t    vendor_id;     // EN: 0x10DE NVIDIA, 0x1002 AMD, 0x8086 Intel, 0 CPU
                                // RU: 0x10DE NVIDIA, 0x1002 AMD, 0x8086 Intel, 0 CPU
     uint64_t    global_mem;
+    uint64_t    max_alloc;     // EN: max single allocation (CL_DEVICE_MAX_MEM_ALLOC_SIZE / VRAM)
+                               // RU: макс. размер одного буфера (CL_DEVICE_MAX_MEM_ALLOC_SIZE / VRAM)
     uint32_t    compute_units; // EN: SM / CU / logical cores | RU: SM / CU / логические ядра
     int         has_uuid;
     uint8_t     uuid[16];
@@ -99,6 +101,15 @@ typedef struct {
 } ComputeBackend;
 
 #define GV_JOB_CANCELLED (-2)
+
+// EN: Computes safe GPU batch bounds (init_n, max_n) capped by total VRAM (25% budget across
+// EN: double-buffered 896 B/item slots) and max single allocation (d_state = 256 B/item),
+// EN: rounded down to a power of two within [4096, 1<<20]. Exported for --selftest-det.
+// RU: Вычисляет безопасные границы пакета GPU (init_n, max_n) с ограничением по общей VRAM
+// RU: (бюджет 25% под двойной буфер 896 Б/элемент) и макс. буферу (d_state = 256 Б/элемент),
+// RU: с округлением вниз до степени двойки в [4096, 1<<20]. Экспортировано для --selftest-det.
+void backend_gpu_batch_bounds(uint64_t global_mem, uint64_t max_alloc,
+                              uint32_t *init_n, uint32_t *max_n);
 
 // EN: Built-in backends (implemented in backend_cuda.c, backend_opencl.c and backend_cpu.c).
 // RU: Встроенные бэкенды (реализованы в backend_cuda.c, backend_opencl.c и backend_cpu.c).

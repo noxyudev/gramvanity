@@ -82,7 +82,7 @@ commit (`tools/check_i18n.py` checks the pair; CI runs it).
      change;
    - `go vet ./verify-go` and `go test -count=1 ./verify-go` — after any
      verifier change;
-   - `bash ./build-windows.sh --check` — the full Windows build gate;
+   - `bash ./tools/build-windows.sh --check` — the full Windows build gate;
    - if the GPU path changed: `.\\opencl\\gramvanity.exe --list-devices`,
      a short `--mode tg-wallet --bench 60` run and
      `sh opencl/tests/test_det.sh` (needs a GPU; runs locally only — CI

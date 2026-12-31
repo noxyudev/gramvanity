@@ -53,11 +53,13 @@ Install [MSYS2](https://www.msys2.org/), open the **MSYS2 UCRT64** shell and run
 
 ```sh
 pacman -S --needed make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-opencl-headers
-# Optional at runtime for GPU search (OpenCL is loaded dynamically, not linked at build time):
-pacman -S --needed mingw-w64-ucrt-x86_64-opencl-icd
 cd /c/path/to/gramvanity/opencl
 make
 ```
+
+At runtime on Windows, `gramvanity.exe` dynamically loads the system `nvcuda.dll` and `OpenCL.dll`
+from `System32` (installed with your NVIDIA/AMD/Intel GPU driver), so no MSYS2 OpenCL ICD package
+is needed.
 
 If linking fails with `undefined reference to BCryptGenRandom`, the Makefile did not detect Windows
 (`OS` is not `Windows_NT`, which happens when MSYS2 is driven from another shell instead of being

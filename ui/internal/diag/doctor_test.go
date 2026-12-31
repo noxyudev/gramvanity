@@ -59,6 +59,22 @@ func TestRunDoctorWithoutGPUAndZeroSecrets(t *testing.T) {
 	if strings.Contains(strings.ToLower(txt), "phrase") || strings.Contains(strings.ToLower(txt), "token") {
 		t.Fatalf("doctor output must never contain secrets: %s", txt)
 	}
+	wantKeys := map[string]string{
+		"writable_dirs":   "doc_detail_dirs_writable",
+		"verifier_binary": "doc_detail_verifier_missing",
+	}
+	for name, wantKey := range wantKeys {
+		found := false
+		for _, c := range rep.Checks {
+			if c.Name == name && c.DetailKey == wantKey {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected check %q to carry detail_key %q, got %+v", name, wantKey, rep.Checks)
+		}
+	}
 }
 
 func TestRunDoctorWithMockProbeEnv(t *testing.T) {
@@ -135,5 +151,63 @@ exit 1
 	}
 	if len(rep.Devices) != 1 || rep.Devices[0].Name != "Legacy CPU" {
 		t.Fatalf("expected fallback device list, got %+v", rep.Devices)
+	}
+}
+
+func TestParseBenchDevice(t *testing.T) {
+	cases := []struct {
+		name    string
+		out     string
+		wantN   string
+		wantBe  string
+		wantVer string
+		wantOK  bool
+	}{
+		{
+			name:    "gpu_cuda",
+			out:     "Device NVIDIA GeForce RTX 4070 Ti SUPER [cuda, CUDA 13.1]; self-test OK (PBKDF2) in 0.4 s\nbench tg-wallet: 210000 phrases/s\n",
+			wantN:   "NVIDIA GeForce RTX 4070 Ti SUPER",
+			wantBe:  "cuda",
+			wantVer: "CUDA 13.1",
+			wantOK:  true,
+		},
+		{
+			name:    "brackets_in_name_and_empty_runtime",
+			out:     "Device AMD Radeon [R5] Graphics [opencl, ]; self-test OK in 0.9 s\n",
+			wantN:   "AMD Radeon [R5] Graphics",
+			wantBe:  "opencl",
+			wantVer: "",
+			wantOK:  true,
+		},
+		{
+			name:    "fallback_to_cpu",
+			out:     "warning: device 0 failed, trying fallback device 1\nDevice Host CPU [cpu, CPU AVX-512F (16 threads)]; self-test OK in 0.2 s\nbench tg-wallet: 4200 phrases/s\n",
+			wantN:   "Host CPU",
+			wantBe:  "cpu",
+			wantVer: "CPU AVX-512F (16 threads)",
+			wantOK:  true,
+		},
+		{
+			name:    "ru_output",
+			out:     "Устройство Host CPU [cpu, CPU AVX2 (8 threads)]; self-test пройден за 0.3 с\n",
+			wantN:   "Host CPU",
+			wantBe:  "cpu",
+			wantVer: "CPU AVX2 (8 threads)",
+			wantOK:  true,
+		},
+		{
+			name:   "missing_line",
+			out:    "bench tg-wallet: 12345 phrases/s\n",
+			wantOK: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n, be, ver, ok := ParseBenchDevice(tc.out)
+			if ok != tc.wantOK || n != tc.wantN || be != tc.wantBe || ver != tc.wantVer {
+				t.Fatalf("ParseBenchDevice = (%q, %q, %q, %v), want (%q, %q, %q, %v)",
+					n, be, ver, ok, tc.wantN, tc.wantBe, tc.wantVer, tc.wantOK)
+			}
+		})
 	}
 }

@@ -82,9 +82,9 @@ int device_dedup_and_sort(const BackendDeviceDesc *raw, int n_raw,
 // RU: Не порождает детей, не берёт gpulock и не создаёт файлы. Возвращает код выхода.
 int device_cmd_probe_backend(const char *backend_name, int json_out);
 
-// EN: Probes cuda and opencl in parallel child processes (5 s timeout each), probes native
+// EN: Probes cuda and opencl in parallel child processes (12 s timeout each), probes native
 // EN: cpu locally, and returns the deduplicated/sorted physical device list.
-// RU: Опрашивает cuda и opencl в параллельных дочерних процессах (таймаут 5 с каждый),
+// RU: Опрашивает cuda и opencl в параллельных дочерних процессах (таймаут 12 с каждый),
 // RU: нативный cpu — локально, и возвращает дедуплицированный список физических устройств.
 int device_enumerate_all(PhysicalDevice *out, int max, ProbeReport *probes);
 
@@ -113,6 +113,23 @@ int device_resolve_live_desc(const PhysicalDevice *pd, BackendKind kind,
 // EN: requested backend is not available on this physical device.
 // RU: Возвращает индекс бэкенда в pd->backends[], или -1, если запрошенный бэкенд недоступен.
 int device_find_backend(const PhysicalDevice *pd, BackendKind requested);
+
+// EN: Selects a single physical device index when --devices is not used.
+// EN: When !set_device and req_backend != BACKEND_NONE, picks the first device supporting
+// EN: req_backend (working for cpu, opencl and cuda on hybrid hosts). When !set_device,
+// EN: req_backend == BACKEND_NONE and no_cpu_fallback != 0, skips Host CPU if any GPU exists.
+// EN: Returns 0 on success (writing *chosen_out), -1 on usage_error, -2 on gpu_error,
+// EN: writing a localized diagnostic into err (if provided). Exported for --selftest-det.
+// RU: Выбирает индекс одного физического устройства при запуске без --devices.
+// RU: Если !set_device и req_backend != BACKEND_NONE, выбирает первое устройство с поддержкой
+// RU: req_backend (работает для cpu, opencl и cuda на гибридных системах). Если !set_device,
+// RU: req_backend == BACKEND_NONE и no_cpu_fallback != 0, пропускает Host CPU при наличии GPU.
+// RU: Возвращает 0 при успехе (*chosen_out), -1 при usage_error, -2 при gpu_error,
+// RU: записывая локализованную диагностику в err. Экспортировано для --selftest-det.
+int device_select_default(const PhysicalDevice *devs, int n,
+                          int opt_device, int set_device,
+                          BackendKind req_backend, int no_cpu_fallback,
+                          int *chosen_out, char *err, size_t err_cap);
 
 // EN: Returns the ProbeStatus pointer inside `probes` for `kind`, or NULL.
 // RU: Возвращает указатель на ProbeStatus внутри `probes` для `kind`, или NULL.

@@ -31,11 +31,16 @@ var tgRotationTag = []byte("KEY_ROTATION")
 // RU: стандарту TON он никогда не переходит на соль TON, поэтому фраза, случайно прошедшая проверку
 // RU: seed-version TON, всё равно даёт ключ BIP39, который реально получил поиск.
 func tgKeyOf(words []string) (ed25519.PrivateKey, error) {
-	seed := pbkdf2.Key([]byte(strings.Join(words, " ")), []byte("mnemonic"), 2048, 64, sha512.New)
+	phraseBytes := []byte(strings.Join(words, " "))
+	defer clear(phraseBytes)
+	seed := pbkdf2.Key(phraseBytes, []byte("mnemonic"), 2048, 64, sha512.New)
+	defer clear(seed)
 	dk, err := hdwallet.Derived("m/44'/607'/0'", seed)
 	if err != nil {
 		return nil, err
 	}
+	defer clear(dk.PrivateKey)
+	defer clear(dk.ChainCode)
 	return ed25519.NewKeyFromSeed(dk.PrivateKey), nil
 }
 

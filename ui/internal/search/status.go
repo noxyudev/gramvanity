@@ -3,6 +3,7 @@ package search
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 
 	"gramvanity/ui/internal/lock"
 )
@@ -258,6 +259,50 @@ type CheckpointInfoResponse struct {
 	UniqueHits string                 `json:"unique_hits"`
 	Verified   string                 `json:"verified"`
 	Targets    []CheckpointTargetInfo `json:"targets"`
+}
+
+// SearchSpecFromCheckpointInfo reconstructs a UI SearchSpec (mode, form, net, targets)
+// from --checkpoint-info JSON output so merged and CLI checkpoints retain full metadata.
+func SearchSpecFromCheckpointInfo(info *CheckpointInfoResponse) SearchSpec {
+	if info == nil {
+		return SearchSpec{}
+	}
+	spec := SearchSpec{
+		Mode: info.Mode,
+		Form: info.Form,
+		Net:  info.Net,
+	}
+	if len(info.Targets) > 0 {
+		spec.Targets = make([]TargetSpec, 0, len(info.Targets))
+		for _, t := range info.Targets {
+			ts := TargetSpec{
+				Label:       t.Label,
+				IgnoreCase:  t.IgnoreCase,
+				Match:       t.Match,
+				AllPatterns: t.AllPatterns,
+			}
+			if ts.Label == "" {
+				ts.Label = t.ID
+			}
+			if t.Count == nil {
+				ts.Unlimited = true
+			} else if n, err := strconv.ParseUint(*t.Count, 10, 64); err == nil {
+				ts.Count = n
+			}
+			for _, p := range t.Prefix {
+				if p.Pattern != "" {
+					ts.Prefixes = append(ts.Prefixes, p.Pattern)
+				}
+			}
+			for _, s := range t.Suffix {
+				if s.Pattern != "" {
+					ts.Suffixes = append(ts.Suffixes, s.Pattern)
+				}
+			}
+			spec.Targets = append(spec.Targets, ts)
+		}
+	}
+	return spec
 }
 
 // RevealResponse is the JSON response from --reveal FILE INDEX --json.

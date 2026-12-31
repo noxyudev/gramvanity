@@ -81,7 +81,7 @@ SemVer. Два файла — языковая пара: менять оба в 
      C/OpenCL;
    - `go vet ./verify-go` и `go test -count=1 ./verify-go` — после
      изменения верификатора;
-   - `bash ./build-windows.sh --check` — полный гейт сборки Windows;
+   - `bash ./tools/build-windows.sh --check` — полный гейт сборки Windows;
    - если менялся GPU-путь: `.\\opencl\\gramvanity.exe --list-devices`,
      короткий прогон `--mode tg-wallet --bench 60` и
      `sh opencl/tests/test_det.sh` (нужен GPU; только локально — CI

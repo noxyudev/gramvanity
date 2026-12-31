@@ -10,10 +10,10 @@
 # RU:    не выполняется никогда);
 # EN: 2. checks the toolchain gates (UCRT64 shell, gcc target, Go version against go.mod);
 # RU: 2. проверяет точки контроля (оболочка UCRT64, цель gcc, версия Go против go.mod);
-# EN: 3. calls the existing build gate: `bash ./build-windows.sh --check` - its logic (UCRT64
+# EN: 3. calls the existing build gate: `bash ./tools/build-windows.sh --check` - its logic (UCRT64
 # EN:    checks, GCC, Go discovery, the BCryptGenRandom fallback, output checks, self-test,
 # EN:    go vet/test, i18n) is NOT duplicated here.
-# RU: 3. вызывает существующую точку сборки: `bash ./build-windows.sh --check` - её логика
+# RU: 3. вызывает существующую точку сборки: `bash ./tools/build-windows.sh --check` - её логика
 # RU:    (проверки UCRT64, GCC, поиск Go, запасной путь BCryptGenRandom, проверка результатов,
 # RU:    self-test, go vet/test, i18n) здесь НЕ дублируется.
 #
@@ -40,7 +40,7 @@ while [ $# -gt 0 ]; do
         --lang=*) LANG_CODE="${1#*=}" ;;
         -h|--help)
             say "Usage: ./tools/setup-dev-msys2.sh [--lang en|ru]" "Использование: ./tools/setup-dev-msys2.sh [--lang en|ru]"
-            say "Stage 2 of the developer setup: UCRT64 packages + build-windows.sh --check." "Этап 2 настройки разработчика: пакеты UCRT64 + build-windows.sh --check."
+            say "Stage 2 of the developer setup: UCRT64 packages + tools/build-windows.sh --check." "Этап 2 настройки разработчика: пакеты UCRT64 + tools/build-windows.sh --check."
             exit 0 ;;
         *) fail "Unknown argument: $1 (see --help)" "Неизвестный аргумент: $1 (см. --help)" ;;
     esac
@@ -129,4 +129,4 @@ say '' ''
 
 # EN: 4. The build itself: the existing script, no duplicated logic.
 # RU: 4. Сама сборка: существующий скрипт, без дублирования логики.
-exec bash ./build-windows.sh --check
+exec bash ./tools/build-windows.sh --check

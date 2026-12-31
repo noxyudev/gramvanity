@@ -2,6 +2,10 @@
 
 > Language: **English** | [Русский](README.ru.md)
 
+[![CI](https://github.com/noxyudev/gramvanity/actions/workflows/ci.yml/badge.svg)](https://github.com/noxyudev/gramvanity/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/noxyudev/gramvanity)](https://github.com/noxyudev/gramvanity/releases/latest)
+[![License](https://img.shields.io/github/license/noxyudev/gramvanity)](LICENSE)
+
 **A custom TON wallet address ending with your word, handle, or lucky numbers.**
 
 Normally, a wallet address looks like a random string such as `UQAbC…7xQ2`.
@@ -17,7 +21,7 @@ Project channel: **[t.me/gramvanity](https://t.me/gramvanity)**
 
 ## Why It Is Safe & Genuine
 
-- **A real wallet.** You get a normal secret phrase (12 or 24 words) that opens directly in **Telegram Wallet**, **Tonkeeper**, or **My Wallet**.
+- **A real wallet.** You get a normal secret phrase (12 or 24 words) that opens directly in **Telegram Wallet**, **Keeper**, or **My Wallet**.
 - **100% offline search.** No internet connection, account, or sign-up is needed to search. Your secret words never leave your computer.
 - **Double verification.** Every hit is independently re-checked by a separate verifier before it is shown to you.
 
@@ -61,7 +65,7 @@ Download the archive for your OS from **[Releases](https://github.com/noxyudev/g
 
 1. **Open the app.** Launch **gramvanity** from the Start Menu — the web interface opens in your browser.
 2. **Choose your desired address.**
-   - Pick your wallet type: **Telegram Wallet** (selected by default) or **Tonkeeper / My Wallet** (`bip39-12`).
+   - Pick your wallet type: **Telegram Wallet** (selected by default) or **Keeper / My Wallet** (`bip39-12`).
    - Type the ending you want (for example, `777` or `HELLO`). You can add multiple targets at once.
 3. **Click Start.**
    - By default, gramvanity uses 65% GPU power so your PC stays responsive and quiet. You can raise it to 100% anytime.
@@ -69,7 +73,7 @@ Download the archive for your OS from **[Releases](https://github.com/noxyudev/g
    - You can stop at any time and resume later from the exact same spot on the **History** tab.
 4. **Save your secret phrase.**
    - Once a hit appears, click **Phrase** and write the words down on paper.
-   - For **Tonkeeper / My Wallet**, simply import those words in the wallet app (W5 format).
+   - For **Keeper / My Wallet**, simply import those words in the wallet app (W5 format).
    - For **Telegram Wallet**, there is one extra step — **activating the address** (send ~0.05 TON to the new address and click **Activate** right inside the app). Full guide: [docs/tg-wallet.md](docs/tg-wallet.md).
 
 ![gramvanity — Monitor and verified hit](docs/assets/ui-monitor.png)

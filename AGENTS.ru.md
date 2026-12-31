@@ -75,7 +75,7 @@ command -v gcc make go
 - GCC target `x86_64-w64-mingw32`;
 - GCC, make, OpenCL headers/ICD loader, Go; Python 3 — только для `make embed`.
 
-Go может отсутствовать в PATH UCRT64; `build-windows.sh` автоматически ищет его в
+Go может отсутствовать в PATH UCRT64; `tools/build-windows.sh` автоматически ищет его в
 `C:\Program Files\Go\bin`.
 
 Не заменяй UCRT64 на MINGW64, MSYS, Git Bash или WSL. Не переустанавливай уже установленные
@@ -90,9 +90,9 @@ Go может отсутствовать в PATH UCRT64; `build-windows.sh` ав
 Полная сборка Windows — единый сценарий из корня:
 
 ```bash
-bash ./build-windows.sh
-bash ./build-windows.sh --clean     # удалить старые бинарники и собрать заново
-bash ./build-windows.sh --check     # сборка + selftest-det + go vet/test
+bash ./tools/build-windows.sh
+bash ./tools/build-windows.sh --clean     # удалить старые бинарники и собрать заново
+bash ./tools/build-windows.sh --check     # сборка + selftest-det + go vet/test
 ```
 
 Сценарий проверяет окружение и инструменты, собирает `verify-go/w5addr.exe`, затем
@@ -114,7 +114,7 @@ make -C opencl
 go build -o verify-go/w5addr ./verify-go
 ```
 
-Не дублируй вручную всю последовательность, если `build-windows.sh` работает. Если сборка
+Не дублируй вручную всю последовательность, если `tools/build-windows.sh` работает. Если сборка
 завершилась ошибкой: прочитай полный вывод, определи этап, проверь окружение и зависимости,
 исправляй конкретную причину. Не объявляй сборку успешной, пока не проверил выходные файлы.
 

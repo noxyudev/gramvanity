@@ -67,6 +67,9 @@ func Run(ctx context.Context, searchClient *search.Client, verifierBin string, r
 		return nil, errors.New("revealed phrase is empty")
 	}
 
+	if req.Net != "" && rev.Net != "" && req.Net != rev.Net {
+		return nil, fmt.Errorf("requested network %q does not match checkpoint network %q", req.Net, rev.Net)
+	}
 	net := req.Net
 	if net == "" {
 		net = rev.Net
@@ -94,6 +97,7 @@ func Run(ctx context.Context, searchClient *search.Client, verifierBin string, r
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, verifierBin, args...)
+	configureHidden(cmd)
 	cmd.Stdin = bytes.NewReader(phraseBuf)
 	var combined bytes.Buffer
 	cmd.Stdout = &combined

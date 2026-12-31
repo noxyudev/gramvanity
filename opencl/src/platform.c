@@ -33,6 +33,7 @@
 extern char **environ;
 #endif
 #ifdef __linux__
+#include <sched.h>
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -283,12 +284,38 @@ void proc_start_token(char *out, size_t n) {
 
 int cpu_count(void) {
 #ifdef _WIN32
+    // EN: GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) sees >64 logical CPUs on multi-group
+    // EN: Windows hosts (Threadripper/EPYC), falling back to GetSystemInfo on older runtimes.
+    // RU: GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) видит >64 потоков на многогрупповых
+    // RU: системах Windows, с откатом на GetSystemInfo при отсутствии символа.
+    typedef DWORD (WINAPI *pfn_GetActiveProcessorCount)(WORD);
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    if (k32) {
+        pfn_GetActiveProcessorCount fn =
+            (pfn_GetActiveProcessorCount)(void *)GetProcAddress(k32, "GetActiveProcessorCount");
+        if (fn) {
+            DWORD n = fn(0xFFFFu); // ALL_PROCESSOR_GROUPS
+            if (n > 1024u) n = 1024u;
+            if (n > 0u) return (int)n;
+        }
+    }
     SYSTEM_INFO si;
     GetSystemInfo(&si);
-    return (int)si.dwNumberOfProcessors;
+    DWORD dn = si.dwNumberOfProcessors;
+    if (dn > 1024u) dn = 1024u;
+    return dn > 0u ? (int)dn : 4;
 #else
     long c = sysconf(_SC_NPROCESSORS_ONLN);
-    return c > 0 ? (int)c : 4;
+    int n = (c <= 0) ? 4 : (c > 1024 ? 1024 : (int)c);
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) == 0) {
+        int ac = CPU_COUNT(&set);
+        if (ac > 0 && ac < n) n = ac;
+    }
+#endif
+    return n < 1 ? 1 : (n > 1024 ? 1024 : n);
 #endif
 }
 
@@ -425,17 +452,44 @@ int write_new_secret(const char *path, const uint8_t *data, size_t len) {
 #ifdef _WIN32
     int fd = _open(path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
     if (fd < 0) return -1;
-    int ok = (size_t)_write(fd, data, (unsigned)len) == len;
-    _commit(fd);
-    _close(fd);
+    int ok = 1;
+    size_t off = 0;
+    while (off < len) {
+        unsigned chunk = (unsigned)(len - off > 65536 ? 65536 : len - off);
+        int w = _write(fd, data + off, chunk);
+        if (w <= 0) { ok = 0; break; }
+        off += (size_t)w;
+    }
+    if (ok && _commit(fd) != 0) ok = 0;
+    if (_close(fd) != 0) ok = 0;
     restrict_to_current_user(path); // EN: even a partially written file holds secrets | RU: даже недописанный файл хранит секреты
     return ok ? 0 : -1;
 #else
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int fd;
+    do {
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
-    int ok = (size_t)write(fd, data, len) == len;
-    fsync(fd);
-    close(fd);
+    int ok = 1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        if (w == 0) { ok = 0; break; }
+        off += (size_t)w;
+    }
+    if (ok) {
+        while (fsync(fd) != 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+    }
+    if (close(fd) != 0) ok = 0;
     return ok ? 0 : -1;
 #endif
 }
@@ -456,8 +510,8 @@ int write_file_replace(const char *path, const uint8_t *data, size_t len, int du
         if (w <= 0) { _close(fd); _unlink(tmp); return -1; }
         off += (size_t)w;
     }
-    if (durable) _commit(fd);
-    _close(fd);
+    if (durable && _commit(fd) != 0) { _close(fd); _unlink(tmp); return -1; }
+    if (_close(fd) != 0) { _unlink(tmp); return -1; }
     restrict_to_current_user(tmp); // EN: the ACL travels with the rename | RU: ACL переезжает вместе с переименованием
     // EN: an antivirus, an indexer or an open viewer can hold the target for a moment: five retries
     // EN: with growing delays before giving up; on any other error, or after the last one, remove the
@@ -474,17 +528,33 @@ int write_file_replace(const char *path, const uint8_t *data, size_t len, int du
     _unlink(tmp);
     return -1;
 #else
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd;
+    do {
+        fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
     size_t off = 0;
     while (off < len) {
         ssize_t w = write(fd, data + off, len - off);
-        if (w <= 0) { close(fd); unlink(tmp); return -1; }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp);
+            return -1;
+        }
+        if (w == 0) { close(fd); unlink(tmp); return -1; }
         off += (size_t)w;
     }
-    if (durable) fsync(fd);
-    fchmod(fd, 0600);
-    close(fd);
+    (void)fchmod(fd, 0600);
+    if (durable) {
+        while (fsync(fd) != 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp);
+            return -1;
+        }
+    }
+    if (close(fd) != 0) { unlink(tmp); return -1; }
     if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
 #endif
     return 0;
@@ -508,7 +578,7 @@ void unique_path(char *out, size_t n, const char *dir, const char *name) {
 }
 
 int parse_u64(const char *s, uint64_t *out) {
-    if (!s || !*s || *s == '-' || *s == '+') return -1;
+    if (!s || (unsigned char)*s < '0' || (unsigned char)*s > '9') return -1;
     errno = 0;
     char *e;
     unsigned long long v = strtoull(s, &e, 10);
@@ -839,9 +909,9 @@ void parallel(int nt, void (*fn)(void *, int, int), void *ctx) {
 // ---------------------------------------------------------------- child process I/O (no shell)
 
 #ifdef _WIN32
-// EN: Quotes one argument for the Windows CreateProcessA command-line parser (handles spaces,
+// EN: Quotes one argument for the Windows CreateProcessW command-line parser (handles spaces,
 // EN: embedded quotes, backslashes before quotes or at the end, and empty arguments).
-// RU: Экранирует один аргумент для разборщика командной строки CreateProcessA Windows (обрабатывает
+// RU: Экранирует один аргумент для разборщика командной строки CreateProcessW Windows (обрабатывает
 // RU: пробелы, встроенные кавычки, обратные слеши перед кавычками или в конце и пустые аргументы).
 static int win_quote_arg(const char *arg, char *out, size_t cap) {
     size_t o = 0;
@@ -933,7 +1003,24 @@ int run_child_io(const char *prog_path, const char *const *argv,
     }
 
     // EN: Explicit handle-inheritance whitelist so no GPU lock handle can ever leak into the child.
-    // RU: Явный белый список наследуемых хэндлов, чтобы ни один хэндл GPU-блокировки не утёк в дочерний процесс.
+    // EN: Convert UTF-8 path and command line to UTF-16 and use CreateProcessW so non-ASCII
+    // EN: installation paths on Windows spawn child probes and verifiers cleanly.
+    // RU: Явный белый список наследуемых хэндлов, чтобы ни один хэндл GPU-блокировки не утёк в
+    // RU: дочерний процесс. Переводим UTF-8 в UTF-16 и вызываем CreateProcessW, чтобы не-ASCII
+    // RU: пути установки в Windows корректно запускали дочерние пробы и верификатор.
+    WCHAR exe_w[4096];
+    int exe_wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, exe_win, -1, exe_w,
+                                     (int)(sizeof exe_w / sizeof exe_w[0]));
+    int cmd_wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cmdline, -1, NULL, 0);
+    WCHAR *cmd_w = (exe_wn > 0 && cmd_wn > 0) ? (WCHAR *)malloc((size_t)cmd_wn * sizeof(WCHAR)) : NULL;
+    if (!cmd_w || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cmdline, -1, cmd_w, cmd_wn) <= 0) {
+        free(cmd_w);
+        CloseHandle(in_rd); CloseHandle(in_wr);
+        CloseHandle(out_rd); CloseHandle(out_wr);
+        CloseHandle(nul_h);
+        return -1;
+    }
+
     HANDLE inherit_list[3] = {in_rd, out_wr, nul_h};
     SIZE_T attr_sz = 0;
     InitializeProcThreadAttributeList(NULL, 1, 0, &attr_sz);
@@ -946,7 +1033,7 @@ int run_child_io(const char *prog_path, const char *const *argv,
         attr_inited = 1;
         if (UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                       inherit_list, sizeof inherit_list, NULL, NULL)) {
-            STARTUPINFOEXA siex;
+            STARTUPINFOEXW siex;
             memset(&siex, 0, sizeof siex);
             siex.StartupInfo.cb = sizeof siex;
             siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -954,11 +1041,12 @@ int run_child_io(const char *prog_path, const char *const *argv,
             siex.StartupInfo.hStdOutput = out_wr;
             siex.StartupInfo.hStdError = nul_h;
             siex.lpAttributeList = attr_list;
-            started = CreateProcessA(exe_win, cmdline, NULL, NULL, TRUE,
+            started = CreateProcessW(exe_w, cmd_w, NULL, NULL, TRUE,
                                      CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
                                      NULL, NULL, &siex.StartupInfo, &pi);
         }
     }
+    free(cmd_w);
     if (attr_inited) DeleteProcThreadAttributeList(attr_list);
     free(attr_list);
     CloseHandle(in_rd);

@@ -27,6 +27,16 @@ func IsASCII(s string) bool {
 	return true
 }
 
+// HasControlASCII reports whether s contains any ASCII control byte (0x00..0x1F or 0x7F).
+func HasControlASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // GenerateLaunchID returns a unique UTC launch identifier: YYYYMMDDTHHMMSSZ-<6hex>.
 func GenerateLaunchID() (string, error) {
 	var b [3]byte

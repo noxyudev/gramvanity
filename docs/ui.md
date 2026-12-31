@@ -1198,8 +1198,7 @@ interchangeable.
 ### 10.1. PR 1 stages
 
 The Stage numbering is the working breakdown of PR 1 used by the implementation tasks and reports;
-**Stage N corresponds to item N of the original plan's PR 1 list** (`temp/gramvanity-ui-plan.md`,
-section "PR 1 — C introspection", 13 items). That item list — not the Stage names — is the
+**Stage N corresponds to item N of the original PR 1 plan list** (section "PR 1 — C introspection", 13 items). That item list — not the Stage names — is the
 authoritative scope of PR 1. In particular, Stage 3 is `status.c/h` (item 3), and `run.lock` is
 item 6 / Stage 6 — not Stage 3. Where part of an item's work already landed with an earlier stage,
 the row says so; a stage's status refers to its remaining scope.

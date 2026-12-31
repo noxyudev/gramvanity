@@ -28,7 +28,6 @@ const (
 	lockfileFailImmediately          = 0x1
 	lockfileExclusiveLock            = 0x2
 	processQueryLimitedInformation   = 0x1000
-	processSynchronize               = 0x00100000
 	processTerminate                 = 0x0001
 	stillActive                      = 259
 	handleFlagInherit                = 0x00000001
@@ -60,6 +59,47 @@ func ReadFileShared(path string) ([]byte, error) {
 	f := os.NewFile(uintptr(h), path)
 	defer func() { _ = f.Close() }()
 	return io.ReadAll(f)
+}
+
+// ReadFileTailShared reads up to the trailing maxBytes of path with shared read/write/delete
+// access so concurrent log writes or replacements are never blocked. Returns (data, truncated, err).
+func ReadFileTailShared(path string, maxBytes int64) ([]byte, bool, error) {
+	p16, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, false, err
+	}
+	h, err := syscall.CreateFile(
+		p16,
+		syscall.GENERIC_READ,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|fileShareDelete,
+		nil,
+		syscall.OPEN_EXISTING,
+		syscall.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		return nil, false, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(h), path)
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	size := fi.Size()
+	truncated := false
+	if maxBytes > 0 && size > maxBytes {
+		if _, err := f.Seek(size-maxBytes, io.SeekStart); err != nil {
+			return nil, false, err
+		}
+		truncated = true
+	}
+	var r io.Reader = f
+	if maxBytes > 0 {
+		r = io.LimitReader(f, maxBytes)
+	}
+	data, err := io.ReadAll(r)
+	return data, truncated, err
 }
 
 // ErrBusy is returned when an exclusive OS lock is already held by another process.
@@ -145,7 +185,7 @@ func ProcStartForPID(pid int) (string, error) {
 	if pid <= 0 {
 		return "", errors.New("invalid pid")
 	}
-	h, err := syscall.OpenProcess(processQueryLimitedInformation|processSynchronize, false, uint32(pid))
+	h, err := syscall.OpenProcess(processQueryLimitedInformation, false, uint32(pid))
 	if err != nil {
 		return "", err
 	}
@@ -159,15 +199,12 @@ func VerifyProcess(pid int, expectedStart string) (bool, bool, error) {
 	if pid <= 0 || expectedStart == "" {
 		return false, false, nil
 	}
-	h, err := syscall.OpenProcess(processQueryLimitedInformation|processSynchronize, false, uint32(pid))
+	h, err := syscall.OpenProcess(processQueryLimitedInformation, false, uint32(pid))
 	if err != nil {
-		if errors.Is(err, syscall.Errno(87)) { // ERROR_INVALID_PARAMETER
+		if errors.Is(err, syscall.Errno(87)) { // ERROR_INVALID_PARAMETER (PID does not exist)
 			return false, false, nil
 		}
-		if errors.Is(err, errAccessDenied) {
-			return false, false, err
-		}
-		return false, false, nil
+		return false, false, err
 	}
 	defer syscall.CloseHandle(h)
 	alive, err := handleIsAlive(h)
@@ -186,32 +223,70 @@ func VerifyProcess(pid int, expectedStart string) (bool, bool, error) {
 
 // TerminateVerified pins the process object with OpenProcess, verifies both liveness
 // and the creation FILETIME on that handle, and terminates it via TerminateProcess.
-// Never signals a recycled or unverified PID.
-func TerminateVerified(pid int, expectedStart string) error {
+// Returns (true, nil) if the process was terminated, (false, nil) if it was already dead,
+// or (false, err) on identity mismatch or OS error. Never signals a recycled or unverified PID.
+func TerminateVerified(pid int, expectedStart string) (bool, error) {
 	if pid <= 0 || expectedStart == "" {
-		return ErrIdentityMismatch
+		return false, ErrIdentityMismatch
 	}
-	access := uint32(processQueryLimitedInformation | processSynchronize | processTerminate)
-	h, err := syscall.OpenProcess(access, false, uint32(pid))
+	// Step 1: Query and pin the process with minimal privilege first so a recycled
+	// foreign/service PID returns ErrIdentityMismatch instead of Access Denied on PROCESS_TERMINATE.
+	hq, err := syscall.OpenProcess(processQueryLimitedInformation, false, uint32(pid))
 	if err != nil {
-		return err
+		if errors.Is(err, syscall.Errno(87)) { // ERROR_INVALID_PARAMETER (PID already gone)
+			return false, nil
+		}
+		if errors.Is(err, errAccessDenied) {
+			return false, ErrIdentityMismatch
+		}
+		return false, err
 	}
-	defer syscall.CloseHandle(h)
-	alive, err := handleIsAlive(h)
+	defer syscall.CloseHandle(hq)
+	alive, err := handleIsAlive(hq)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !alive {
-		return nil
+		return false, nil
 	}
-	tok, err := processTimesToken(h)
+	tok, err := processTimesToken(hq)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if tok != expectedStart {
-		return ErrIdentityMismatch
+		return false, ErrIdentityMismatch
 	}
-	return syscall.TerminateProcess(h, 1)
+	// Step 2: While hq keeps the process object alive (preventing PID reuse), open with PROCESS_TERMINATE.
+	ht, err := syscall.OpenProcess(processQueryLimitedInformation|processTerminate, false, uint32(pid))
+	if err != nil {
+		if errors.Is(err, syscall.Errno(87)) {
+			return false, nil
+		}
+		if stillAlive, aerr := handleIsAlive(hq); aerr == nil && !stillAlive {
+			return false, nil
+		}
+		return false, err
+	}
+	defer syscall.CloseHandle(ht)
+	if tok2, err := processTimesToken(ht); err != nil {
+		return false, err
+	} else if tok2 != expectedStart {
+		return false, ErrIdentityMismatch
+	}
+	alive2, err := handleIsAlive(ht)
+	if err != nil {
+		return false, err
+	}
+	if !alive2 {
+		return false, nil
+	}
+	if err := syscall.TerminateProcess(ht, 1); err != nil {
+		if stillAlive, aerr := handleIsAlive(ht); aerr == nil && !stillAlive {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // SoftSignalVerified is not supported as a POSIX SIGTERM on Windows; returns false

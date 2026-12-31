@@ -529,6 +529,8 @@ static const char *parse_probe_device(const char *p, BackendKind kind, BackendDe
             p = parse_json_u64(p, &uv); d->vendor_id = (uint32_t)uv;
         } else if (!strcmp(key, "global_mem")) {
             p = parse_json_u64(p, &d->global_mem);
+        } else if (!strcmp(key, "max_alloc")) {
+            p = parse_json_u64(p, &d->max_alloc);
         } else if (!strcmp(key, "compute_units")) {
             p = parse_json_u64(p, &uv); d->compute_units = (uint32_t)uv;
         } else if (!strcmp(key, "ordinal")) {
@@ -692,8 +694,8 @@ int device_cmd_probe_backend(const char *backend_name, int json_out) {
             jb_string(&jb, d->runtime_ver);
             jb_printf(&jb, ",\"driver_ver\":");
             jb_string(&jb, d->driver_ver);
-            jb_printf(&jb, ",\"vendor_id\":%u,\"global_mem\":%llu,\"compute_units\":%u,\"flags\":%d",
-                      d->vendor_id, (unsigned long long)d->global_mem, d->compute_units, d->flags);
+            jb_printf(&jb, ",\"vendor_id\":%u,\"global_mem\":%llu,\"max_alloc\":%llu,\"compute_units\":%u,\"flags\":%d",
+                      d->vendor_id, (unsigned long long)d->global_mem, (unsigned long long)d->max_alloc, d->compute_units, d->flags);
             jb_printf(&jb, ",\"has_uuid\":%s,\"uuid\":\"%s\"", d->has_uuid ? "true" : "false", uh);
             jb_printf(&jb, ",\"has_pci\":%s,\"pci_domain\":%u,\"pci_bus\":%u,\"pci_device\":%u,\"pci_function\":%u}",
                       d->has_pci ? "true" : "false", d->pci_domain, d->pci_bus, d->pci_device, d->pci_function);
@@ -731,7 +733,7 @@ static void probe_child_fn(void *p, int tid, int nt) {
     }
     size_t out_len = 0;
     int exit_code = -1;
-    int rc = run_child_io(pj->exe, argv, NULL, 0, buf, buf_cap, &out_len, 5000, &exit_code);
+    int rc = run_child_io(pj->exe, argv, NULL, 0, buf, buf_cap, &out_len, 12000, &exit_code);
     if (rc == -2) {
         ps->crashed = 1;
         snprintf(ps->error, sizeof ps->error, "%s probe timed out", bname);
@@ -859,6 +861,106 @@ int device_find_backend(const PhysicalDevice *pd, BackendKind requested) {
     for (int i = 0; i < pd->n_backends; i++)
         if (pd->backends[i].backend == requested) return i;
     return -1;
+}
+
+void backend_gpu_batch_bounds(uint64_t global_mem, uint64_t max_alloc,
+                              uint32_t *init_n, uint32_t *max_n) {
+    // EN: Each GPU job allocates keys(128) + state(256) + out(32) + pub(32) = 448 B/item
+    // EN: (896 B/item double-buffered); largest single buffer is state = 256 B/item.
+    // EN: Cap VRAM usage to 25% of global_mem to keep headroom for OS/compositor/driver.
+    // RU: Одно задание GPU выделяет keys(128)+state(256)+out(32)+pub(32) = 448 Б/элемент
+    // RU: (896 Б/элемент при двойной буферизации); крупнейший буфер state = 256 Б/элемент.
+    // RU: Ограничиваем расход VRAM 25% от global_mem ради запаса для ОС/композитора/драйвера.
+    uint64_t lim = (1ull << 20);
+    if (max_alloc > 0) {
+        uint64_t by_alloc = max_alloc / 256ull;
+        if (by_alloc < lim) lim = by_alloc;
+    }
+    if (global_mem > 0) {
+        uint64_t by_vram = (global_mem / 4ull) / 896ull;
+        if (by_vram < lim) lim = by_vram;
+    }
+    uint32_t cap = 4096u;
+    while (((uint64_t)cap << 1) <= lim && (cap << 1) <= (1u << 20))
+        cap <<= 1;
+    uint32_t init = 16384u;
+    if (init > cap) init = cap;
+    if (init_n) *init_n = init;
+    if (max_n) *max_n = cap;
+}
+
+int device_select_default(const PhysicalDevice *devs, int n,
+                          int opt_device, int set_device,
+                          BackendKind req_backend, int no_cpu_fallback,
+                          int *chosen_out, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!devs || n <= 0 || !chosen_out) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "%s", tr("no compute device found",
+                                            "вычислительные устройства не найдены"));
+        return -2;
+    }
+    int chosen = set_device ? opt_device : 0;
+    if (!set_device && req_backend != BACKEND_NONE) {
+        int found = -1;
+        for (int i = 0; i < n; i++) {
+            if (device_find_backend(&devs[i], req_backend) >= 0) {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) {
+            if (err && err_cap)
+                snprintf(err, err_cap,
+                         tr("--backend %s is not available on any detected device",
+                            "--backend %s недоступен ни на одном обнаруженном устройстве"),
+                         device_backend_name(req_backend));
+            return -1;
+        }
+        chosen = found;
+    } else if (!set_device && req_backend == BACKEND_NONE && no_cpu_fallback &&
+               devs[chosen].kind == DEV_TYPE_CPU) {
+        int found_gpu = -1;
+        for (int i = 0; i < n; i++) {
+            if (devs[i].kind != DEV_TYPE_CPU) {
+                found_gpu = i;
+                break;
+            }
+        }
+        if (found_gpu < 0) {
+            if (err && err_cap)
+                snprintf(err, err_cap, "%s",
+                         tr("no GPU device available and --no-cpu-fallback was specified",
+                            "GPU не найден, а откат на CPU запрещён флагом --no-cpu-fallback"));
+            return -2;
+        }
+        chosen = found_gpu;
+    }
+    if (chosen < 0 || chosen >= n) {
+        if (err && err_cap)
+            snprintf(err, err_cap,
+                     tr("--device %d: only %d device(s), see --list-devices",
+                        "--device %d: доступно устройств: %d, см. --list-devices"),
+                     chosen, n);
+        return -1;
+    }
+    if (device_find_backend(&devs[chosen], req_backend) < 0) {
+        if (err && err_cap) {
+            if (req_backend == BACKEND_NONE)
+                snprintf(err, err_cap,
+                         tr("no supported backend on device %d (%s)",
+                            "нет поддерживаемого бэкенда на устройстве %d (%s)"),
+                         chosen, devs[chosen].name);
+            else
+                snprintf(err, err_cap,
+                         tr("--backend %s is not available on device %d (%s)",
+                            "--backend %s недоступен на устройстве %d (%s)"),
+                         device_backend_name(req_backend), chosen, devs[chosen].name);
+        }
+        return -1;
+    }
+    *chosen_out = chosen;
+    return 0;
 }
 
 int device_select_spec(const PhysicalDevice *devs, int n, const char *spec,

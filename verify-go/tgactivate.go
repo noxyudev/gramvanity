@@ -61,6 +61,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"os"
@@ -135,6 +136,7 @@ func tgFail(format string, args ...any) int {
 func runActivate(args []string) int {
 	phrase := ""
 	hitFile := ""
+	hasPhrase, hasHit := false, false
 	netName := "mainnet"
 	apiKey := os.Getenv("TONCENTER_API_KEY")
 	check, send, outFile := false, false, ""
@@ -142,31 +144,56 @@ func runActivate(args []string) int {
 
 	for i := 0; i < len(args); i++ {
 		key := args[i]
-		next := func() string {
+		next := func() (string, bool) {
 			if i+1 >= len(args) {
-				fmt.Fprintf(os.Stderr, "error: missing value for %s\n", key)
-				os.Exit(1)
+				return "", false
 			}
 			i++
-			return args[i]
+			return args[i], true
 		}
 		switch key {
 		case "--phrase":
-			phrase = next()
+			v, ok := next()
+			if !ok {
+				return tgFail("missing value for %s", key)
+			}
+			phrase = v
+			hasPhrase = true
 		case "--hit":
-			hitFile = next()
+			v, ok := next()
+			if !ok {
+				return tgFail("missing value for %s", key)
+			}
+			hitFile = v
+			hasHit = true
 		case "--net":
-			netName = next()
+			v, ok := next()
+			if !ok {
+				return tgFail("missing value for %s", key)
+			}
+			netName = v
 		case "--api-key":
-			apiKey = next()
+			v, ok := next()
+			if !ok {
+				return tgFail("missing value for %s", key)
+			}
+			apiKey = v
 		case "--out":
-			outFile = next()
+			v, ok := next()
+			if !ok {
+				return tgFail("missing value for %s", key)
+			}
+			outFile = v
 		case "--check":
 			check = true
 		case "--send":
 			send = true
 		case "--valid-for":
-			n, err := strconv.Atoi(next())
+			v, ok := next()
+			if !ok {
+				return tgFail("missing value for %s", key)
+			}
+			n, err := strconv.Atoi(v)
 			if err != nil || n < 1 || n > tgMaxValidFor {
 				return tgFail("--valid-for must be between 1 and %d seconds (7 days)", tgMaxValidFor)
 			}
@@ -179,14 +206,30 @@ func runActivate(args []string) int {
 		}
 	}
 
+	if hasPhrase && hasHit {
+		return tgFail("--phrase and --hit cannot be used together")
+	}
+	if check && send {
+		return tgFail("--check and --send cannot be used together")
+	}
 	network, ok := tgNetworks[netName]
 	if !ok {
 		return tgFail("--net must be mainnet or testnet")
 	}
-	if phrase == "" && hitFile != "" {
-		text, err := os.ReadFile(hitFile)
+	if hasHit {
+		const maxHitFileBytes = 1 << 20
+		f, err := os.Open(hitFile)
 		if err != nil {
 			return tgFail("%s: %v", hitFile, err)
+		}
+		text, err := io.ReadAll(io.LimitReader(f, maxHitFileBytes+1))
+		f.Close()
+		defer clear(text)
+		if err != nil {
+			return tgFail("%s: %v", hitFile, err)
+		}
+		if len(text) > maxHitFileBytes {
+			return tgFail("%s: file exceeds %d bytes limit", hitFile, maxHitFileBytes)
 		}
 		m := regexp.MustCompile(`(?m)^phrase \(\d+ words[^)]*\): (.+)$`).FindSubmatch(text)
 		if m == nil {
@@ -194,9 +237,9 @@ func runActivate(args []string) int {
 				"instead; recover the phrase first with --reveal and pass it with --phrase.", hitFile)
 		}
 		phrase = string(m[1])
-	}
-	if phrase == "-" {
-		data, err := io.ReadAll(os.Stdin)
+	} else if phrase == "-" {
+		data, err := io.ReadAll(io.LimitReader(os.Stdin, 64<<10))
+		defer clear(data)
 		if err != nil {
 			return tgFail("cannot read the phrase from stdin: %v", err)
 		}
@@ -223,10 +266,12 @@ func runActivate(args []string) int {
 	if err != nil {
 		return tgFail("cannot derive the anchor key: %v", err)
 	}
+	defer clear(anchorPriv)
 	signingPriv, err := tgKeyOf(signing)
 	if err != nil {
 		return tgFail("cannot derive the signing key: %v", err)
 	}
+	defer clear(signingPriv)
 	anchorPub := anchorPriv.Public().(ed25519.PublicKey)
 	signingPub := signingPriv.Public().(ed25519.PublicKey)
 	addr, _, _, err := tgAddress(anchorPub, network.testnet)
@@ -318,13 +363,20 @@ func runActivate(args []string) int {
 		if err != nil {
 			return tgFail("%v", err)
 		}
-		seqno = uint32(n.Uint64())
+		seqno, err = tgParseSeqno(n)
+		if err != nil {
+			return tgFail("%v", err)
+		}
 	}
 	// EN: validFor is capped at tgMaxValidFor, so now+validFor stays far inside uint32 (until 2106).
 	// RU: validFor ограничен tgMaxValidFor, поэтому now+validFor остаётся глубоко внутри uint32 (до 2106 года).
 	validUntil := uint32(time.Now().Unix() + int64(validFor))
 	boc, err := tgBuildSignedMessage(anchorPriv, signingPriv, addr, network.subwallet,
 		info.State == "active", seqno, validUntil)
+	// EN: Private keys are never needed after signing; wipe immediately before any network polling.
+	// RU: Приватные ключи после подписи больше не нужны; затираем сразу до сетевого ожидания.
+	clear(anchorPriv)
+	clear(signingPriv)
 	if err != nil {
 		return tgFail("%v", err)
 	}
@@ -358,7 +410,7 @@ func runActivate(args []string) int {
 			if err == nil && fmt.Sprintf("%064x", pub) == signingHex {
 				fmt.Printf("\nDONE in %d s: the contract is deployed and the on-chain key is the signing key.\n",
 					int(time.Since(start).Seconds()))
-				fmt.Printf("Check the address in a browser: https://tonviewer.com/%s\n", addrStr)
+				fmt.Printf("Check the address in a browser: %s\n", tgExplorerURL(network.testnet, addrStr))
 				fmt.Printf("Next: import the 24 words into Telegram Wallet. It will show %s\n", addrStr)
 				fmt.Println("Send a small test transfer first, and keep the phrase offline.")
 				return 0
@@ -366,10 +418,27 @@ func runActivate(args []string) int {
 		}
 		if time.Since(start) > 3*time.Minute {
 			fmt.Println("still no confirmation after 3 minutes. The message may be rejected (not enough balance?) or the network is slow.")
-			fmt.Printf("Check the address: https://tonviewer.com/%s and re-run this tool (it will pick up the current state).\n", addrStr)
+			fmt.Printf("Check the address: %s and re-run this tool (it will pick up the current state).\n", tgExplorerURL(network.testnet, addrStr))
 			return 1
 		}
 	}
+}
+
+func tgParseSeqno(n *big.Int) (uint32, error) {
+	if n == nil || n.Sign() < 0 || !n.IsUint64() || n.Uint64() > math.MaxUint32 {
+		if n == nil {
+			return 0, fmt.Errorf("seqno out of uint32 range: <nil>")
+		}
+		return 0, fmt.Errorf("seqno out of uint32 range: %s", n.String())
+	}
+	return uint32(n.Uint64()), nil
+}
+
+func tgExplorerURL(testnet bool, addr string) string {
+	if testnet {
+		return "https://testnet.tonviewer.com/" + addr
+	}
+	return "https://tonviewer.com/" + addr
 }
 
 func tgActivateHelp() string { return tgActivateUsage }

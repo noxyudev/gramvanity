@@ -1,9 +1,12 @@
 package jobs
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"gramvanity/ui/internal/lock"
 )
 
 func TestValidateManagedPathBlocksTraversal(t *testing.T) {
@@ -53,5 +56,59 @@ func TestScanAndDelete(t *testing.T) {
 	}
 	if _, err := os.Stat(j1); !os.IsNotExist(err) {
 		t.Fatalf("expected deleted job dir to be gone")
+	}
+}
+
+func TestScanOverlaysProcessGoneOnDeadNonTerminalStatus(t *testing.T) {
+	root := t.TempDir()
+	jDead := filepath.Join(root, "data", "jobs", "job-20261230-010000-dead")
+	if err := os.MkdirAll(jDead, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const staleStatus = `{"v":1,"ts":1760000000.1,"run":"20261230T010000Z-abcdef","pid":99999999,"state":"searching","mode":"tg-wallet","phrases":"1000","hits":0}`
+	if err := os.WriteFile(filepath.Join(jDead, "status.json"), []byte(staleStatus), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := Scan(root)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("expected 1 job, got %d", len(list))
+	}
+	got := list[0]
+	if got.Live {
+		t.Fatalf("expected dead job Live=false")
+	}
+	if got.State != "failed" || got.Reason == nil || *got.Reason != "process_gone" {
+		t.Fatalf("expected dead non-terminal status to overlay failed/process_gone, got state=%q reason=%v", got.State, got.Reason)
+	}
+	// Disk status.json must never be mutated by Scan.
+	raw, err := os.ReadFile(filepath.Join(jDead, "status.json"))
+	if err != nil || string(raw) != staleStatus {
+		t.Fatalf("Scan must never edit status.json on disk: %q (err=%v)", string(raw), err)
+	}
+}
+
+func TestDeleteJobRefusesLiveRunningJob(t *testing.T) {
+	root := t.TempDir()
+	jLive := filepath.Join(root, "data", "jobs", "job-20261230-020000-live")
+	if err := os.MkdirAll(jLive, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := lock.CurrentProcStart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl := fmt.Sprintf(`{"v":1,"pid":%d,"proc_start":%q,"run":"20261230T020000Z-123456","mode":"tg-wallet"}`, os.Getpid(), tok)
+	if err := os.WriteFile(filepath.Join(jLive, "run.lock"), []byte(rl), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteJob(root, jLive); err == nil {
+		t.Fatal("expected DeleteJob to refuse deleting a live verified job")
+	}
+	if _, err := os.Stat(jLive); err != nil {
+		t.Fatalf("live job directory should still exist: %v", err)
 	}
 }

@@ -27,3 +27,7 @@ This project includes material from, or derived from, third-party work:
    The field arithmetic (radix 2^25.5, ten 32-bit limbs, multiplication and inversion chains)
    and the twisted-Edwards addition formulas follow the public-domain ref10 implementation by
    Daniel J. Bernstein, Niels Duif, Tanja Lange, Peter Schwabe and Bo-Yin Yang.
+
+6. ui/web/fonts/Geist-Variable.ttf
+   Geist (https://github.com/vercel/geist-font), licensed under the SIL Open Font License 1.1
+   (full text in ui/web/fonts/Geist-OFL.txt).

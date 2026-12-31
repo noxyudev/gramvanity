@@ -52,6 +52,12 @@ void finish(const int *idx, int nw, const uint8_t priv[32], const uint8_t pub_gp
 // RU: терминальную запись status.json (без пересечения finish_lock и status_lock), затем вне
 // RU: обработчика сигналов печатает сводку и выходит. in_handler != 0 пропускает печать, выход и
 // RU: обновление снимка курсоров (обработчик консоли использует retained-снимок).
+// EN: Preallocates the stop-report buffer before installing signal/console handlers so
+// EN: win_ctrl_handler never calls realloc() or die().
+// RU: Предвыделяет буфер stop-отчёта до регистрации обработчиков сигналов/консоли,
+// RU: чтобы win_ctrl_handler никогда не вызывал realloc() и die().
+void hits_preallocate_stop_buffer(void);
+
 void save_all_and_report_status(const char *reason, StatusState final_state,
                                 const char *status_reason, int in_handler);
 void save_all_and_report(const char *reason, int in_handler);

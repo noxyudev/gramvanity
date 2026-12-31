@@ -44,7 +44,7 @@ func (s *Server) allowRateLimit(bucket string, maxReq int, window time.Duration)
 //   - POST only, authenticated + Host + Origin + X-CSRF
 //   - rate-limited (10/min)
 //   - Cache-Control: no-store, Pragma: no-cache
-//   - checkpoint path strictly contained inside <app_root>/data/ or <app_root>/results/
+//   - checkpoint path strictly contained inside <app_root>/data/jobs/ or <app_root>/results/
 //   - never logs request/response body or phrase; never invokes --derive
 func (s *Server) handleReveal(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -121,10 +121,14 @@ func openOSFolder(dir string) error {
 }
 
 // handleOpenFolder opens an existing directory (or a file's parent directory) strictly
-// inside <app_root>/data/ or <app_root>/results/.
+// inside <app_root>/data/jobs/ or <app_root>/results/.
 func (s *Server) handleOpenFolder(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if !s.allowRateLimit("open-folder", 5, 10*time.Second) {
+		WriteJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many open-folder requests; wait a moment"})
 		return
 	}
 	var req struct {

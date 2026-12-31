@@ -578,11 +578,10 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
         mutex_unlock(&stat_lock);
     } else if (ok) {
         mutex_lock(&stat_lock);
-        verified++;
-        // EN: Stage 4: verified but nothing was saved - the same summary with saved=false,
-        // EN: empty files and both flags false
-        // RU: Stage 4: проверен, но ничего не сохранено - та же сводка с saved=false, пустыми
-        // RU: files и обоими флагами false
+        // EN: Stage 4: verified but nothing was saved - do not increment verified (must not exceed
+        // EN: hits_found); publish the same summary with saved=false, empty files and both flags false.
+        // RU: Stage 4: проверен, но ничего не сохранено - verified не увеличиваем (не должен
+        // RU: превышать hits_found); публикуем сводку с saved=false и пустыми files.
         if (det.enabled) status_hit_publish(&hit);
         mutex_unlock(&stat_lock);
     }
@@ -715,15 +714,15 @@ static char *stop_text;
 static size_t stop_text_cap;
 
 static char *stop_text_reserve(int in_handler) {
+    if (in_handler) return stop_text;
     size_t need = 32768;
     for (int i = 0; i < n_targets; i++) {
         const Target *t = &targets[i];
         need += 512 + strlen(t->name) + strlen(t->label) + strlen(t->out_dir);
-        for (int k = 0; k < t->n_pre; k++) need += strlen(t->pre[k].str) + 16;
-        for (int k = 0; k < t->n_suf; k++) need += strlen(t->suf[k].str) + 16;
+        for (int k = 0; k < t->n_pre; k++) need += 2 * strlen(t->pre[k].str) + 96;
+        for (int k = 0; k < t->n_suf; k++) need += 2 * strlen(t->suf[k].str) + 96;
     }
-    if (!in_handler)
-        need += (size_t)n_hit_files * 512 + strlen(hits_dev_summary);
+    need += (size_t)n_hit_files * 512 + strlen(hits_dev_summary);
     if (need > stop_text_cap) {
         char *p = realloc(stop_text, need);
         if (!p) return NULL;
@@ -733,10 +732,17 @@ static char *stop_text_reserve(int in_handler) {
     return stop_text;
 }
 
+void hits_preallocate_stop_buffer(void) {
+    (void)stop_text_reserve(0);
+}
+
 static void write_stop_file(const char *reason, int in_handler) {
     char ts[32], stamp[64], name[512];
     char *text = stop_text_reserve(in_handler);
-    if (!text) die(tr("out of memory", "не хватает памяти"));
+    if (!text) {
+        if (in_handler) return;
+        die(tr("out of memory", "не хватает памяти"));
+    }
     size_t cap = stop_text_cap;
     ts_name(ts, sizeof ts);
     ts_iso(stamp, sizeof stamp);

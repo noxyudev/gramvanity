@@ -32,6 +32,7 @@ type BenchProfile struct {
 	Device     int     `json:"device"`
 	Verify     bool    `json:"verify"`
 	Rate       float64 `json:"rate"`
+	Source     string  `json:"source,omitempty"` // "bench" | "search"
 	MeasuredAt string  `json:"measured_at"`
 }
 
@@ -51,7 +52,7 @@ type BenchQuery struct {
 
 func normalizeProfileBackend(b string) string {
 	b = strings.TrimSpace(strings.ToLower(b))
-	if b == "" {
+	if b == "" || b == "auto" {
 		return "opencl"
 	}
 	return b
@@ -61,14 +62,21 @@ func normalizeProfileBackend(b string) string {
 // Empty backends (legacy profiles saved before multi-backend support) normalize to "opencl"
 // so CUDA and OpenCL measurements on the same physical card never mix.
 func ProfileKey(q BenchQuery) string {
+	be := normalizeProfileBackend(q.Backend)
+	pwr := q.Power
+	if be == "cpu" {
+		pwr = 100
+	} else if pwr > 100 {
+		pwr = 100
+	}
 	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|p%d|t%d|d%d|v%t",
 		strings.TrimSpace(q.GPU),
-		normalizeProfileBackend(q.Backend),
+		be,
 		strings.TrimSpace(q.Driver),
 		strings.TrimSpace(q.OpenCL),
 		q.Mode,
 		q.Form,
-		q.Power,
+		pwr,
 		q.Threads,
 		q.Device,
 		q.Verify,
@@ -94,17 +102,75 @@ func isValidRate(r float64) bool {
 	return r > 0 && !math.IsNaN(r) && !math.IsInf(r, 0)
 }
 
+// IsBIP39SpeedFamily reports whether mode belongs to the shared BIP-39 speed family
+// (tg-wallet, bip39-12, bip39-24), which share PBKDF2-2048 + SLIP-10 throughput.
+func IsBIP39SpeedFamily(mode string) bool {
+	switch mode {
+	case "tg-wallet", "bip39-12", "bip39-24":
+		return true
+	default:
+		return false
+	}
+}
+
+// ModesShareSpeed reports whether two wallet modes share benchmark speed measurements.
+func ModesShareSpeed(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	return IsBIP39SpeedFamily(a) && IsBIP39SpeedFamily(b)
+}
+
+func scaleRateForPower(rate float64, mode, backend string, measuredPower, targetPower int) float64 {
+	if !IsBIP39SpeedFamily(mode) || normalizeProfileBackend(backend) == "cpu" {
+		return rate
+	}
+	if measuredPower > 0 && targetPower > 0 {
+		if targetPower > 100 {
+			targetPower = 100
+		}
+		if measuredPower != targetPower {
+			return rate * (float64(targetPower) / float64(measuredPower))
+		}
+	}
+	return rate
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
 // MatchBenchProfile finds the best benchmark profile following the honest fallback order:
 //   1. "exact"           — exact canonical full-key match
-//   2. "different_power" — same GPU, mode, form at a different power
-//   3. "rough"           — same GPU and mode (different form/threads/verify/driver/device)
-//   4. "unknown"         — no matching profile (never substitutes an unrelated GPU or mode)
+//   2. "different_power" — same GPU, backend, compatible mode, same form at a different power
+//   3. "rough"           — same GPU, backend, and compatible mode (different form/threads/verify/driver/device)
+//   4. "unknown"         — no matching profile (never substitutes an unrelated GPU, backend, or incompatible mode)
+//
+// EN: tg-wallet, bip39-12, and bip39-24 share speed measurements within the same GPU and backend,
+// and non-CPU power differences are scaled proportionally (rate * targetPower / measuredPower).
+// The returned copy has Rate set to the effective (possibly scaled) rate for q.Power while Power
+// preserves the originally measured power percentage.
+// RU: tg-wallet, bip39-12 и bip39-24 делят замеры скорости в рамках одного GPU и движка,
+// а отличие мощности на GPU пересчитывается строго по пропорции (rate * targetPower / measuredPower).
+// В возвращённой копии Rate содержит итоговую скорость для q.Power, а Power — исходную мощность замера.
 func MatchBenchProfile(profiles []BenchProfile, q BenchQuery) (*BenchProfile, string) {
 	qGPU := strings.TrimSpace(q.GPU)
 	if len(profiles) == 0 || qGPU == "" || q.Mode == "" {
 		return nil, "unknown"
 	}
+	qBackend := normalizeProfileBackend(q.Backend)
+	qPower := q.Power
+	if qPower > 100 {
+		qPower = 100
+	}
 	wantKey := ProfileKey(q)
+	var exactMatch *BenchProfile
 	for i := range profiles {
 		p := profiles[i]
 		if !isValidRate(p.Rate) {
@@ -113,36 +179,100 @@ func MatchBenchProfile(profiles []BenchProfile, q BenchQuery) (*BenchProfile, st
 		if profileCanonicalKey(p) == wantKey {
 			cp := p
 			cp.Key = wantKey
-			return &cp, "exact"
+			exactMatch = &cp
+			break
 		}
 	}
-	var diffPower *BenchProfile
-	var rough *BenchProfile
+
+	var best *BenchProfile
+	bestQuality := ""
+	bestPowerDiff := math.MaxInt
+	bestSameForm := false
+	bestExactMode := false
+	bestMeasuredAt := ""
+
+	var tierSum float64
+	tierCount := 0
+	tierMinDiff := math.MaxInt
+
 	for i := range profiles {
 		p := profiles[i]
 		if !isValidRate(p.Rate) {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(p.GPU), qGPU) &&
-			normalizeProfileBackend(p.Backend) == normalizeProfileBackend(q.Backend) &&
-			p.Mode == q.Mode {
-			if p.Form == q.Form && p.Power != q.Power && diffPower == nil {
-				cp := p
-				cp.Key = profileCanonicalKey(p)
-				diffPower = &cp
-			}
-			if rough == nil {
-				cp := p
-				cp.Key = profileCanonicalKey(p)
-				rough = &cp
+		if !strings.EqualFold(strings.TrimSpace(p.GPU), qGPU) ||
+			normalizeProfileBackend(p.Backend) != qBackend ||
+			!ModesShareSpeed(p.Mode, q.Mode) {
+			continue
+		}
+
+		samePower := qBackend == "cpu" || qPower <= 0 || p.Power == qPower
+		sameForm := p.Form == q.Form
+		exactMode := p.Mode == q.Mode
+		powerDiff := 0
+		if qBackend != "cpu" && qPower > 0 {
+			if p.Power > 0 {
+				powerDiff = absInt(p.Power - qPower)
+			} else {
+				powerDiff = math.MaxInt - 1
 			}
 		}
+
+		scaled := scaleRateForPower(p.Rate, q.Mode, qBackend, p.Power, qPower)
+		if powerDiff < tierMinDiff {
+			tierMinDiff = powerDiff
+			tierSum = scaled
+			tierCount = 1
+		} else if powerDiff == tierMinDiff {
+			tierSum += scaled
+			tierCount++
+		}
+
+		// Prefer closest power first (same power = 0 beats any scaled power, and closer power
+		// beats distant power regardless of UQ/EQ form), then same form, exact mode, newest.
+		// Quality remains "different_power" when form matches and power differs, otherwise "rough".
+		qual := "rough"
+		if sameForm && !samePower {
+			qual = "different_power"
+		}
+
+		better := false
+		if best == nil {
+			better = true
+		} else if powerDiff != bestPowerDiff {
+			better = powerDiff < bestPowerDiff
+		} else if sameForm != bestSameForm {
+			better = sameForm
+		} else if exactMode != bestExactMode {
+			better = exactMode
+		} else if p.MeasuredAt > bestMeasuredAt {
+			better = true
+		}
+
+		if better {
+			cp := p
+			cp.Key = profileCanonicalKey(p)
+			cp.Rate = scaled
+			best = &cp
+			bestQuality = qual
+			bestPowerDiff = powerDiff
+			bestSameForm = sameForm
+			bestExactMode = exactMode
+			bestMeasuredAt = p.MeasuredAt
+		}
 	}
-	if diffPower != nil {
-		return diffPower, "different_power"
+
+	if exactMatch != nil {
+		if tierCount > 0 {
+			exactMatch.Rate = tierSum / float64(tierCount)
+		}
+		return exactMatch, "exact"
 	}
-	if rough != nil {
-		return rough, "rough"
+	if best != nil {
+		if tierCount > 0 {
+			best.Rate = tierSum / float64(tierCount)
+		}
+		return best, bestQuality
 	}
 	return nil, "unknown"
 }
@@ -164,6 +294,8 @@ type Settings struct {
 	DefaultVerify        bool           `json:"default_verify"`
 	NotificationsEnabled bool           `json:"notifications_enabled"`
 	SoundEnabled         bool           `json:"sound_enabled"` // default false per plan 11.1
+	SoundVolume          int            `json:"sound_volume"`  // 0..100, default 65
+	AnimationLevel       string         `json:"animation_level"` // "full" | "fast" | "off", default "full"
 	TrayEnabled          bool           `json:"tray_enabled"`
 	BenchProfiles        []BenchProfile `json:"bench_profiles"`
 }
@@ -184,6 +316,8 @@ func DefaultSettings() Settings {
 		DefaultVerify:        true,
 		NotificationsEnabled: false,
 		SoundEnabled:         false,
+		SoundVolume:          65,
+		AnimationLevel:       "full",
 		TrayEnabled:          runtime.GOOS == "windows",
 		BenchProfiles:        []BenchProfile{},
 	}
@@ -264,6 +398,17 @@ func (s *Settings) Validate() error {
 	default:
 		return fmt.Errorf("unsupported default_backend: %q", s.DefaultBackend)
 	}
+	if s.AnimationLevel == "" {
+		s.AnimationLevel = "full"
+	}
+	switch s.AnimationLevel {
+	case "full", "fast", "off":
+	default:
+		return fmt.Errorf("unsupported animation_level: %q", s.AnimationLevel)
+	}
+	if s.SoundVolume < 0 || s.SoundVolume > 100 {
+		return fmt.Errorf("sound_volume must be 0..100, got %d", s.SoundVolume)
+	}
 	if s.BenchProfiles == nil {
 		s.BenchProfiles = []BenchProfile{}
 	}
@@ -321,7 +466,7 @@ func (st *Store) LoadSettings() (Settings, error) {
 
 func (st *Store) loadSettingsLocked() (Settings, error) {
 	def := DefaultSettings()
-	raw, err := os.ReadFile(st.SettingsPath())
+	raw, err := lock.ReadFileShared(st.SettingsPath())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return def, nil
@@ -360,6 +505,8 @@ func (st *Store) SaveSettings(s Settings) (Settings, error) {
 }
 
 // UpsertBenchProfile records or updates a measured benchmark profile atomically.
+// Profiles for the same physical device, backend, mode, index and power are updated in place
+// so changing address form (UQ/EQ), CPU threads, or driver version never accumulates duplicates.
 func (st *Store) UpsertBenchProfile(p BenchProfile) (BenchProfile, error) {
 	p.GPU = strings.TrimSpace(p.GPU)
 	if p.GPU == "" || p.Mode == "" || !isValidRate(p.Rate) {
@@ -369,8 +516,15 @@ func (st *Store) UpsertBenchProfile(p BenchProfile) (BenchProfile, error) {
 		p.Form = "uq"
 	}
 	p.Backend = normalizeProfileBackend(p.Backend)
+	if p.Backend == "cpu" {
+		// CPU throughput is independent of GPU power %, so normalize to 100 to prevent duplicate CPU rows.
+		p.Power = 100
+	}
 	if p.Power < 1 || p.Power > 100 {
 		return BenchProfile{}, fmt.Errorf("invalid benchmark profile power: %d", p.Power)
+	}
+	if p.Source != "search" {
+		p.Source = "bench"
 	}
 	p.Key = profileCanonicalKey(p)
 	if p.MeasuredAt == "" {
@@ -384,20 +538,65 @@ func (st *Store) UpsertBenchProfile(p BenchProfile) (BenchProfile, error) {
 		cur = DefaultSettings()
 	}
 	replaced := false
+	deduped := make([]BenchProfile, 0, len(cur.BenchProfiles)+1)
 	for i := range cur.BenchProfiles {
-		if cur.BenchProfiles[i].Key == p.Key {
-			cur.BenchProfiles[i] = p
-			replaced = true
-			break
+		existing := cur.BenchProfiles[i]
+		samePowerSlot := existing.Power == p.Power || p.Backend == "cpu"
+		sameSlot := existing.Key == p.Key || (strings.EqualFold(strings.TrimSpace(existing.GPU), p.GPU) &&
+			normalizeProfileBackend(existing.Backend) == p.Backend &&
+			existing.Mode == p.Mode &&
+			existing.Device == p.Device &&
+			samePowerSlot)
+		if sameSlot {
+			if !replaced {
+				if p.Driver == "" && existing.Driver != "" {
+					p.Driver = existing.Driver
+				}
+				if p.OpenCL == "" && existing.OpenCL != "" {
+					p.OpenCL = existing.OpenCL
+				}
+				p.Key = profileCanonicalKey(p)
+				deduped = append(deduped, p)
+				replaced = true
+			}
+			continue
 		}
+		deduped = append(deduped, existing)
 	}
 	if !replaced {
-		cur.BenchProfiles = append(cur.BenchProfiles, p)
+		deduped = append(deduped, p)
 	}
+	cur.BenchProfiles = deduped
 	if err := st.writeSettingsLocked(cur); err != nil {
 		return BenchProfile{}, err
 	}
 	return p, nil
+}
+
+// DeleteBenchProfile removes one saved speed profile by canonical key atomically.
+func (st *Store) DeleteBenchProfile(key string) (Settings, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return Settings{}, errors.New("profile key is required")
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	cur, err := st.loadSettingsLocked()
+	if err != nil {
+		return Settings{}, err
+	}
+	kept := make([]BenchProfile, 0, len(cur.BenchProfiles))
+	for _, p := range cur.BenchProfiles {
+		if p.Key == key || profileCanonicalKey(p) == key {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	cur.BenchProfiles = kept
+	if err := st.writeSettingsLocked(cur); err != nil {
+		return Settings{}, err
+	}
+	return cur, nil
 }
 
 func (st *Store) writeSettingsLocked(s Settings) error {

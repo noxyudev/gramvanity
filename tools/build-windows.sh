@@ -6,7 +6,7 @@ set -Eeuo pipefail
 #
 # EN: Usage:
 # RU: Использование:
-#   bash ./build-windows.sh [--clean] [--check] [--lang en|ru]
+#   bash ./tools/build-windows.sh [--clean] [--check] [--lang en|ru]
 #
 # EN:   --clean   remove previous binaries first (same as CLEAN_BUILD=1)
 # RU:   --clean   удалить старые бинарники перед сборкой (CLEAN_BUILD=1)
@@ -60,7 +60,7 @@ usage() {
     if [[ "$LANG_CODE" == "ru" ]]; then
         cat <<'EOF'
 Использование:
-  bash ./build-windows.sh [--clean] [--check] [--lang en|ru]
+  bash ./tools/build-windows.sh [--clean] [--check] [--lang en|ru]
 
   --clean   удалить старые бинарники перед сборкой (CLEAN_BUILD=1)
   --check   после сборки выполнить --selftest-det, go vet, go test и проверку i18n
@@ -74,7 +74,7 @@ EOF
     else
         cat <<'EOF'
 Usage:
-  bash ./build-windows.sh [--clean] [--check] [--lang en|ru]
+  bash ./tools/build-windows.sh [--clean] [--check] [--lang en|ru]
 
   --clean   remove previous binaries first (same as CLEAN_BUILD=1)
   --check   after a successful build run --selftest-det, go vet, go test and the i18n check
@@ -138,7 +138,7 @@ if [[ "$SHOW_HELP" == "1" ]]; then
     exit 0
 fi
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OPENCL_DIR="$ROOT_DIR/opencl"
 VERIFY_DIR="$ROOT_DIR/verify-go"
 UI_DIR="$ROOT_DIR/ui"

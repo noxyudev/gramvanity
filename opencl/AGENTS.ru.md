@@ -53,7 +53,7 @@ gcc -dumpmachine
 Полная Windows-сборка — из корня проекта:
 
 ```bash
-bash ./build-windows.sh
+bash ./tools/build-windows.sh
 ```
 
 Быстрая итерация в `opencl/`:

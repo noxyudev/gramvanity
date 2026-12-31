@@ -87,6 +87,20 @@ func (s *Server) handleActivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.mu.Lock()
+	if s.activateRunning {
+		s.mu.Unlock()
+		WriteJSON(w, http.StatusConflict, map[string]any{"error": "an activation request is already running"})
+		return
+	}
+	s.activateRunning = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.activateRunning = false
+		s.mu.Unlock()
+	}()
+
 	res, err := activate.Run(r.Context(), s.client, verifierBin, req)
 	if err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})

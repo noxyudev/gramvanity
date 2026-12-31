@@ -5,6 +5,7 @@ package lock
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -33,6 +34,33 @@ func ReadFileShared(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
+// ReadFileTailShared reads up to the trailing maxBytes of path. Returns (data, truncated, err).
+func ReadFileTailShared(path string, maxBytes int64) ([]byte, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	size := fi.Size()
+	truncated := false
+	if maxBytes > 0 && size > maxBytes {
+		if _, err := f.Seek(size-maxBytes, io.SeekStart); err != nil {
+			return nil, false, err
+		}
+		truncated = true
+	}
+	var r io.Reader = f
+	if maxBytes > 0 {
+		r = io.LimitReader(f, maxBytes)
+	}
+	data, err := io.ReadAll(r)
+	return data, truncated, err
+}
+
 func readBootID() (string, error) {
 	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
@@ -48,7 +76,7 @@ func readBootID() (string, error) {
 func readProcIdentity(pid int) (state byte, token string, pgid int, exists bool, err error) {
 	b, rerr := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if rerr != nil {
-		if os.IsNotExist(rerr) {
+		if os.IsNotExist(rerr) || errors.Is(rerr, syscall.ESRCH) {
 			return 0, "", 0, false, nil
 		}
 		return 0, "", 0, false, rerr
@@ -101,21 +129,18 @@ func VerifyProcess(pid int, expectedStart string) (bool, bool, error) {
 
 // SoftSignalVerified re-verifies pid + boot_id:starttime and sends SIGTERM.
 func SoftSignalVerified(pid int, expectedStart string) (bool, error) {
-	err := signalVerified(pid, expectedStart, syscall.SIGTERM)
-	if err != nil {
-		return false, err
-	}
-	return true, nil
+	return signalVerified(pid, expectedStart, syscall.SIGTERM)
 }
 
 // TerminateVerified re-verifies pid + boot_id:starttime and sends SIGKILL.
-func TerminateVerified(pid int, expectedStart string) error {
+// Returns (true, nil) if SIGKILL was delivered, (false, nil) if the process was already dead.
+func TerminateVerified(pid int, expectedStart string) (bool, error) {
 	return signalVerified(pid, expectedStart, syscall.SIGKILL)
 }
 
-func signalVerified(pid int, expectedStart string, sig syscall.Signal) error {
+func signalVerified(pid int, expectedStart string, sig syscall.Signal) (bool, error) {
 	if pid <= 0 || expectedStart == "" {
-		return ErrIdentityMismatch
+		return false, ErrIdentityMismatch
 	}
 	// On Linux, prefer pidfd_open + re-verify /proc/<pid>/stat + pidfd_send_signal (docs/ui.md 2.1).
 	if runtime.GOOS == "linux" {
@@ -125,41 +150,47 @@ func signalVerified(pid int, expectedStart string, sig syscall.Signal) error {
 			defer func() { _ = syscall.Close(pidfd) }()
 			alive, verified, err := VerifyProcess(pid, expectedStart)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if !alive {
-				return nil
+				return false, nil
 			}
 			if !verified {
-				return ErrIdentityMismatch
+				return false, ErrIdentityMismatch
 			}
 			_, _, e2 := syscall.Syscall6(sysPidfdSendSignal, uintptr(pidfd), uintptr(sig), 0, 0, 0, 0)
-			if e2 == 0 || errors.Is(e2, syscall.ESRCH) {
-				return nil
+			if e2 == 0 {
+				return true, nil
+			}
+			if errors.Is(e2, syscall.ESRCH) {
+				return false, nil
 			}
 			if !errors.Is(e2, syscall.ENOSYS) && !errors.Is(e2, syscall.EPERM) {
-				return e2
+				return false, e2
 			}
 		} else if errors.Is(e1, syscall.ESRCH) {
-			return nil
+			return false, nil
 		}
 		// Fall through if pidfd_open is unavailable (ENOSYS/EPERM/EINVAL).
 	}
 
 	alive, verified, err := VerifyProcess(pid, expectedStart)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !alive {
-		return nil
+		return false, nil
 	}
 	if !verified {
-		return ErrIdentityMismatch
+		return false, ErrIdentityMismatch
 	}
-	if err := syscall.Kill(pid, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
+	if err := syscall.Kill(pid, sig); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return false, nil
+		}
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 // JobClaim holds an exclusive non-blocking flock on <job>/ui-job.lock.

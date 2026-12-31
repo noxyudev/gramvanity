@@ -6,7 +6,7 @@ import (
 	"io/fs"
 )
 
-//go:embed index.html app.css theme.js app.js favicon.svg i18n/*.json fonts/*.ttf
+//go:embed index.html app.css theme.js app.js favicon.svg icon-192.png i18n/*.json fonts/*.ttf
 var rawFS embed.FS
 
 // FS returns the embedded static web asset filesystem.

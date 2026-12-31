@@ -23,6 +23,7 @@ type TargetSpec struct {
 	Unlimited   bool     `json:"unlimited,omitempty"`
 	AllPatterns bool     `json:"all_patterns"`
 	OutDir      string   `json:"out_dir,omitempty"`
+	Group       *int     `json:"group,omitempty"` // optional UI target group index (UI metadata only, never sent to C)
 }
 
 // SearchSpec is the UI's job configuration translated into gramvanity CLI argv.
@@ -51,6 +52,7 @@ type SearchSpec struct {
 	ResumeCount        uint64       `json:"resume_count,omitempty"`
 	Lang               string       `json:"lang,omitempty"`
 	Targets            []TargetSpec `json:"targets,omitempty"`
+	UITargets          []TargetSpec `json:"ui_targets,omitempty"` // original unexpanded UI targets (UI metadata only, never sent to C)
 }
 
 var validModes = map[string]bool{
@@ -67,7 +69,7 @@ func validateASCIIPath(p, name string) error {
 	if !lock.IsASCII(p) {
 		return fmt.Errorf("%s must be an ASCII path in v1: %q", name, p)
 	}
-	if strings.ContainsAny(p, "\r\n\x00") {
+	if lock.HasControlASCII(p) {
 		return fmt.Errorf("%s contains control characters", name)
 	}
 	return nil
@@ -80,6 +82,9 @@ func validatePatternList(list []string, kind string) error {
 		}
 		if !lock.IsASCII(pat) {
 			return fmt.Errorf("non-ASCII %s pattern: %q", kind, pat)
+		}
+		if lock.HasControlASCII(pat) {
+			return fmt.Errorf("%s pattern contains control characters", kind)
 		}
 		if strings.ContainsAny(pat, " \t\r\n,") {
 			return fmt.Errorf("invalid whitespace or comma in %s pattern: %q", kind, pat)
@@ -98,7 +103,7 @@ func IsValidForm(f string) bool {
 	return f == "uq" || f == "eq" || f == "both"
 }
 
-func validateTarget(t TargetSpec) error {
+func validateTarget(t TargetSpec, allowUnlimited bool) error {
 	if t.Label != "" {
 		if !lock.IsASCII(t.Label) {
 			return fmt.Errorf("target label must be ASCII in v1 UI: %q", t.Label)
@@ -106,8 +111,11 @@ func validateTarget(t TargetSpec) error {
 		if strings.HasPrefix(t.Label, "-") {
 			return fmt.Errorf("target label cannot start with '-': %q", t.Label)
 		}
-		if strings.ContainsAny(t.Label, "\r\n\x00") {
+		if lock.HasControlASCII(t.Label) {
 			return fmt.Errorf("target label contains control characters")
+		}
+		if len(t.Label) >= 64 {
+			return fmt.Errorf("target label too long (%d bytes, max 63)", len(t.Label))
 		}
 	}
 	if len(t.Prefixes) == 0 && len(t.Suffixes) == 0 {
@@ -122,7 +130,7 @@ func validateTarget(t TargetSpec) error {
 	if t.Match != "" && t.Match != "and" && t.Match != "or" {
 		return fmt.Errorf("invalid target match mode: %q", t.Match)
 	}
-	if t.Unlimited {
+	if t.Unlimited && !allowUnlimited {
 		return errors.New("unlimited target count is not supported by gramvanity CLI; specify a positive count")
 	}
 	if err := validateASCIIPath(t.OutDir, "target out_dir"); err != nil {
@@ -246,7 +254,7 @@ func BuildSearchArgs(spec SearchSpec) ([]string, error) {
 			return nil, errors.New("at least one target is required")
 		}
 		for i, t := range spec.Targets {
-			if err := validateTarget(t); err != nil {
+			if err := validateTarget(t, false); err != nil {
 				return nil, fmt.Errorf("target %d: %w", i+1, err)
 			}
 		}
@@ -282,7 +290,10 @@ func BuildSearchArgs(spec SearchSpec) ([]string, error) {
 		args = append(args, "--devices", strings.Join(parts, ","))
 	} else if len(spec.Devices) == 1 {
 		args = append(args, "--device", strconv.Itoa(spec.Devices[0]))
-	} else {
+	} else if spec.Device > 0 {
+		// Omit default --device 0 when Devices is empty so C keeps cross-device fallback
+		// (GPU -> GPU1 -> CPU in auto mode) and backend-aware default device selection
+		// (cpu/opencl/cuda remap on hybrid hosts). Explicit single-device pinning uses Devices:[0].
 		args = append(args, "--device", strconv.Itoa(spec.Device))
 	}
 	if spec.CPUThreads > 0 {
@@ -380,7 +391,7 @@ func BuildPatternInfoArgs(spec SearchSpec) ([]string, error) {
 	for i, t := range spec.Targets {
 		tNoOut := t
 		tNoOut.OutDir = ""
-		if err := validateTarget(tNoOut); err != nil {
+		if err := validateTarget(tNoOut, true); err != nil {
 			return nil, fmt.Errorf("target %d: %w", i+1, err)
 		}
 		args = append(args, "--target")
@@ -511,7 +522,11 @@ func BuildBenchArgsWithBackend(mode, form, net string, sec, power, threads, devi
 		"--net", net,
 		"--bench", strconv.Itoa(sec),
 		"--power", strconv.Itoa(power),
-		"--device", strconv.Itoa(device),
+	}
+	if device > 0 {
+		// Omit default --device 0 so C keeps cross-device fallback in auto mode and
+		// backend-aware default device selection on hybrid hosts.
+		args = append(args, "--device", strconv.Itoa(device))
 	}
 	if backend != "" {
 		args = append(args, "--backend", backend)

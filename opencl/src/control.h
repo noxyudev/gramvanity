@@ -28,7 +28,12 @@
 // RU: Протокол остановки ограничивает файл 64 байтами (docs/ui.md раздел 5): poll читает ровно
 // RU: один кусок не более CONTROL_READ_MAX байт. Больше данных значит, что токен нельзя
 // RU: сверить с концом файла, и он считается неполным.
-enum { CONTROL_READ_MAX = 64 };
+enum {
+    CONTROL_READ_MAX  = 64,
+    CONTROL_CMD_NONE  = 0,
+    CONTROL_CMD_STOP  = 1,
+    CONTROL_CMD_POWER = 2
+};
 
 // EN: Configures the polling path. Every call first RESETS the previous configuration (the saved
 // EN: path is cleared, the module is uninitialized), then validates the argument:
@@ -79,5 +84,13 @@ int control_init(const char *path);
 // RU: длинном файле (неполный -> игнор и перечитывание на следующей итерации, docs/ui.md
 // RU: раздел 5). Никогда не создаёт, не удаляет и не пишет; не блокируется; ничего не печатает.
 int control_poll(void);
+
+// EN: Extended poll supporting both "stop" and live "power <1..100>" commands over the same
+// EN: bounded handle-verified single-read channel. Returns CONTROL_CMD_STOP (1),
+// EN: CONTROL_CMD_POWER (2, writing 1..100 to *out_power when non-NULL), or CONTROL_CMD_NONE (0).
+// RU: Расширенный опрос, поддерживающий команды "stop" и живую "power <1..100>" по тому же
+// RU: ограниченному каналу одного чтения по открытому дескриптору. Возвращает CONTROL_CMD_STOP (1),
+// RU: CONTROL_CMD_POWER (2, записывая 1..100 в *out_power) или CONTROL_CMD_NONE (0).
+int control_poll_cmd(int *out_power);
 
 #endif
