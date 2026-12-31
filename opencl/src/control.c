@@ -49,6 +49,8 @@
 #include "gpulock.h"  // EN: gpulock_path_ascii (docs/ui.md section 7.1) | RU: gpulock_path_ascii (docs/ui.md раздел 7.1)
 #include "control.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
 #include <errno.h>
@@ -67,6 +69,8 @@
 // RU: статуса, которое трогает только главный поток.
 static char control_path[4096];
 static int control_inited;
+static char targets_file_path[4096];
+static int targets_file_inited;
 
 // EN: ASCII fold A-Z -> a-z without tolower()/locale: the token comparison must not depend on
 // EN: the C locale (docs/ui.md section 5 says "one word, case-insensitive" about ASCII bytes).
@@ -108,7 +112,17 @@ static unsigned char ctrl_fold(unsigned char c) {
 // RU: - полный токен равен "stop" без учёта регистра (ровно 4 байта) -> 1, иначе 0.
 // RU: Никогда не читает больше CONTROL_READ_MAX байт (гарантирует вызывающий), не делает
 // RU: второго чтения, не считает n < 64 сам по себе EOF - только сравнение n == size.
-static int ctrl_parse_cmd(const unsigned char *buf, size_t n, long long size, int *out_power) {
+static int ctrl_token_eq(const unsigned char *buf, size_t start, size_t len, const char *lit) {
+    size_t i = 0;
+    while (lit[i]) {
+        if (i >= len || ctrl_fold(buf[start + i]) != (unsigned char)lit[i]) return 0;
+        i++;
+    }
+    return i == len;
+}
+
+static int ctrl_parse_ex(const unsigned char *buf, size_t n, long long size, ControlCmd *out) {
+    if (out) memset(out, 0, sizeof *out);
     size_t i = 0;
     while (i < n && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
     if (i == n) return CONTROL_CMD_NONE;
@@ -119,15 +133,11 @@ static int ctrl_parse_cmd(const unsigned char *buf, size_t n, long long size, in
         if ((long long)n != size) return CONTROL_CMD_NONE;
     }
     size_t tlen = i - start;
-    if (tlen == 4 &&
-        ctrl_fold(buf[start]) == 's' && ctrl_fold(buf[start + 1]) == 't' &&
-        ctrl_fold(buf[start + 2]) == 'o' && ctrl_fold(buf[start + 3]) == 'p') {
+    if (ctrl_token_eq(buf, start, tlen, "stop")) {
+        if (out) out->kind = CONTROL_CMD_STOP;
         return CONTROL_CMD_STOP;
     }
-    if (tlen == 5 &&
-        ctrl_fold(buf[start]) == 'p' && ctrl_fold(buf[start + 1]) == 'o' &&
-        ctrl_fold(buf[start + 2]) == 'w' && ctrl_fold(buf[start + 3]) == 'e' &&
-        ctrl_fold(buf[start + 4]) == 'r') {
+    if (ctrl_token_eq(buf, start, tlen, "power")) {
         while (i < n && (buf[i] == ' ' || buf[i] == '\t')) i++;
         if (i == n) return CONTROL_CMD_NONE;
         size_t vstart = i;
@@ -144,91 +154,227 @@ static int ctrl_parse_cmd(const unsigned char *buf, size_t n, long long size, in
             return CONTROL_CMD_NONE;
         }
         if (val < 1 || val > 100) return CONTROL_CMD_NONE;
-        if (out_power) *out_power = val;
+        if (out) {
+            out->kind = CONTROL_CMD_POWER;
+            out->power = val;
+        }
         return CONTROL_CMD_POWER;
+    }
+    if (ctrl_token_eq(buf, start, tlen, "priority")) {
+        while (i < n && (buf[i] == ' ' || buf[i] == '\t')) i++;
+        if (i == n) return CONTROL_CMD_NONE;
+        size_t vstart = i;
+        while (i < n && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r' && buf[i] != '\n') i++;
+        if (i == n && (long long)n != size) return CONTROL_CMD_NONE;
+        size_t vlen = i - vstart;
+        int prio = -1;
+        if (ctrl_token_eq(buf, vstart, vlen, "below"))       prio = PRIO_BELOW;
+        else if (ctrl_token_eq(buf, vstart, vlen, "normal")) prio = PRIO_NORMAL;
+        else if (ctrl_token_eq(buf, vstart, vlen, "above"))  prio = PRIO_ABOVE;
+        else if (ctrl_token_eq(buf, vstart, vlen, "high"))   prio = PRIO_HIGH;
+        if (prio < 0) return CONTROL_CMD_NONE;
+        if (out) {
+            out->kind = CONTROL_CMD_PRIORITY;
+            out->priority = prio;
+        }
+        return CONTROL_CMD_PRIORITY;
+    }
+    if (ctrl_token_eq(buf, start, tlen, "reload")) {
+        while (i < n && (buf[i] == ' ' || buf[i] == '\t')) i++;
+        if (i == n) return CONTROL_CMD_NONE;
+        size_t vstart = i;
+        uint64_t seq = 0;
+        while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+            uint64_t d = (uint64_t)(buf[i] - '0');
+            if (seq > (UINT64_MAX - d) / 10u) return CONTROL_CMD_NONE;
+            seq = seq * 10u + d;
+            i++;
+        }
+        if (i == vstart || seq == 0) return CONTROL_CMD_NONE;
+        if (i < n) {
+            if (buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r' && buf[i] != '\n')
+                return CONTROL_CMD_NONE;
+        } else if ((long long)n != size) {
+            return CONTROL_CMD_NONE;
+        }
+        if (out) {
+            out->kind = CONTROL_CMD_RELOAD_TARGETS;
+            out->reload_seq = seq;
+        }
+        return CONTROL_CMD_RELOAD_TARGETS;
     }
     return CONTROL_CMD_NONE;
 }
 
-int control_init(const char *path) {
-    // EN: reset-first (V1 policy): every call begins by discarding the previous configuration,
-    // EN: so after any failed re-init control_poll() returns 0 and can never act on the old path.
-    // RU: reset-first (политика V1): каждый вызов начинает со сброса прежней конфигурации,
-    // RU: поэтому после любой неудачной переинициализации control_poll() возвращает 0 и никогда
-    // RU: не действует по старому пути.
-    control_path[0] = 0;
-    control_inited = 0;
-    if (!path || !path[0]) return 0; // EN: no path: the module stays uninitialized | RU: без пути модуль остаётся неинициализированным
+static int control_validate_local_path(const char *path, char out[4096]) {
+    if (!path || !path[0]) return 0;
 #ifdef _WIN32
-    // EN: V1 policy: the double-backslash prefix covers UNC (\\server\share), the device
-    // EN: namespace (\\.\) and the extended-length namespace (\\?\); all are fail-closed.
-    // RU: Политика V1: префикс из двух обратных слэшей покрывает UNC (\\server\share),
-    // RU: device-namespace (\\.\) и extended-length namespace (\\?\); все - fail-closed.
     if (path[0] == '\\' && path[1] == '\\') return -1;
     char buf[4096];
-    // EN: GetFullPathNameA is a pure string resolution against the process CWD (OS semantics,
-    // EN: no I/O); a long input returns the required size and the buffer must not be read.
-    // EN: Observed ANSI behavior (documented for the audit, selftest block 13): a resolution
-    // EN: beyond MAX_PATH fails with ERROR_FILENAME_EXCED_RANGE (206) and ret == 0, so the
-    // EN: ret >= 4096 capacity branch below is defensive; on POSIX the equivalent strlen >= 4096
-    // EN: check is reachable.
-    // RU: GetFullPathNameA - чистое строковое разрешение относительно CWD процесса (семантика ОС,
-    // RU: без I/O); длинный вход возвращает требуемый размер, и буфер читать нельзя.
-    // RU: Наблюдаемое поведение ANSI (задокументировано для аудита, блок 13 selftest):
-    // RU: разрешение длиннее MAX_PATH падает с ERROR_FILENAME_EXCED_RANGE (206) и ret == 0,
-    // RU: поэтому ветка ёмкости ret >= 4096 ниже - защитная; на POSIX эквивалентная проверка
-    // RU: strlen >= 4096 достижима.
     DWORD ret = GetFullPathNameA(path, 4096, buf, NULL);
-    if (ret == 0) return -1;
-    if (ret >= 4096) return -1; // EN: insufficient capacity: a truncated buffer is never read | RU: недостаточная ёмкость: усечённый буфер не читается
+    if (ret == 0 || ret >= 4096) return -1;
     size_t len = strlen(buf);
-    if (len != (size_t)ret) return -1; // EN: the resolution must be NUL-terminated exactly at ret | RU: разрешение обязано завершиться NUL ровно на ret
-    // EN: V1 policy: only local drive-letter paths (X:\ form). Single-backslash-rooted and
-    // EN: drive-relative inputs normalize to this form; anything else is rejected.
-    // RU: Политика V1: только локальные drive-letter пути (форма X:\). Входы с корнем из одного
-    // RU: обратного слэша и drive-relative нормализуются к этой форме; остальное отклоняется.
+    if (len != (size_t)ret) return -1;
     unsigned char c0 = (unsigned char)buf[0];
     if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z'))) return -1;
     if (buf[1] != ':' || buf[2] != '\\') return -1;
-    // EN: docs/ui.md section 7.1: the file APIs are ANSI entry points, so the path C opens must
-    // EN: be ASCII in v1 (kept on both platforms: the control path is a UI-supplied path and the
-    // EN: UI already requires ASCII user paths).
-    // RU: docs/ui.md раздел 7.1: файловые API - ANSI-точки входа, поэтому путь, который C
-    // RU: открывает, в v1 должен быть ASCII (сохранено на обеих платформах: путь control
-    // RU: приходит от UI, а UI уже требует ASCII для пользовательских путей).
     if (!gpulock_path_ascii(buf)) return -1;
-    if (len >= 4096) return -1; // EN: explicit capacity policy (redundant with len == ret < 4096) | RU: явная политика ёмкости (избыточно при len == ret < 4096)
-    // EN: V1 policy: the drive must be local. GetDriveTypeA is called only here, never in the
-    // EN: polling path; REMOVABLE/CDROM/RAMDISK are accepted beside FIXED.
-    // RU: Политика V1: диск должен быть локальным. GetDriveTypeA вызывается только здесь, никогда
-    // RU: в пути опроса; REMOVABLE/CDROM/RAMDISK принимаются наряду с FIXED.
+    if (len >= 4096) return -1;
     char drive[4] = {buf[0], ':', '\\', 0};
     UINT dtype = GetDriveTypeA(drive);
     if (dtype == DRIVE_REMOTE || dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR) return -1;
-    memcpy(control_path, buf, len + 1);
-    control_inited = 1;
+    memcpy(out, buf, len + 1);
     return 1;
 #else
-    // EN: POSIX branch: there is no drive-letter namespace and no I/O-free normalization API
-    // EN: (realpath() touches the filesystem and resolves symlinks), so the path is stored as
-    // EN: given; a relative path keeps the OS CWD semantics and is resolved at every poll open.
-    // EN: The ASCII rule (docs/ui.md section 7.1, kept in v1 for UI-supplied paths) and the
-    // EN: 4096-byte capacity policy apply as on Windows.
-    // RU: POSIX-ветка: namespace drive-букв нет, а API нормализации без I/O не существует
-    // RU: (realpath() трогает файловую систему и проходит symlinks), поэтому путь хранится как
-    // RU: есть; относительный путь сохраняет CWD-семантику ОС и разрешается при каждом открытии
-    // RU: в poll. ASCII-правило (docs/ui.md раздел 7.1, сохранено в v1 для путей от UI) и
-    // RU: политика ёмкости 4096 байт действуют как на Windows.
     if (!gpulock_path_ascii(path)) return -1;
     size_t len = strlen(path);
     if (len >= 4096) return -1;
-    memcpy(control_path, path, len + 1);
-    control_inited = 1;
+    memcpy(out, path, len + 1);
     return 1;
 #endif
 }
 
-int control_poll_cmd(int *out_power) {
+int control_init(const char *path) {
+    control_path[0] = 0;
+    control_inited = 0;
+    int rc = control_validate_local_path(path, control_path);
+    if (rc == 1) control_inited = 1;
+    else control_path[0] = 0;
+    return rc;
+}
+
+int control_targets_init(const char *path) {
+    targets_file_path[0] = 0;
+    targets_file_inited = 0;
+    int rc = control_validate_local_path(path, targets_file_path);
+    if (rc == 1) targets_file_inited = 1;
+    else targets_file_path[0] = 0;
+    return rc;
+}
+
+int control_targets_read(char **out_buf, size_t *out_len, size_t max_bytes,
+                         char *err, size_t err_cap) {
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    if (err && err_cap) err[0] = 0;
+    if (!targets_file_inited || !targets_file_path[0]) {
+        if (err && err_cap) snprintf(err, err_cap, "targets file not configured");
+        return -1;
+    }
+    if (max_bytes == 0 || max_bytes > CONTROL_TARGETS_MAX_BYTES)
+        max_bytes = CONTROL_TARGETS_MAX_BYTES;
+    const char *path = targets_file_path;
+#ifdef _WIN32
+    DWORD att = GetFileAttributesA(path);
+    if (att == INVALID_FILE_ATTRIBUTES || (att & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        if (err && err_cap) snprintf(err, err_cap, "targets file missing or invalid");
+        return -1;
+    }
+    HANDLE h = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                           NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err && err_cap) snprintf(err, err_cap, "cannot open targets file");
+        return -1;
+    }
+    FILE_ATTRIBUTE_TAG_INFO tag;
+    memset(&tag, 0, sizeof tag);
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof tag) ||
+        (tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) ||
+        GetFileType(h) != FILE_TYPE_DISK) {
+        CloseHandle(h);
+        if (err && err_cap) snprintf(err, err_cap, "targets file rejected by type check");
+        return -1;
+    }
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || (uint64_t)sz.QuadPart > (uint64_t)max_bytes) {
+        CloseHandle(h);
+        if (err && err_cap) snprintf(err, err_cap, "targets file empty or exceeds size limit");
+        return -1;
+    }
+    size_t want = (size_t)sz.QuadPart;
+    char *buf = malloc(want + 1);
+    if (!buf) {
+        CloseHandle(h);
+        if (err && err_cap) snprintf(err, err_cap, "out of memory");
+        return -1;
+    }
+    size_t got = 0;
+    while (got < want) {
+        DWORD rd = 0;
+        DWORD chunk = (want - got > 65536u) ? 65536u : (DWORD)(want - got);
+        if (!ReadFile(h, buf + got, chunk, &rd, NULL)) {
+            free(buf);
+            CloseHandle(h);
+            if (err && err_cap) snprintf(err, err_cap, "targets file read failed");
+            return -1;
+        }
+        if (rd == 0) break;
+        got += rd;
+    }
+    CloseHandle(h);
+    if (got != want) {
+        free(buf);
+        if (err && err_cap) snprintf(err, err_cap, "targets file truncated during read");
+        return -1;
+    }
+    buf[got] = 0;
+    if (out_buf) *out_buf = buf; else free(buf);
+    if (out_len) *out_len = got;
+    return 0;
+#else
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        if (err && err_cap) snprintf(err, err_cap, "cannot open targets file");
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        if (err && err_cap) snprintf(err, err_cap, "targets file rejected by type check");
+        return -1;
+    }
+    if (st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)max_bytes) {
+        close(fd);
+        if (err && err_cap) snprintf(err, err_cap, "targets file empty or exceeds size limit");
+        return -1;
+    }
+    size_t want = (size_t)st.st_size;
+    char *buf = malloc(want + 1);
+    if (!buf) {
+        close(fd);
+        if (err && err_cap) snprintf(err, err_cap, "out of memory");
+        return -1;
+    }
+    size_t got = 0;
+    while (got < want) {
+        ssize_t r = read(fd, buf + got, want - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            if (err && err_cap) snprintf(err, err_cap, "targets file read failed");
+            return -1;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got != want) {
+        free(buf);
+        if (err && err_cap) snprintf(err, err_cap, "targets file truncated during read");
+        return -1;
+    }
+    buf[got] = 0;
+    if (out_buf) *out_buf = buf; else free(buf);
+    if (out_len) *out_len = got;
+    return 0;
+#endif
+}
+
+int control_poll_ex(ControlCmd *out) {
+    if (out) memset(out, 0, sizeof *out);
     if (!control_inited) return CONTROL_CMD_NONE; // EN: never initialized, or the last init failed: no cmd | RU: не инициализирован, или последняя init не удалась: команды нет
     const char *path = control_path; // EN: the poll uses ONLY the saved normalized path | RU: poll использует ТОЛЬКО сохранённый нормализованный путь
     unsigned char buf[CONTROL_READ_MAX];
@@ -347,7 +493,14 @@ int control_poll_cmd(int *out_power) {
     if (r <= 0) return 0; // EN: error or empty file | RU: ошибка или пустой файл
     n = (size_t)r;
 #endif
-    return ctrl_parse_cmd(buf, n, size, out_power);
+    return ctrl_parse_ex(buf, n, size, out);
+}
+
+int control_poll_cmd(int *out_power) {
+    ControlCmd cmd;
+    int rc = control_poll_ex(&cmd);
+    if (rc == CONTROL_CMD_POWER && out_power) *out_power = cmd.power;
+    return rc;
 }
 
 int control_poll(void) {

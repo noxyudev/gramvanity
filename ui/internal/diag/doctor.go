@@ -151,13 +151,15 @@ func RunDoctor(ctx context.Context, appRoot, searchBin, verifierBin, version str
 		searchFound = true
 		add("search_binary", "ok", fmt.Sprintf("%s (%d bytes)", searchBin, fi.Size()))
 	} else {
-		add("search_binary", "fail", "missing search binary: "+searchBin)
+		addLoc("search_binary", "fail", "missing search binary: "+searchBin,
+			"doc_detail_search_missing", map[string]string{"path": searchBin})
 	}
 
 	// 3. Verifier binary (verify-go/w5addr)
 	if fi, err := os.Stat(verifierBin); err == nil && !fi.IsDir() {
 		if runtime.GOOS != "windows" && fi.Mode()&0o111 == 0 {
-			add("verifier_binary", "warn", "w5addr verifier is not executable: "+verifierBin)
+			addLoc("verifier_binary", "warn", "w5addr verifier is not executable: "+verifierBin,
+				"doc_detail_verifier_not_exec", map[string]string{"path": verifierBin})
 		} else {
 			add("verifier_binary", "ok", fmt.Sprintf("%s (%d bytes)", verifierBin, fi.Size()))
 		}
@@ -186,7 +188,8 @@ func RunDoctor(ctx context.Context, appRoot, searchBin, verifierBin, version str
 	// 5. Settings config validity
 	store := config.NewStore(appRoot)
 	if _, err := store.LoadSettings(); err != nil {
-		add("config_settings", "warn", "settings.json invalid: "+err.Error())
+		addLoc("config_settings", "warn", "settings.json invalid: "+err.Error(),
+			"doc_detail_settings_invalid", map[string]string{"err": err.Error()})
 	} else {
 		add("config_settings", "ok", store.SettingsPath())
 	}
@@ -237,7 +240,8 @@ func RunDoctor(ctx context.Context, appRoot, searchBin, verifierBin, version str
 				gotDevices = true
 			}
 		} else if envErr != nil {
-			add("env_probe", "warn", "probe-env unavailable, using list-devices fallback: "+envErr.Error())
+			addLoc("env_probe", "warn", "probe-env unavailable, using list-devices fallback: "+envErr.Error(),
+				"doc_detail_env_fallback", map[string]string{"err": envErr.Error()})
 		}
 
 		if !gotDevices {
@@ -249,7 +253,8 @@ func RunDoctor(ctx context.Context, appRoot, searchBin, verifierBin, version str
 		}
 
 		if listErr != nil {
-			add("compute_devices", "warn", "could not query compute devices: "+listErr.Error())
+			addLoc("compute_devices", "warn", "could not query compute devices: "+listErr.Error(),
+				"doc_detail_devices_error", map[string]string{"err": listErr.Error()})
 		} else if len(devList) == 0 {
 			addLoc("compute_devices", "warn", "no compute devices detected", "doc_detail_no_devices", nil)
 		} else {

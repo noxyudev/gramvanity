@@ -379,6 +379,8 @@ func (s *Server) registerRoutes(extra ExtraRoutesFunc) {
 	s.mux.HandleFunc("/api/v1/search/start", s.requireAuth(s.handleStart))
 	s.mux.HandleFunc("/api/v1/search/stop", s.requireAuth(s.handleStop))
 	s.mux.HandleFunc("/api/v1/search/power", s.requireAuth(s.handleSetPower))
+	s.mux.HandleFunc("/api/v1/search/priority", s.requireAuth(s.handleSetPriority))
+	s.mux.HandleFunc("/api/v1/search/targets", s.requireAuth(s.handleReloadTargets))
 	s.mux.HandleFunc("/api/v1/jobs", s.requireAuth(s.handleJobs))
 	s.mux.HandleFunc("/api/v1/jobs/checkpoint-info", s.requireAuth(s.handleCheckpointInfo))
 	s.mux.HandleFunc("/api/v1/jobs/resume", s.requireAuth(s.handleResume))
@@ -496,8 +498,8 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON: " + err.Error()})
 		return
 	}
-	if spec.OutDir != "" || spec.CheckpointPath != "" || spec.ResumeFile != "" {
-		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "custom out_dir, checkpoint_path, and resume_file are not allowed on /api/v1/search/start"})
+	if spec.OutDir != "" || spec.CheckpointPath != "" || spec.ResumeFile != "" || spec.TargetsFilePath != "" {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "custom out_dir, checkpoint_path, resume_file, and targets_file_path are not allowed on /api/v1/search/start"})
 		return
 	}
 	for i := range spec.Targets {
@@ -510,6 +512,7 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	spec.Lang = normalizeEngineLang(spec.Lang)
 	v, err := s.supervisor.Start(spec)
 	if err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "view": v})
@@ -550,6 +553,69 @@ func (s *Server) handleSetPower(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	WriteJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) handleSetPriority(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Priority string `json:"priority"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	if err := dec.Decode(&req); err != nil {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	if !search.IsValidPriority(req.Priority) {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid priority: %q", req.Priority)})
+		return
+	}
+	v, err := s.supervisor.SetPriority(req.Priority)
+	if err != nil {
+		WriteJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "view": v})
+		return
+	}
+	WriteJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) handleReloadTargets(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Targets   []search.TargetSpec `json:"targets"`
+		UITargets []search.TargetSpec `json:"ui_targets,omitempty"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err := dec.Decode(&req); err != nil {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	for i := range req.Targets {
+		if req.Targets[i].OutDir != "" {
+			WriteJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("target %d custom out_dir is not allowed on /api/v1/search/targets", i+1)})
+			return
+		}
+	}
+	for i := range req.UITargets {
+		if req.UITargets[i].OutDir != "" {
+			WriteJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("ui_target %d custom out_dir is not allowed on /api/v1/search/targets", i+1)})
+			return
+		}
+	}
+	if _, err := search.FormatLiveTargets(req.Targets); err != nil {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	v, seq, err := s.supervisor.ReloadTargets(req.Targets, req.UITargets)
+	if err != nil {
+		WriteJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "view": v})
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "seq": seq, "view": v})
 }
 
 // HasActiveClients reports whether at least one browser SSE stream is currently connected.
@@ -988,6 +1054,7 @@ func (s *Server) handlePatternInfo(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON: " + err.Error()})
 		return
 	}
+	spec.Lang = normalizeEngineLang(spec.Lang)
 	resp, err := s.client.PatternInfo(r.Context(), spec)
 	if err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})

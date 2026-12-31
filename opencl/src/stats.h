@@ -63,4 +63,8 @@ int all_targets_done(void);
 // RU: *active_out (необязательный) получает число таких целей.
 double expected_tries_remaining(int *active_out);
 
+// EN: Acquires a refcounted reference to the active TargetSnapshot under stat_lock.
+// RU: Захватывает ссылку со счётчиком на активный TargetSnapshot под stat_lock.
+TargetSnapshot *target_snap_acquire(void);
+
 #endif

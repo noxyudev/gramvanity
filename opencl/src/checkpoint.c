@@ -56,9 +56,9 @@ static int cb_ovf;
 // RU: неизменна во время поиска.
 static CheckpointTarget *snap_targets;
 static uint32_t snap_targets_cap;
-static char **snap_suf_ptrs, **snap_pre_ptrs;
+static char **snap_suf_ptrs, **snap_pre_ptrs, **snap_excl_ptrs;
 static uint64_t *snap_suf_hits, *snap_pre_hits;
-static size_t snap_suf_cap, snap_pre_cap;
+static size_t snap_suf_cap, snap_pre_cap, snap_excl_cap;
 
 void checkpoint_free(struct Checkpoint *in) {
     if (in->targets) {
@@ -66,8 +66,10 @@ void checkpoint_free(struct Checkpoint *in) {
             CheckpointTarget *ct = &in->targets[t];
             for (uint32_t k = 0; k < ct->n_suffix; k++) free(ct->suffix[k]);
             for (uint32_t k = 0; k < ct->n_prefix; k++) free(ct->prefix[k]);
+            for (uint32_t k = 0; k < ct->n_exclude; k++) free(ct->exclude[k]);
             free(ct->suffix);
             free(ct->prefix);
+            free(ct->exclude);
             free(ct->suf_hits);
             free(ct->pre_hits);
         }
@@ -228,6 +230,7 @@ static size_t serialize_need(const struct Checkpoint *cp) {
         need += qstr_need(t->name) + qstr_need(t->label) + qstr_need(t->out) + 768;
         for (uint32_t k = 0; k < t->n_suffix; k++) need += 2 * (qstr_need(t->suffix[k]) + 128);
         for (uint32_t k = 0; k < t->n_prefix; k++) need += 2 * (qstr_need(t->prefix[k]) + 128);
+        for (uint32_t k = 0; k < t->n_exclude; k++) need += qstr_need(t->exclude[k]) + 128;
     }
     return need;
 }
@@ -310,6 +313,11 @@ static size_t checkpoint_serialize(const struct Checkpoint *cp) {
                 put_u64("prefix_hits", t->pre_hits ? t->pre_hits[k] : 0, NULL);
             }
         }
+        if (t->n_exclude) {
+            cb_puts("\n", 1);
+            for (uint32_t k = 0; k < t->n_exclude; k++)
+                put_qline("exclude", t->exclude[k], NULL);
+        }
     }
     // EN: the checksum is the last significant line and covers every other line of the file, so a
     // EN: corruption or a hand edit anywhere is caught; the file uses LF endings only
@@ -328,7 +336,8 @@ static size_t checkpoint_serialize(const struct Checkpoint *cp) {
 // RU: заполняет *cp представлением живого состояния. Строки шаблонов указывают в таблицу целей;
 // RU: хиты, счётчики по шаблонам и счётчики сессии копируются под stat_lock. Всё хранилище
 // RU: переиспользуется, поэтому выделения происходят только при росте числа целей или шаблонов.
-static int capture_view(struct Checkpoint *cp) {
+static int capture_view(struct Checkpoint *cp, TargetSnapshot **out_snap) {
+    if (out_snap) *out_snap = NULL;
     memset(cp, 0, sizeof *cp);
     cp->mode = (uint32_t)opt.mode;
     cp->flags = (uint32_t)((opt.form == FORM_EQ ? 1u : 0u) |
@@ -336,11 +345,14 @@ static int capture_view(struct Checkpoint *cp) {
                            (opt.form == FORM_BOTH ? 4u : 0u));
     snprintf(cp->job_dir, sizeof cp->job_dir, "%s", job_dir);
     mutex_lock(&stat_lock);
-    int nt = n_targets;
-    size_t n_suf = 0, n_pre = 0;
+    TargetSnapshot *snap = target_snap_acquire_locked();
+    const Target *ts = snap ? snap->targets : targets;
+    int nt = snap ? snap->n_targets : n_targets;
+    size_t n_suf = 0, n_pre = 0, n_excl = 0;
     for (int i = 0; i < nt; i++) {
-        n_suf += (size_t)targets[i].n_suf;
-        n_pre += (size_t)targets[i].n_pre;
+        n_suf += (size_t)ts[i].n_suf;
+        n_pre += (size_t)ts[i].n_pre;
+        n_excl += (size_t)ts[i].n_excl;
     }
     if ((uint32_t)nt > snap_targets_cap) {
         CheckpointTarget *p = realloc(snap_targets, (size_t)nt * sizeof *p);
@@ -364,12 +376,18 @@ static int capture_view(struct Checkpoint *cp) {
         if (!pp || !ph) goto oom;
         snap_pre_cap = n_pre;
     }
+    if (n_excl > snap_excl_cap) {
+        char **pe = realloc(snap_excl_ptrs, n_excl * sizeof *pe);
+        if (!pe) goto oom;
+        snap_excl_ptrs = pe;
+        snap_excl_cap = n_excl;
+    }
     cp->done = (uint64_t)total_done;
     cp->unique_hits = (uint64_t)hits_found;
     cp->verified = (uint64_t)verified;
-    size_t soff = 0, poff = 0;
+    size_t soff = 0, poff = 0, eoff = 0;
     for (int i = 0; i < nt; i++) {
-        Target *t = &targets[i];
+        const Target *t = &ts[i];
         CheckpointTarget *ct = &snap_targets[i];
         memset(ct, 0, sizeof *ct);
         memcpy(ct->name, t->name, sizeof ct->name);
@@ -381,6 +399,7 @@ static int capture_view(struct Checkpoint *cp) {
         ct->hits = (uint64_t)t->hits;
         ct->n_suffix = (uint32_t)t->n_suf;
         ct->n_prefix = (uint32_t)t->n_pre;
+        ct->n_exclude = (uint32_t)t->n_excl;
         ct->suffix = snap_suf_ptrs + soff;
         ct->suf_hits = snap_suf_hits + soff;
         for (int k = 0; k < t->n_suf; k++) {
@@ -395,6 +414,10 @@ static int capture_view(struct Checkpoint *cp) {
             ct->pre_hits[k] = t->pre_hits[k];
         }
         poff += (size_t)t->n_pre;
+        ct->exclude = t->n_excl ? (snap_excl_ptrs + eoff) : NULL;
+        for (int k = 0; k < t->n_excl; k++)
+            ct->exclude[k] = (char *)t->excl[k].str;
+        eoff += (size_t)t->n_excl;
     }
     // EN: Snapshot det cursors inside stat_lock (closes F2 with the Windows console-close handler).
     // RU: Снимаем курсоры det внутри stat_lock (закрывает F2 с обработчиком закрытия консоли Windows).
@@ -406,10 +429,55 @@ static int capture_view(struct Checkpoint *cp) {
     cp->targets = snap_targets;
     cp->n_targets = (uint32_t)nt;
     memcpy(cp->key, det.key, 32);
+    if (out_snap) *out_snap = snap;
+    else target_snap_release(snap);
     return 0;
 oom:
     mutex_unlock(&stat_lock);
+    target_snap_release(snap);
     return -1;
+}
+
+void checkpoint_pregrow_for_snapshot(const TargetSnapshot *snap) {
+    if (!snap || snap->n_targets <= 0 || !det.enabled || !det.checkpoint_path[0]) return;
+    mutex_lock(&checkpoint_lock);
+    uint32_t nt = (uint32_t)snap->n_targets;
+    size_t n_suf = 0, n_pre = 0, n_excl = 0;
+    size_t need = 4096 + qstr_need(job_dir);
+    for (uint32_t i = 0; i < nt; i++) {
+        const Target *t = &snap->targets[i];
+        n_suf += (size_t)t->n_suf;
+        n_pre += (size_t)t->n_pre;
+        n_excl += (size_t)t->n_excl;
+        need += qstr_need(t->name) + qstr_need(t->label) + qstr_need(t->out_dir) + 768;
+        for (int k = 0; k < t->n_suf; k++) need += 2 * (qstr_need(t->suf[k].str) + 128);
+        for (int k = 0; k < t->n_pre; k++) need += 2 * (qstr_need(t->pre[k].str) + 128);
+        for (int k = 0; k < t->n_excl; k++) need += qstr_need(t->excl[k].str) + 128;
+    }
+    if (nt > snap_targets_cap) {
+        CheckpointTarget *p = realloc(snap_targets, (size_t)nt * sizeof *p);
+        if (p) { snap_targets = p; snap_targets_cap = nt; }
+    }
+    if (n_suf > snap_suf_cap) {
+        char **ps = realloc(snap_suf_ptrs, n_suf * sizeof *ps);
+        if (ps) snap_suf_ptrs = ps;
+        uint64_t *ph = realloc(snap_suf_hits, n_suf * sizeof *ph);
+        if (ph) snap_suf_hits = ph;
+        if (ps && ph) snap_suf_cap = n_suf;
+    }
+    if (n_pre > snap_pre_cap) {
+        char **pp = realloc(snap_pre_ptrs, n_pre * sizeof *pp);
+        if (pp) snap_pre_ptrs = pp;
+        uint64_t *ph = realloc(snap_pre_hits, n_pre * sizeof *ph);
+        if (ph) snap_pre_hits = ph;
+        if (pp && ph) snap_pre_cap = n_pre;
+    }
+    if (n_excl > snap_excl_cap) {
+        char **pe = realloc(snap_excl_ptrs, n_excl * sizeof *pe);
+        if (pe) { snap_excl_ptrs = pe; snap_excl_cap = n_excl; }
+    }
+    (void)checkpoint_reserve(need);
+    mutex_unlock(&checkpoint_lock);
 }
 
 int checkpoint_save(void) {
@@ -417,7 +485,8 @@ int checkpoint_save(void) {
     mutex_lock(&checkpoint_lock);
     int ok = -1;
     struct Checkpoint cp;
-    if (capture_view(&cp) == 0 && checkpoint_reserve(serialize_need(&cp)) == 0) {
+    TargetSnapshot *snap = NULL;
+    if (capture_view(&cp, &snap) == 0 && checkpoint_reserve(serialize_need(&cp)) == 0) {
         size_t len = checkpoint_serialize(&cp);
         if (len) {
             ok = write_file_atomic(det.checkpoint_path, checkpoint_buf, len);
@@ -445,6 +514,7 @@ int checkpoint_save(void) {
     }
     crypto_wipe(cp.key, sizeof cp.key);
     mutex_unlock(&checkpoint_lock);
+    target_snap_release(snap);
     return ok;
 }
 
@@ -475,8 +545,8 @@ typedef struct {
     char *name, *label, *out;
     uint32_t flags;
     uint64_t count, hits;
-    char **suffix, **prefix;
-    uint32_t n_suffix, n_prefix, cap_suffix, cap_prefix;
+    char **suffix, **prefix, **exclude;
+    uint32_t n_suffix, n_prefix, n_exclude, cap_suffix, cap_prefix, cap_exclude;
     uint64_t *suf_hits, *pre_hits;
     uint32_t n_suf_hits, n_pre_hits, cap_suf_hits, cap_pre_hits;
     // EN: which scalar keys were seen in this target (duplicates are errors)
@@ -686,8 +756,10 @@ static char *dup_str(const char *s, size_t n) {
 static void tb_free(TargetBuild *tb) {
     for (uint32_t k = 0; k < tb->n_suffix; k++) free(tb->suffix[k]);
     for (uint32_t k = 0; k < tb->n_prefix; k++) free(tb->prefix[k]);
+    for (uint32_t k = 0; k < tb->n_exclude; k++) free(tb->exclude[k]);
     free(tb->suffix);
     free(tb->prefix);
+    free(tb->exclude);
     free(tb->suf_hits);
     free(tb->pre_hits);
     free(tb->name);
@@ -736,6 +808,10 @@ static int flush_target(PState *ps, uint32_t lineno, char *err, size_t errn) {
     ct->n_prefix = tb->n_prefix;
     tb->prefix = NULL;
     tb->n_prefix = tb->cap_prefix = 0;
+    ct->exclude = tb->exclude;
+    ct->n_exclude = tb->n_exclude;
+    tb->exclude = NULL;
+    tb->n_exclude = tb->cap_exclude = 0;
     if (ct->n_suffix) {
         ct->suf_hits = calloc(ct->n_suffix, sizeof *ct->suf_hits);
         if (!ct->suf_hits) return perr(err, errn, "out of memory", "не хватает памяти");
@@ -876,7 +952,8 @@ static int apply_key(PState *ps, const char *key, const char *val, size_t vlen, 
         }
         static const char *const target_keys[] = {"name", "label", "out", "count", "hits",
                                                   "ignore_case", "match", "all_patterns",
-                                                  "suffix", "suffix_hits", "prefix", "prefix_hits"};
+                                                  "suffix", "suffix_hits", "prefix", "prefix_hits",
+                                                  "exclude"};
         for (size_t i = 0; i < sizeof target_keys / sizeof target_keys[0]; i++)
             if (!strcmp(key, target_keys[i]))
                 return perr(err, errn, "line %u: key \"%s\" must be inside a [target] section",
@@ -995,6 +1072,24 @@ static int apply_key(PState *ps, const char *key, const char *val, size_t vlen, 
         if (!arr[n]) return perr(err, errn, "out of memory", "не хватает памяти");
         if (is_pre) tb->n_prefix = n + 1;
         else tb->n_suffix = n + 1;
+        return 0;
+    }
+    if (!strcmp(key, "exclude")) {
+        if (vlen == 0)
+            return perr(err, errn, "line %u: empty exclude pair", "строка %u: пустая пара exclude", lineno);
+        if (vlen > 259)
+            return perr(err, errn, "line %u: exclude pair is longer than 259 bytes",
+                        "строка %u: пара exclude длиннее 259 байт", lineno);
+        if (tb->n_exclude == tb->cap_exclude) {
+            uint32_t nc = tb->cap_exclude ? tb->cap_exclude * 2 : 8;
+            char **na = realloc(tb->exclude, (size_t)nc * sizeof *na);
+            if (!na) return perr(err, errn, "out of memory", "не хватает памяти");
+            tb->exclude = na;
+            tb->cap_exclude = nc;
+        }
+        tb->exclude[tb->n_exclude] = dup_str(val, vlen);
+        if (!tb->exclude[tb->n_exclude]) return perr(err, errn, "out of memory", "не хватает памяти");
+        tb->n_exclude++;
         return 0;
     }
     if (!strcmp(key, "suffix_hits") || !strcmp(key, "prefix_hits")) {
@@ -1360,6 +1455,9 @@ void resume_apply_target_overrides(struct Checkpoint *in) {
             if (g_suffix.n && !strlist_matches_checkpoint(&g_suffix, ct->suffix, ct->n_suffix))
                 die(tr("--resume: --suffix conflicts with checkpoint target \"%s\"",
                        "--resume: --suffix конфликтует с целью checkpoint \"%s\""), ct->name);
+            if (g_exclude.n && !strlist_matches_checkpoint(&g_exclude, ct->exclude, ct->n_exclude))
+                die(tr("--resume: --exclude conflicts with checkpoint target \"%s\"",
+                       "--resume: --exclude конфликтует с целью checkpoint \"%s\""), ct->name);
         }
     uint8_t *used = calloc((size_t)in->n_targets, 1);
     if (!used) die(tr("out of memory", "не хватает памяти"));
@@ -1404,6 +1502,12 @@ void resume_apply_target_overrides(struct Checkpoint *in) {
                 die(tr("--resume: --suffix conflicts with checkpoint target \"%s\"",
                        "--resume: --suffix конфликтует с целью checkpoint \"%s\""), ct->name);
         }
+        if (t->has_exclude || g_exclude.n) {
+            const StrList *l = t->has_exclude ? &t->exclude : &g_exclude;
+            if (!strlist_matches_checkpoint(l, ct->exclude, ct->n_exclude))
+                die(tr("--resume: --exclude conflicts with checkpoint target \"%s\"",
+                       "--resume: --exclude конфликтует с целью checkpoint \"%s\""), ct->name);
+        }
         if (t->ignore_case_given && ((ct->flags & 1) != 0) != !!t->ignore_case)
             die(tr("--resume: --ignore-case conflicts with checkpoint target \"%s\"",
                    "--resume: --ignore-case конфликтует с целью checkpoint \"%s\""), ct->name);
@@ -1440,12 +1544,17 @@ void targets_from_checkpoint(struct Checkpoint *in) {
         t->all_patterns = (ct->flags & 8) != 0;
         t->out_given = 1;
         snprintf(t->out_dir, sizeof t->out_dir, "%s", ct->out[0] ? ct->out : job_dir);
-        t->has_suffix = ct->n_suffix != 0;
-        t->has_prefix = ct->n_prefix != 0;
+        // EN: Unconditionally mark own lists present so resumed checkpoint targets never inherit CLI globals.
+        // RU: Безусловно помечаем собственные списки, чтобы цели из checkpoint не наследовали глобалы CLI.
+        t->has_suffix = 1;
+        t->has_prefix = 1;
+        t->has_exclude = 1;
         for (uint32_t j = 0; j < ct->n_suffix; j++)
             strlist_add(&t->suffix, ct->suffix[j], strlen(ct->suffix[j]));
         for (uint32_t j = 0; j < ct->n_prefix; j++)
             strlist_add(&t->prefix, ct->prefix[j], strlen(ct->prefix[j]));
+        for (uint32_t j = 0; j < ct->n_exclude; j++)
+            strlist_add(&t->exclude, ct->exclude[j], strlen(ct->exclude[j]));
         target_compile(t);
         t->hits = (int)ct->hits;
         if (ct->suf_hits) memcpy(t->suf_hits, ct->suf_hits, (size_t)ct->n_suffix * sizeof *t->suf_hits);
@@ -1479,11 +1588,13 @@ static int cp_target_same(const CheckpointTarget *a, const CheckpointTarget *b) 
     if (strcmp(a->name, b->name)) return 0;
     if ((a->flags ^ b->flags) & (1u | 4u | 8u)) return 0; // EN: ignore-case, match, all-patterns
                                                           // RU: ignore-case, match, all-patterns
-    if (a->n_suffix != b->n_suffix || a->n_prefix != b->n_prefix) return 0;
+    if (a->n_suffix != b->n_suffix || a->n_prefix != b->n_prefix || a->n_exclude != b->n_exclude) return 0;
     for (uint32_t k = 0; k < a->n_suffix; k++)
         if (strcmp(a->suffix[k], b->suffix[k])) return 0;
     for (uint32_t k = 0; k < a->n_prefix; k++)
         if (strcmp(a->prefix[k], b->prefix[k])) return 0;
+    for (uint32_t k = 0; k < a->n_exclude; k++)
+        if (strcmp(a->exclude[k], b->exclude[k])) return 0;
     return 1;
 }
 
@@ -1501,7 +1612,7 @@ static char *cp_dup(const char *s) {
 static int cp_target_copy(CheckpointTarget *dst, const CheckpointTarget *src, char *err, size_t errn) {
     *dst = *src;
     dst->out[0] = 0;
-    dst->suffix = dst->prefix = NULL;
+    dst->suffix = dst->prefix = dst->exclude = NULL;
     dst->suf_hits = dst->pre_hits = NULL;
     if (src->n_suffix) {
         dst->suffix = calloc(src->n_suffix, sizeof *dst->suffix);
@@ -1521,6 +1632,13 @@ static int cp_target_copy(CheckpointTarget *dst, const CheckpointTarget *src, ch
             dst->pre_hits[k] = src->pre_hits ? src->pre_hits[k] : 0;
         }
     }
+    if (src->n_exclude) {
+        dst->exclude = calloc(src->n_exclude, sizeof *dst->exclude);
+        if (!dst->exclude) goto oom;
+        for (uint32_t k = 0; k < src->n_exclude; k++) {
+            if (!(dst->exclude[k] = cp_dup(src->exclude[k]))) goto oom;
+        }
+    }
     return 0;
 oom:
     // EN: the caller has not appended *dst yet, so free the partial copy here (calloc keeps the
@@ -1531,10 +1649,13 @@ oom:
         for (uint32_t k = 0; k < src->n_suffix; k++) free(dst->suffix[k]);
     if (dst->prefix)
         for (uint32_t k = 0; k < src->n_prefix; k++) free(dst->prefix[k]);
+    if (dst->exclude)
+        for (uint32_t k = 0; k < src->n_exclude; k++) free(dst->exclude[k]);
     free(dst->suffix);
     free(dst->suf_hits);
     free(dst->prefix);
     free(dst->pre_hits);
+    free(dst->exclude);
     snprintf(err, errn, "%s", tr("out of memory", "не хватает памяти"));
     return -1;
 }

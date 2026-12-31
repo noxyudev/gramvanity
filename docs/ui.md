@@ -551,6 +551,10 @@ contains the phrase, the search key, the signing key or any private key.
 
   "expected_phrases": 26000000,
   "chance": 0.37,
+  "priority": "normal",
+  "targets_gen": 0,
+  "reload_seq": 0,
+  "reload_error": "",
 
   "targets": [
     {
@@ -618,6 +622,9 @@ Field rules:
   greater than `hits`: the current code increments `verified` after a successful check even when
   writing the hit file fails, while `hits` (and target counts) only advance when a file was saved.
   This is the existing counter semantics, preserved on purpose.
+- `priority` is the currently active OS process priority (`below`, `normal`, `above`, `high`).
+- `targets_gen` and `reload_seq` (unsigned integers) plus `reload_error` (empty on success)
+  report live target hot-reload state when `--targets-file` is active.
 - `rate` is measured over a rolling window of about 30 seconds (or since the start of the run if it
   is younger), using the same phrase counter as the CLI progress line. It may be `0` until the first
   window is available. `expected_phrases` is `expected_tries_remaining()` for the targets that are
@@ -729,7 +736,9 @@ takes the OS GPU lock and writes a `<job>/run.lock` diagnostic snapshot.
 |---|---|---|
 | `--status PATH` | off | Write `status.json` v1 to this explicit path. There is no default path. Valid only for a normal deterministic search (including `--resume`); rejected with `--bench`, `--dump`, `--random`, `--list-devices` and CPU-only utility modes. |
 | `--status-interval MS` | 2000 | Status write period, integer 100..3600000; rejected without `--status`. |
-| `--control PATH` | off | Poll this file at the start of each loop iteration; explicit path only. C only reads it and never creates it. Same mode restrictions as `--status`. The path must normalize (GetFullPathNameA) to a local drive-letter path on a local drive; UNC/device-namespace paths and mapped-remote drives are rejected fail-closed at init. Local paths outside the job folder remain allowed. |
+| `--control PATH` | off | Poll this file at the start of each loop iteration; explicit path only. Supports `stop`, `power <1..100>`, `priority <below\|normal\|above\|high>`, and `reload <seq>`. C only reads it and never creates it. Same mode restrictions as `--status`. The path must normalize (GetFullPathNameA) to a local drive-letter path on a local drive; UNC/device-namespace paths and mapped-remote drives are rejected fail-closed at init. Local paths outside the job folder remain allowed. |
+| `--targets-file PATH` | off | Pre-registered local ASCII file (`gramvanity-targets` v1 text format) read on `reload <seq>` over `--control` for zero-downtime target hot-reload without restarting compute workers; requires `--control` and uses the same V1 fail-closed path policy. |
+| `--priority LEVEL` | `normal` | OS process scheduling priority (`below`, `normal`, `above`, `high`; never `realtime`). Can also be changed live via `priority <level>` over `--control` (`POST /api/v1/search/priority`). |
 | `--run-lock` | accepted no-op | Kept for CLI compatibility. It neither enables nor disables the OS GPU lock or the best-effort `<job>/run.lock` snapshot. |
 | `--pattern-info` | off | Print the CPU-only target estimate as JSON and exit; no GPU, no job folder, no checkpoint, no `run.lock`, no GPU lock. |
 | `--json` | off | JSON output for `--list-devices`, `--checkpoint-info`, `--reveal` and `--derive`; usage error with other modes. `--pattern-info` always emits JSON and treats `--json` as a no-op. |
@@ -931,13 +940,20 @@ JSON `phrase` is a secret: it is returned only for an explicit reveal action, wi
 never logged, never stored in browser storage, and never placed in a URL. Activation uses stdin, not
 argv (see section 6).
 
-## 5. Stop protocol
+## 5. Control and stop protocol
 
-1. The UI writes `stop` (one word, case-insensitive, at most 64 bytes) to the control file. The UI
-   does not create the job folder or the control file before C creates the folder. It writes `stop`
-   only after the folder exists; an early stop request is kept in UI memory and written once the
-   folder appears, or dropped if the process exits first. The write is atomic (temporary file plus
-   replace) and ends with a newline.
+1. The UI writes one short command (at most 64 bytes, case-insensitive, ending with a newline) to
+   the control file using atomic temporary-file replacement:
+   - `stop` — graceful save-and-stop;
+   - `power <1..100>` — adjust GPU/CPU duty cycle live;
+   - `priority below|normal|above|high` — adjust OS process priority live (`realtime` is rejected);
+   - `reload <uint64_seq>` (where `<seq> >= 1`) — hot-reload the target table from the
+     pre-registered `--targets-file` path without restarting GPU kernels (reports result in
+     `status.json` `targets_gen`, `reload_seq`, and `reload_error`; invalid payloads are rejected
+     non-fatally while keeping the previous target set active).
+   The UI does not create the job folder or the control file before C creates the folder. It writes
+   `stop` only after the folder exists; an early stop request is kept in UI memory and written once
+   the folder appears, or dropped if the process exits first.
 2. C checks the file at the start of each search-loop iteration (about 4 times per second) with a
    `stat` and a read of at most 64 bytes. An absent file means no stop. A partial or unknown token is
    ignored and re-read on the next iteration.

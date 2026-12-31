@@ -5030,5 +5030,367 @@ int selftest_det(void) {
     }
 
     printf("PR 3.1 hwprobe self-test %s: %d failure(s)\n", (fails - pr31_before) ? "FAILED" : "passed", fails - pr31_before);
+
+    // EN: Phase 3 self-test: OS process priority, extended control commands, and zero-downtime
+    // EN: refcounted TargetSnapshot hot-reload (Variant B).
+    // RU: Self-test Phase 3: приоритет процесса ОС, расширенные команды control и горячая
+    // RU: перезагрузка целей через TargetSnapshot со счётчиком ссылок (Вариант B).
+    int p3_before = fails;
+    {
+        // 1. Priority parsing & names + safe normal priority set
+        tcheck(platform_parse_priority("below") == PRIO_BELOW &&
+               platform_parse_priority("NORMAL") == PRIO_NORMAL &&
+               platform_parse_priority("Above") == PRIO_ABOVE &&
+               platform_parse_priority("high") == PRIO_HIGH &&
+               platform_parse_priority("realtime") == -1 &&
+               platform_parse_priority("") == -1,
+               "priority: parses below/normal/above/high and rejects realtime/invalid");
+        tcheck(!strcmp(platform_priority_name(PRIO_BELOW), "below") &&
+               !strcmp(platform_priority_name(PRIO_NORMAL), "normal") &&
+               !strcmp(platform_priority_name(PRIO_ABOVE), "above") &&
+               !strcmp(platform_priority_name(PRIO_HIGH), "high"),
+               "priority: canonical names match");
+        tcheck(platform_set_process_priority(PRIO_NORMAL) == 0,
+               "priority: setting normal process priority succeeds");
+
+        // 2. Extended control_poll_ex: priority and reload commands
+        char cdir[4096], cfile[4096], tfile[4096], ckfile[4096];
+        snprintf(cdir, sizeof cdir, "%s%cresults%cjob-selftest%cp3-test-%d",
+                 root_dir, PATH_SEP, PATH_SEP, PATH_SEP, process_id());
+        mkdir_p(cdir);
+        snprintf(cfile, sizeof cfile, "%s%ccontrol.txt", cdir, PATH_SEP);
+        snprintf(tfile, sizeof tfile, "%s%clive_targets.txt", cdir, PATH_SEP);
+        snprintf(ckfile, sizeof ckfile, "%s%cjob.checkpoint", cdir, PATH_SEP);
+
+        tcheck(control_init(cfile) == 1, "control_ex: control_init accepts local path");
+        tcheck(control_targets_init(tfile) == 1, "control_ex: control_targets_init accepts local path");
+        tcheck(control_targets_init("") == 0, "control_ex: empty targets path resets to uninitialized");
+#ifdef _WIN32
+        tcheck(control_targets_init("\\\\server\\share\\t.txt") == -1,
+               "control_ex: UNC targets path rejected fail-closed");
+#endif
+        tcheck(control_targets_init(tfile) == 1, "control_ex: control_targets_init re-initialized");
+
+        ControlCmd cmd = {0};
+        FILE *cf = fopen(cfile, "wb");
+        if (cf) { fputs("priority above\n", cf); fclose(cf); }
+        tcheck(control_poll_ex(&cmd) == CONTROL_CMD_PRIORITY && cmd.priority == PRIO_ABOVE,
+               "control_ex: parses 'priority above'");
+
+        cf = fopen(cfile, "wb");
+        if (cf) { fputs("PRIORITY realtime\n", cf); fclose(cf); }
+        tcheck(control_poll_ex(&cmd) == CONTROL_CMD_NONE,
+               "control_ex: rejects 'priority realtime'");
+
+        cf = fopen(cfile, "wb");
+        if (cf) { fputs("reload 42\n", cf); fclose(cf); }
+        tcheck(control_poll_ex(&cmd) == CONTROL_CMD_RELOAD_TARGETS && cmd.reload_seq == 42,
+               "control_ex: parses 'reload 42'");
+
+        cf = fopen(cfile, "wb");
+        if (cf) { fputs("reload 0\n", cf); fclose(cf); }
+        tcheck(control_poll_ex(&cmd) == CONTROL_CMD_NONE,
+               "control_ex: rejects 'reload 0'");
+
+        cf = fopen(cfile, "wb");
+        if (cf) { fputs("reload 9999999999999999999999999\n", cf); fclose(cf); }
+        tcheck(control_poll_ex(&cmd) == CONTROL_CMD_NONE,
+               "control_ex: rejects overflowing reload seq");
+
+        // 3. Non-fatal live targets file parser: valid and invalid payloads
+        const char *good_t1 =
+            "format = gramvanity-targets\n"
+            "version = 1\n"
+            "\n"
+            "[target]\n"
+            "label = Alpha\n"
+            "suffix = AAAA\n"
+            "count = 5\n"
+            "\n"
+            "[target]\n"
+            "label = Gamma\n"
+            "suffix = GGGG\n"
+            "count = 2\n";
+        FILE *tf = fopen(tfile, "wb");
+        if (tf) { fputs(good_t1, tf); fclose(tf); }
+        char *rbuf = NULL;
+        size_t rlen = 0;
+        char rerr[256] = "";
+        tcheck(control_targets_read(&rbuf, &rlen, CONTROL_TARGETS_MAX_BYTES, rerr, sizeof rerr) == 0 &&
+               rbuf != NULL && rlen == strlen(good_t1),
+               "live_targets: control_targets_read reads valid file");
+        TargetSnapshot *snap1 = NULL;
+        tcheck(targets_parse_live_text(rbuf, rlen, cdir, &snap1, rerr, sizeof rerr) == 0 &&
+               snap1 != NULL && snap1->n_targets == 2 &&
+               !strcmp(snap1->targets[0].label, "Alpha") &&
+               !strcmp(snap1->targets[1].label, "Gamma"),
+               "live_targets: parses valid 2-target file");
+        free(rbuf);
+
+        // Invalid payloads must fail cleanly (non-fatal) with error messages
+        TargetSnapshot *bad_snap = NULL;
+        const char *bad_hdr = "[target]\nsuffix = AAAA\n";
+        tcheck(targets_parse_live_text(bad_hdr, strlen(bad_hdr), cdir, &bad_snap, rerr, sizeof rerr) != 0 &&
+               bad_snap == NULL && rerr[0] != 0,
+               "live_targets: rejects missing format/version header non-fatally");
+        const char *bad_pre =
+            "format = gramvanity-targets\nversion = 1\n[target]\nlabel = Bad\nprefix = ZZZZ\n";
+        tcheck(targets_parse_live_text(bad_pre, strlen(bad_pre), cdir, &bad_snap, rerr, sizeof rerr) != 0 &&
+               bad_snap == NULL,
+               "live_targets: rejects impossible non-ABCD prefix non-fatally");
+        const char *bad_rng =
+            "format = gramvanity-targets\nversion = 1\n[target]\nlabel = Bad\nsuffix = [z-a]\n";
+        tcheck(targets_parse_live_text(bad_rng, strlen(bad_rng), cdir, &bad_snap, rerr, sizeof rerr) != 0 &&
+               bad_snap == NULL,
+               "live_targets: rejects inverted character range non-fatally");
+        const char *bad_empty =
+            "format = gramvanity-targets\nversion = 1\n";
+        tcheck(targets_parse_live_text(bad_empty, strlen(bad_empty), cdir, &bad_snap, rerr, sizeof rerr) != 0 &&
+               bad_snap == NULL,
+               "live_targets: rejects empty target list non-fatally");
+
+        // 4. Zero-downtime refcounted swap, hit-count preservation, concurrent ref safety & propagation
+        if (snap1) {
+            snap1->targets[0].hits = 3;
+            snap1->targets[0].suf_hits[0] = 3;
+            mutex_lock(&stat_lock);
+            TargetSnapshot *prev0 = target_snap_swap_locked(snap1, 1);
+            mutex_unlock(&stat_lock);
+            target_snap_release(prev0);
+
+            // Simulate an in-flight worker batch + hit holding snap1 while reload swaps in snap2
+            TargetSnapshot *held = target_snap_acquire();
+            tcheck(held == snap1 && held->refcount == 2,
+                   "live_targets: in-flight acquire increments refcount to 2");
+
+            const char *good_t2 =
+                "format = gramvanity-targets\n"
+                "version = 1\n"
+                "[target]\n"
+                "label = Alpha\n"
+                "suffix = AAAA\n"
+                "count = 10\n"
+                "[target]\n"
+                "label = Beta\n"
+                "suffix = BBBB\n"
+                "count = 1\n";
+            TargetSnapshot *snap2 = NULL;
+            tcheck(targets_parse_live_text(good_t2, strlen(good_t2), cdir, &snap2, rerr, sizeof rerr) == 0 &&
+                   snap2 != NULL && snap2->n_targets == 2,
+                   "live_targets: parses reload generation 5");
+
+            if (snap2) {
+                mutex_lock(&stat_lock);
+                TargetSnapshot *old1 = target_snap_swap_locked(snap2, 5);
+                mutex_unlock(&stat_lock);
+                target_snap_release(old1); // engine drops its ref; held still keeps snap1 alive!
+
+                char addrA[49] = "UQA00000000000000000000000000000000000000000AAAA";
+                char addrB[49] = "UQA00000000000000000000000000000000000000000BBBB";
+                char addrG[49] = "UQA00000000000000000000000000000000000000000GGGG";
+
+                tcheck(targets_snap_match_all(held, addrG, NULL) == 1,
+                       "live_targets: held old snapshot still matches dropped target safely");
+                tcheck(targets_snap_match_all(snap2, addrG, NULL) == 0 &&
+                       targets_snap_match_all(snap2, addrB, NULL) == 1 &&
+                       targets_snap_match_all(snap2, addrA, NULL) == 1,
+                       "live_targets: active snapshot matches new set and drops removed target");
+                tcheck(snap2->gen == 5 && snap2->targets[0].hits == 3 && snap2->targets[0].suf_hits[0] == 3 &&
+                       snap2->targets[0].count == 10 && snap2->targets[1].hits == 0,
+                       "live_targets: swap preserves unchanged target hits and applies updated count");
+
+                // Concurrent hit on held snap1 propagates to active snap2
+                mutex_lock(&stat_lock);
+                targets_propagate_hit_locked(held, 0, 0, 1, addrA, addrA, addrA);
+                mutex_unlock(&stat_lock);
+                tcheck(snap2->targets[0].hits == 4 && snap2->targets[0].suf_hits[0] == 4,
+                       "live_targets: concurrent hit on old snapshot propagates to active snapshot");
+
+                // Oversized target label (> MAX_TARGET_LABEL - 1 bytes) must fail non-fatally (no die())
+                char big_lbl[256];
+                memset(big_lbl, 'A', 200);
+                big_lbl[200] = 0;
+                char bad_lbl_txt[512];
+                snprintf(bad_lbl_txt, sizeof bad_lbl_txt,
+                         "format = gramvanity-targets\nversion = 1\n[target]\nlabel = %s\nsuffix = AAAA\n", big_lbl);
+                TargetSnapshot *bad_lbl_snap = NULL;
+                tcheck(targets_parse_live_text(bad_lbl_txt, strlen(bad_lbl_txt), cdir, &bad_lbl_snap, rerr, sizeof rerr) != 0 &&
+                       bad_lbl_snap == NULL,
+                       "live_targets: oversized label rejected non-fatally");
+
+                // Unsafe live out path (UNC / traversal) rejected non-fatally
+                const char *bad_out_txt = "format = gramvanity-targets\nversion = 1\n[target]\nsuffix = AAAA\nout = \\\\server\\share\n";
+                TargetSnapshot *bad_out_snap = NULL;
+                tcheck(targets_parse_live_text(bad_out_txt, strlen(bad_out_txt), cdir, &bad_out_snap, rerr, sizeof rerr) != 0 &&
+                       bad_out_snap == NULL,
+                       "live_targets: UNC out path rejected non-fatally");
+
+                // all_targets_done() flips 0 -> 1 and 1 -> 0 across live hot-reload
+                const char *done_txt = "format = gramvanity-targets\nversion = 1\n[target]\nlabel = Alpha\nsuffix = AAAA\ncount = 4\n";
+                TargetSnapshot *snap3 = NULL;
+                tcheck(targets_parse_live_text(done_txt, strlen(done_txt), cdir, &snap3, rerr, sizeof rerr) == 0 && snap3 != NULL,
+                       "live_targets: parse snap3 with count=4 matching existing hits=4");
+                if (snap3) {
+                    mutex_lock(&stat_lock);
+                    TargetSnapshot *old2 = target_snap_swap_locked(snap3, 3);
+                    mutex_unlock(&stat_lock);
+                    target_snap_release(old2);
+                    tcheck(all_targets_done() == 1, "live_targets: all_targets_done() flips 0->1 when reloaded count reached");
+
+                    const char *more_txt = "format = gramvanity-targets\nversion = 1\n[target]\nlabel = Alpha\nsuffix = AAAA\ncount = 10\n[target]\nlabel = Beta\nsuffix = BBBB\ncount = 2\n";
+                    TargetSnapshot *snap4 = NULL;
+                    tcheck(targets_parse_live_text(more_txt, strlen(more_txt), cdir, &snap4, rerr, sizeof rerr) == 0 && snap4 != NULL,
+                           "live_targets: parse snap4 restoring unfinished targets");
+                    if (snap4) {
+                        mutex_lock(&stat_lock);
+                        TargetSnapshot *old3 = target_snap_swap_locked(snap4, 4);
+                        mutex_unlock(&stat_lock);
+                        target_snap_release(old3);
+                        tcheck(all_targets_done() == 0 && snap4->targets[0].hits == 4 && snap4->targets[1].hits == 0,
+                               "live_targets: all_targets_done() flips 1->0 and preserves Alpha=4 without corrupting Beta");
+                    }
+                }
+
+                // Checkpoint save + load roundtrip reflects reloaded targets
+                opt.mode = TG;
+                opt.form = FORM_UQ;
+                opt.testnet = 0;
+                det.enabled = 1;
+                snprintf(det.checkpoint_path, sizeof det.checkpoint_path, "%s", ckfile);
+                snprintf(job_dir, sizeof job_dir, "%s", cdir);
+                memset(det.key, 0x5A, 32);
+                tcheck(checkpoint_save() == 0, "live_targets: checkpoint_save succeeds after hot-reload");
+                struct Checkpoint ckin = {0};
+                tcheck(checkpoint_load(ckfile, &ckin, rerr, sizeof rerr) == 0 &&
+                       ckin.n_targets == 2 &&
+                       !strcmp(ckin.targets[0].label, "Alpha") && ckin.targets[0].hits == 4 &&
+                       ckin.targets[0].count == 10 &&
+                       !strcmp(ckin.targets[1].label, "Beta") && !strcmp(ckin.targets[1].suffix[0], "BBBB"),
+                       "live_targets: checkpoint roundtrip preserves hot-reloaded targets and hits");
+                checkpoint_free(&ckin);
+            }
+            target_snap_release(held);
+        }
+
+        // 5. Per-target --exclude pre:suf pairs (AND Any-of selective pair muting)
+        {
+            const char *excl_txt =
+                "format = gramvanity-targets\n"
+                "version = 1\n"
+                "[target]\n"
+                "label = ExclTest\n"
+                "prefix = A,B\n"
+                "suffix = XX,YY\n"
+                "match = and\n"
+                "exclude = B:YY\n"
+                "count = 1\n";
+            TargetSnapshot *esnap = NULL;
+            tcheck(targets_parse_live_text(excl_txt, strlen(excl_txt), cdir, &esnap, rerr, sizeof rerr) == 0 &&
+                   esnap != NULL && esnap->n_targets == 1 && esnap->targets[0].n_excl == 1,
+                   "exclude: live parser accepts valid exclude pair");
+            if (esnap) {
+                char a_ax[49] = "UQA0000000000000000000000000000000000000000000XX";
+                char a_ay[49] = "UQA0000000000000000000000000000000000000000000YY";
+                char a_bx[49] = "UQB0000000000000000000000000000000000000000000XX";
+                char a_by[49] = "UQB0000000000000000000000000000000000000000000YY";
+                uint8_t m = 0;
+                tcheck(target_matches(&esnap->targets[0], a_ax) == 1 &&
+                       target_matches(&esnap->targets[0], a_ay) == 1 &&
+                       target_matches(&esnap->targets[0], a_bx) == 1 &&
+                       target_matches(&esnap->targets[0], a_by) == 0,
+                       "exclude: target_matches accepts 3 active pairs and rejects excluded B:YY");
+                tcheck(targets_snap_match_all(esnap, a_ax, &m) == 1 && m == 1 &&
+                       targets_snap_match_all(esnap, a_ay, &m) == 1 && m == 1 &&
+                       targets_snap_match_all(esnap, a_bx, &m) == 1 && m == 1,
+                       "exclude: fast NFA matcher accepts all 3 active pairs");
+                m = 0;
+                tcheck(targets_snap_match_all(esnap, a_by, &m) == 0 && m == 0,
+                       "exclude: fast NFA matcher rejects excluded B:YY");
+
+                double p_got = target_probability_ex(&esnap->targets[0], 0);
+                double p_want = 3.0 * (1.0 / 4.0) * (1.0 / (64.0 * 64.0));
+                tcheck(fabs(p_got - p_want) < 1e-12,
+                       "exclude: single-form probability subtracts excluded pair accurately");
+                double p_both_got = target_probability_ex(&esnap->targets[0], 1);
+                tcheck(p_both_got > p_got * 1.9 && p_both_got <= p_got * 2.0 + 1e-12,
+                       "exclude: FORM_BOTH probability accounts for excluded pair");
+
+                // Swap in and verify checkpoint save + load roundtrip preserves exclude
+                mutex_lock(&stat_lock);
+                TargetSnapshot *old_e = target_snap_swap_locked(esnap, 6);
+                mutex_unlock(&stat_lock);
+                target_snap_release(old_e);
+
+                tcheck(checkpoint_save() == 0, "exclude: checkpoint_save writes exclude lines");
+                struct Checkpoint cke = {0};
+                tcheck(checkpoint_load(ckfile, &cke, rerr, sizeof rerr) == 0 &&
+                       cke.n_targets == 1 && cke.targets[0].n_exclude == 1 &&
+                       !strcmp(cke.targets[0].exclude[0], "B:YY"),
+                       "exclude: checkpoint_load restores exclude pair");
+                checkpoint_free(&cke);
+
+                // Changing exclusions must NOT preserve hits across hot-reload (different spec)
+                esnap->targets[0].hits = 2;
+                const char *excl_txt2 =
+                    "format = gramvanity-targets\n"
+                    "version = 1\n"
+                    "[target]\n"
+                    "label = ExclTest\n"
+                    "prefix = A,B\n"
+                    "suffix = XX,YY\n"
+                    "match = and\n"
+                    "exclude = A:XX\n"
+                    "count = 5\n";
+                TargetSnapshot *esnap2 = NULL;
+                tcheck(targets_parse_live_text(excl_txt2, strlen(excl_txt2), cdir, &esnap2, rerr, sizeof rerr) == 0 &&
+                       esnap2 != NULL,
+                       "exclude: parses modified exclude set");
+                if (esnap2) {
+                    mutex_lock(&stat_lock);
+                    TargetSnapshot *old_e2 = target_snap_swap_locked(esnap2, 7);
+                    mutex_unlock(&stat_lock);
+                    target_snap_release(old_e2);
+                    tcheck(esnap2->targets[0].hits == 0,
+                           "exclude: changing excluded pairs resets target hits cleanly");
+                }
+            }
+
+            // Invalid exclude specifications must be rejected non-fatally
+            const char *bad_excl_or =
+                "format = gramvanity-targets\nversion = 1\n[target]\nprefix = A,B\nsuffix = XX,YY\nmatch = or\nexclude = B:YY\n";
+            const char *bad_excl_fmt =
+                "format = gramvanity-targets\nversion = 1\n[target]\nprefix = A,B\nsuffix = XX,YY\nmatch = and\nexclude = BYY\n";
+            const char *bad_excl_all =
+                "format = gramvanity-targets\nversion = 1\n[target]\nprefix = A,B\nsuffix = XX,YY\nmatch = and\nall_patterns = 1\nexclude = B:YY\n";
+            const char *bad_excl_zero =
+                "format = gramvanity-targets\nversion = 1\n[target]\nprefix = A,B\nsuffix = XX,YY\nmatch = and\nexclude = A:XX,A:YY,B:XX,B:YY\n";
+            const char *ood_dup_excl =
+                "format = gramvanity-targets\nversion = 1\n[target]\nprefix = A,B\nsuffix = XX,YY\nmatch = and\nexclude = B:YY,B:YY,[A-D]:Z\n";
+            TargetSnapshot *bs1 = NULL, *bs2 = NULL, *bs3 = NULL, *bs4 = NULL, *es_ood = NULL;
+            tcheck(targets_parse_live_text(bad_excl_or, strlen(bad_excl_or), cdir, &bs1, rerr, sizeof rerr) != 0 && bs1 == NULL,
+                   "exclude: rejects exclude combined with match = or");
+            tcheck(targets_parse_live_text(bad_excl_fmt, strlen(bad_excl_fmt), cdir, &bs2, rerr, sizeof rerr) != 0 && bs2 == NULL,
+                   "exclude: rejects malformed pair without ':'");
+            tcheck(targets_parse_live_text(bad_excl_all, strlen(bad_excl_all), cdir, &bs3, rerr, sizeof rerr) != 0 && bs3 == NULL,
+                   "exclude: rejects exclude combined with all_patterns = 1");
+            tcheck(targets_parse_live_text(bad_excl_zero, strlen(bad_excl_zero), cdir, &bs4, rerr, sizeof rerr) != 0 && bs4 == NULL,
+                   "exclude: rejects target when exclusions leave zero matching probability");
+            tcheck(targets_parse_live_text(ood_dup_excl, strlen(ood_dup_excl), cdir, &es_ood, rerr, sizeof rerr) == 0 && es_ood != NULL,
+                   "exclude: accepts deduplicated and out-of-domain excludes without false zero");
+            if (es_ood) {
+                double p_ood = target_probability_ex(&es_ood->targets[0], 0);
+                double p_expect3 = 3.0 * (1.0 / 4.0) * (1.0 / (64.0 * 64.0));
+                tcheck(es_ood->targets[0].n_excl == 2 && fabs(p_ood - p_expect3) < 1e-12,
+                       "exclude: deduplicates identical excludes and ignores out-of-domain exclude in probability");
+                target_snap_release(es_ood);
+            }
+        }
+        remove(cfile);
+        remove(tfile);
+        remove(ckfile);
+        control_init(NULL);
+        control_targets_init(NULL);
+    }
+    printf("Phase 3 priority/hot-reload self-test %s: %d failure(s)\n", (fails - p3_before) ? "FAILED" : "passed", fails - p3_before);
     return fails ? 1 : 0;
 }

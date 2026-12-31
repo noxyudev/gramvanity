@@ -26,38 +26,63 @@ func TestI18nKeyAndPlaceholderParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read en.json: %v", err)
 	}
-	ruBytes, err := fs.ReadFile(sub, "i18n/ru.json")
-	if err != nil {
-		t.Fatalf("read ru.json: %v", err)
-	}
-	var enMap, ruMap map[string]string
+	var enMap map[string]string
 	if err := json.Unmarshal(enBytes, &enMap); err != nil {
 		t.Fatalf("parse en.json: %v", err)
-	}
-	if err := json.Unmarshal(ruBytes, &ruMap); err != nil {
-		t.Fatalf("parse ru.json: %v", err)
 	}
 	for k, v := range enMap {
 		if v == "" {
 			t.Errorf("en.json has empty value for key %q", k)
 		}
-		rv, ok := ruMap[k]
-		if !ok {
-			t.Errorf("key %q present in en.json but missing in ru.json", k)
-			continue
-		}
-		ep := extractPlaceholders(v)
-		rp := extractPlaceholders(rv)
-		if !reflect.DeepEqual(ep, rp) {
-			t.Errorf("key %q placeholder mismatch: en=%v ru=%v", k, ep, rp)
+	}
+
+	expectedLocales := []string{"en", "ru", "uk", "zh-CN", "es", "tr", "pt-BR", "fa", "ar"}
+	found, err := fs.Glob(sub, "i18n/*.json")
+	if err != nil {
+		t.Fatalf("glob i18n/*.json: %v", err)
+	}
+	foundSet := make(map[string]bool, len(found))
+	for _, p := range found {
+		foundSet[strings.TrimSuffix(filepath.Base(p), ".json")] = true
+	}
+	for _, loc := range expectedLocales {
+		if !foundSet[loc] {
+			t.Errorf("expected embedded i18n/%s.json to exist", loc)
 		}
 	}
-	for k, v := range ruMap {
-		if v == "" {
-			t.Errorf("ru.json has empty value for key %q", k)
+
+	for _, path := range found {
+		name := filepath.Base(path)
+		if name == "en.json" {
+			continue
 		}
-		if _, ok := enMap[k]; !ok {
-			t.Errorf("key %q present in ru.json but missing in en.json", k)
+		locBytes, err := fs.ReadFile(sub, path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		var locMap map[string]string
+		if err := json.Unmarshal(locBytes, &locMap); err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for k, v := range enMap {
+			lv, ok := locMap[k]
+			if !ok {
+				t.Errorf("key %q present in en.json but missing in %s", k, name)
+				continue
+			}
+			ep := extractPlaceholders(v)
+			lp := extractPlaceholders(lv)
+			if !reflect.DeepEqual(ep, lp) {
+				t.Errorf("%s key %q placeholder mismatch: en=%v loc=%v", name, k, ep, lp)
+			}
+		}
+		for k, v := range locMap {
+			if v == "" {
+				t.Errorf("%s has empty value for key %q", name, k)
+			}
+			if _, ok := enMap[k]; !ok {
+				t.Errorf("key %q present in %s but missing in en.json", k, name)
+			}
 		}
 	}
 }

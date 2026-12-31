@@ -66,6 +66,7 @@ type Status struct {
 	Form             string         `json:"form"`
 	Net              string         `json:"net"`
 	Power            int            `json:"power"`
+	Priority         string         `json:"priority,omitempty"`
 	Threads          int            `json:"threads"`
 	Device           int            `json:"device"`
 	GPU              string         `json:"gpu"`
@@ -87,6 +88,9 @@ type Status struct {
 	CheckpointAgeS   *float64       `json:"checkpoint_age_s"`
 	ExpectedPhrases  *float64       `json:"expected_phrases"`
 	Chance           *float64       `json:"chance"`
+	TargetsGen       uint64         `json:"targets_gen,omitempty"`
+	ReloadSeq        uint64         `json:"reload_seq,omitempty"`
+	ReloadError      string         `json:"reload_error,omitempty"`
 	Targets          []StatusTarget `json:"targets"`
 	TargetsTruncated bool           `json:"targets_truncated"`
 	RecentHits       []StatusHit    `json:"recent_hits"`
@@ -173,6 +177,7 @@ type PatternInfoTarget struct {
 	Label       string   `json:"label"`
 	Prefix      []string `json:"prefix"`
 	Suffix      []string `json:"suffix"`
+	Exclude     []string `json:"exclude,omitempty"`
 	IgnoreCase  bool     `json:"ignore_case"`
 	Match       string   `json:"match"`
 	Possible    bool     `json:"possible"`
@@ -242,6 +247,7 @@ type CheckpointTargetInfo struct {
 	AllPatterns bool                `json:"all_patterns"`
 	Prefix      []CheckpointPattern `json:"prefix"`
 	Suffix      []CheckpointPattern `json:"suffix"`
+	Exclude     []string            `json:"exclude,omitempty"`
 }
 
 // CheckpointInfoResponse is the JSON response from --checkpoint-info FILE --json.
@@ -297,6 +303,11 @@ func SearchSpecFromCheckpointInfo(info *CheckpointInfoResponse) SearchSpec {
 			for _, s := range t.Suffix {
 				if s.Pattern != "" {
 					ts.Suffixes = append(ts.Suffixes, s.Pattern)
+				}
+			}
+			for _, ex := range t.Exclude {
+				if ex != "" {
+					ts.Excludes = append(ts.Excludes, ex)
 				}
 			}
 			spec.Targets = append(spec.Targets, ts)

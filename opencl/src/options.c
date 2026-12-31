@@ -59,6 +59,7 @@ void usage(int code) {
                "                     [..] = один из перечисленных символов; первый символ только A-D\n"
                "                     (используйте [A-D] для произвольного первого символа)\n"
                "  --suffix PATTERN   окончание для совпадения\n"
+               "  --exclude PRE:SUF  исключить пару префикс:суффикс из цели в режиме --match and\n"
                "  --match and|or     как комбинируются две группы: and (по умолчанию) требует один подходящий\n"
                "                     префикс и одно подходящее окончание, or принимает совпадение в любой\n"
                "                     группе отдельно\n"
@@ -88,6 +89,7 @@ void usage(int code) {
                "  --threads N    потоки CPU для адресов и проверки хитов (по умолчанию: все логические CPU)\n"
                "  --power N      ограничение мощности, проценты: GPU и CPU заняты N%% времени\n"
                "                 (по умолчанию 65, 100 = без ограничения)\n"
+               "  --priority LVL приоритет процесса ОС: below|normal|above|high (по умолчанию normal)\n"
                "  --lang en|ru   язык сообщений (по умолчанию en; также переменная GRAMVANITY_LANG)\n"
                "  --out DIR      папка задания: hit-файлы, stop-отчёт и checkpoint по умолчанию (по\n"
                "                 умолчанию ../results/job-<UTC timestamp>/)\n"
@@ -123,7 +125,8 @@ void usage(int code) {
                "интроспекция и управление (опционально, выключено по умолчанию):\n"
                "  --status PATH       писать status.json v1 по указанному пути (только обычный детерминированный поиск)\n"
                "  --status-interval MS  период записи статуса, 100..3600000 мс (по умолчанию 2000; требует --status)\n"
-               "  --control PATH      опрашивать файл остановки (одно слово stop; только обычный детерминированный поиск)\n"
+               "  --control PATH      опрашивать файл управления (stop, power N, priority LVL, reload SEQ)\n"
+               "  --targets-file PATH локальный файл целей для горячей перезагрузки через control (reload SEQ)\n"
                "  --pattern-info      напечатать JSON-оценку целей на CPU и выйти (GPU и блокировка не нужны)\n"
                "  --json              вывод в JSON для --list-devices, --probe-env, --checkpoint-info, --reveal, --derive\n");
         exit(code);
@@ -140,6 +143,7 @@ void usage(int code) {
            "                     of the listed characters; the first character is limited to A-D\n"
            "                     (use [A-D] for an arbitrary first character)\n"
            "  --suffix PATTERN   ending to match\n"
+           "  --exclude PRE:SUF  exclude a specific prefix:suffix pair from an --match and target\n"
            "  --match and|or     how the two groups combine: and (default) needs one matching prefix and one\n"
            "                     matching suffix, or accepts a match in either group alone\n"
            "  --count N          stop this target after N saved hits (default: 1)\n"
@@ -166,6 +170,7 @@ void usage(int code) {
            "  --threads N    CPU threads for addresses and hit checks (default: all logical CPUs)\n"
            "  --power N      performance limit, percent: the GPU and the CPU stay busy N%% of the time\n"
            "                 (default 65, 100 = no limit)\n"
+           "  --priority LVL OS process priority: below|normal|above|high (default normal)\n"
            "  --lang en|ru   message language (default en; also the GRAMVANITY_LANG variable)\n"
            "  --out DIR      job folder: hit files, stop report and the default checkpoint (default\n"
            "                 ../results/job-<UTC timestamp>/)\n"
@@ -200,7 +205,8 @@ void usage(int code) {
            "introspection and control (opt-in, off by default):\n"
            "  --status PATH       write status.json v1 to this explicit path (normal deterministic search only)\n"
            "  --status-interval MS  status write period, 100..3600000 ms (default 2000; requires --status)\n"
-           "  --control PATH      poll this stop-control file (one word: stop; normal deterministic search only)\n"
+           "  --control PATH      poll this control file (stop, power N, priority LVL, reload SEQ)\n"
+           "  --targets-file PATH local targets file for live hot-reload via control (reload SEQ)\n"
            "  --pattern-info      print CPU-only target estimate as JSON and exit (no GPU, no lock)\n"
            "  --json              JSON output for --list-devices, --probe-env, --checkpoint-info, --reveal, --derive\n");
     exit(code);

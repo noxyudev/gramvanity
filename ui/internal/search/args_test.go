@@ -562,3 +562,114 @@ func TestValidateTargetLabelLengthControlsAndPatternInfoUnlimited(t *testing.T) 
 		t.Fatal("expected Unlimited=true to fail BuildSearchArgs")
 	}
 }
+
+func TestPriorityAndTargetsFileArgsAndFormat(t *testing.T) {
+	args, err := BuildSearchArgs(SearchSpec{
+		Mode:            "tg-wallet",
+		Form:            "uq",
+		Net:             "mainnet",
+		Power:           65,
+		Priority:        "above",
+		Verify:          true,
+		ControlPath:     "D:/jobs/j1/ctrl.txt",
+		TargetsFilePath: "D:/jobs/j1/live-targets.txt",
+		Targets:         []TargetSpec{{Label: "Alpha", Suffixes: []string{"TON"}, Count: 2}},
+	})
+	if err != nil {
+		t.Fatalf("BuildSearchArgs valid priority/targets-file: %v", err)
+	}
+	if !slices.Contains(args, "--priority") || !slices.Contains(args, "above") {
+		t.Fatalf("expected --priority above in args: %v", args)
+	}
+	if !slices.Contains(args, "--targets-file") || !slices.Contains(args, "D:/jobs/j1/live-targets.txt") {
+		t.Fatalf("expected --targets-file in args: %v", args)
+	}
+
+	// Reject invalid priority
+	if _, err := BuildSearchArgs(SearchSpec{
+		Power: 65, Priority: "realtime",
+		Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+	}); err == nil {
+		t.Fatal("expected invalid priority realtime to fail")
+	}
+	// Reject targets_file_path without control_path
+	if _, err := BuildSearchArgs(SearchSpec{
+		Power: 65, TargetsFilePath: "D:/jobs/j1/live.txt",
+		Targets: []TargetSpec{{Suffixes: []string{"TON"}}},
+	}); err == nil {
+		t.Fatal("expected targets_file_path without control_path to fail")
+	}
+
+	// FormatLiveTargets roundtrip format checks
+	raw, err := FormatLiveTargets([]TargetSpec{
+		{Label: "Alpha", Prefixes: []string{"ATON"}, Suffixes: []string{"_PRO", "_VIP"}, IgnoreCase: true, Match: "or", AllPatterns: true, Count: 3},
+		{Label: "Beta", Suffixes: []string{"777"}, Unlimited: true},
+	})
+	if err != nil {
+		t.Fatalf("FormatLiveTargets: %v", err)
+	}
+	txt := string(raw)
+	for _, want := range []string{
+		"format = gramvanity-targets\nversion = 1\n",
+		"[target]\nlabel = Alpha\n",
+		"prefix = ATON\n",
+		"suffix = _PRO\nsuffix = _VIP\n",
+		"ignore_case = 1\nmatch = or\nall_patterns = 1\ncount = 3\n",
+		"[target]\nlabel = Beta\nsuffix = 777\nignore_case = 0\nmatch = and\nall_patterns = 0\ncount = 0\n",
+	} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("FormatLiveTargets output missing %q:\n%s", want, txt)
+		}
+	}
+	if _, err := FormatLiveTargets(nil); err == nil {
+		t.Fatal("expected empty FormatLiveTargets to fail")
+	}
+}
+
+func TestTargetExcludesArgsAndFormat(t *testing.T) {
+	spec := SearchSpec{
+		Mode:   "tg-wallet",
+		Form:   "uq",
+		Net:    "mainnet",
+		Power:  65,
+		Verify: true,
+		Targets: []TargetSpec{
+			{Label: "T1", Prefixes: []string{"A", "B"}, Suffixes: []string{"XX", "YY"}, Excludes: []string{"B:YY"}, Match: "and", Count: 1},
+		},
+	}
+	sa, err := BuildSearchArgs(spec)
+	if err != nil {
+		t.Fatalf("BuildSearchArgs(excludes): %v", err)
+	}
+	if !slices.Contains(sa, "--exclude") || !slices.Contains(sa, "B:YY") {
+		t.Fatalf("expected --exclude B:YY in search args: %v", sa)
+	}
+	pi, err := BuildPatternInfoArgs(spec)
+	if err != nil {
+		t.Fatalf("BuildPatternInfoArgs(excludes): %v", err)
+	}
+	if !slices.Contains(pi, "--exclude") || !slices.Contains(pi, "B:YY") {
+		t.Fatalf("expected --exclude B:YY in pattern-info args: %v", pi)
+	}
+	raw, err := FormatLiveTargets(spec.Targets)
+	if err != nil {
+		t.Fatalf("FormatLiveTargets(excludes): %v", err)
+	}
+	if !strings.Contains(string(raw), "exclude = B:YY\n") {
+		t.Fatalf("FormatLiveTargets missing exclude line:\n%s", string(raw))
+	}
+
+	// Reject excludes with match=or or malformed pair
+	for _, bad := range []TargetSpec{
+		{Prefixes: []string{"A", "B"}, Suffixes: []string{"XX", "YY"}, Excludes: []string{"B:YY"}, Match: "or"},
+		{Prefixes: []string{"A", "B"}, Suffixes: []string{"XX", "YY"}, Excludes: []string{"B:YY"}, Match: "and", AllPatterns: true},
+		{Prefixes: []string{"A"}, Excludes: []string{"A:XX"}, Match: "and"},
+		{Prefixes: []string{"A", "B"}, Suffixes: []string{"XX", "YY"}, Excludes: []string{"BYY"}, Match: "and"},
+		{Prefixes: []string{"A", "B"}, Suffixes: []string{"XX", "YY"}, Excludes: []string{"B:"}, Match: "and"},
+		{Prefixes: []string{"A", "B"}, Suffixes: []string{"XX", "YY"}, Excludes: []string{":YY"}, Match: "and"},
+	} {
+		if _, err := BuildSearchArgs(SearchSpec{Power: 65, Targets: []TargetSpec{bad}}); err == nil {
+			t.Fatalf("expected invalid excludes target %+v to fail", bad)
+		}
+	}
+}

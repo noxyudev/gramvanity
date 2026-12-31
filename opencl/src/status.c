@@ -87,6 +87,9 @@ static double last_write;      // EN: monotonic time of the last completed write
 static StatusState cur_state = ST_STARTING;
 static char cur_reason[24];    // EN: "" = null | RU: "" = null
 static char cur_message[256];
+static int cur_priority = PRIO_NORMAL;
+static uint64_t cur_reload_seq;
+static char cur_reload_error[256];
 
 // EN: The recent_hits ring, newest first (docs/ui.md section 3). Guarded by stat_lock: the
 // EN: publisher copies whole value structures inside its existing stat_lock section, the snapshot
@@ -101,14 +104,25 @@ static int ring_n;
 // EN: total_done, hits/verified/skipped, per-target hits/done, the ring, det.last_save and the
 // EN: det.s1_next/det.next cursors (F2 closed: both readers and writers hold stat_lock).
 // EN: det.start/end/has_end and the checkpoint path are final after startup.
-// EN: Fits the stack: the ring dominates (~22 KiB), matching the existing large stack buffers.
+// EN: Fits the stack: the ring dominates (~38 KiB), matching the existing large stack buffers.
 // RU: Мгновенный снимок всего, что нужно записи, целиком синхронизирован под stat_lock:
 // RU: total_done, hits/verified/skipped, хиты и флаги done целей, кольцо, det.last_save и
 // RU: курсоры det.s1_next/det.next (F2 закрыта: и читатели, и писатели держат stat_lock).
 // RU: det.start/end/has_end и путь checkpoint неизменны после старта.
-// RU: Помещается на стеке: основную массу даёт кольцо (~22 КиБ), как и существующие крупные
+// RU: Помещается на стеке: основную массу даёт кольцо (~38 КиБ), как и существующие крупные
 // RU: стековые буферы хоста.
 enum { SNAP_TARGETS = 64 }; // EN: the status contract caps the target list at 64 | RU: контракт статуса ограничивает список целей 64
+typedef struct {
+    char id[MAX_TARGET_NAME];
+    char label[MAX_TARGET_LABEL];
+    int done;
+    int hits;
+    int count_given;
+    uint64_t count;
+    double expected;
+    double probability;
+} SnapTarget;
+
 typedef struct {
     double total_done;
     int hits, verified, skipped;
@@ -119,12 +133,13 @@ typedef struct {
     uint64_t index, confirmed, start, end;
     int has_end;
     int n_targets;
+    uint64_t targets_gen;
     // EN: stat_lock-guarded on both sides: checkpoint_save publishes it under stat_lock nested in
     // EN: checkpoint_lock
     // RU: под stat_lock с обеих сторон: checkpoint_save публикует под stat_lock, вложенным в
     // RU: checkpoint_lock
     double last_save;
-    struct { int done, hits; } tg[SNAP_TARGETS];
+    SnapTarget tg[SNAP_TARGETS];
     StatusHit ring[STATUS_RECENT_HITS];
     int ring_n;
     int n_devs;
@@ -172,12 +187,22 @@ static void snap_fill(Snap *s) {
     s->start = det.start;
     s->has_end = det.has_end;
     s->end = det.end;
-    s->n_targets = n_targets;
+    const TargetSnapshot *tsnap = target_snap_peek_locked();
+    const Target *ts = tsnap ? tsnap->targets : targets;
+    int total_nt = tsnap ? tsnap->n_targets : n_targets;
+    s->n_targets = total_nt;
+    s->targets_gen = tsnap ? tsnap->gen : 0;
     s->last_save = det.last_save;
-    int nt = n_targets < SNAP_TARGETS ? n_targets : SNAP_TARGETS;
+    int nt = total_nt < SNAP_TARGETS ? total_nt : SNAP_TARGETS;
     for (int i = 0; i < nt; i++) {
-        s->tg[i].done = target_done_locked(&targets[i]);
-        s->tg[i].hits = targets[i].hits;
+        memcpy(s->tg[i].id, ts[i].name, sizeof s->tg[i].id);
+        memcpy(s->tg[i].label, ts[i].label, sizeof s->tg[i].label);
+        s->tg[i].done = target_done_locked(&ts[i]);
+        s->tg[i].hits = ts[i].hits;
+        s->tg[i].count_given = ts[i].count_given;
+        s->tg[i].count = ts[i].count;
+        s->tg[i].probability = (tsnap && tsnap->cached_prob) ? tsnap->cached_prob[i] : target_probability(&ts[i]);
+        s->tg[i].expected = (tsnap && tsnap->cached_exp) ? tsnap->cached_exp[i] : target_expected(&ts[i]);
     }
     memcpy(s->ring, ring, sizeof s->ring);
     s->ring_n = ring_n;
@@ -274,9 +299,11 @@ static void build_record(StatusState st, const char *reason, const char *message
     jb_string(jb, job_dir);
     jb_printf(jb, ",\"mode\":");
     jb_string(jb, MODE_NAME[opt.mode]);
-    jb_printf(jb, ",\"form\":\"%s\",\"net\":\"%s\",\"power\":%d,\"threads\":%d,\"device\":%d",
+    jb_printf(jb, ",\"form\":\"%s\",\"net\":\"%s\",\"power\":%d,\"priority\":\"%s\",\"threads\":%d,\"device\":%d",
               form_id(), opt.testnet ? "testnet" : "mainnet",
-              __atomic_load_n(&opt.power, __ATOMIC_RELAXED), opt.threads, opt.device);
+              __atomic_load_n(&opt.power, __ATOMIC_RELAXED),
+              platform_priority_name(cur_priority),
+              opt.threads, opt.device);
     jb_printf(jb, ",\"gpu\":");
     jb_string(jb, cfg_gpu);
     jb_printf(jb, ",\"opencl\":");
@@ -382,22 +409,25 @@ static void build_record(StatusState st, const char *reason, const char *message
         jb_printf(jb, ",\"expected_phrases\":null,\"chance\":null");
     }
 
+    jb_printf(jb, ",\"targets_gen\":%llu,\"reload_seq\":%llu,\"reload_error\":",
+              (unsigned long long)s->targets_gen, (unsigned long long)cur_reload_seq);
+    jb_string(jb, cur_reload_error);
+
     jb_printf(jb, ",\"targets\":[");
     int nt = s->n_targets < SNAP_TARGETS ? s->n_targets : SNAP_TARGETS;
     for (int i = 0; i < nt; i++) {
-        const Target *t = &targets[i];
+        const SnapTarget *t = &s->tg[i];
         jb_printf(jb, "%s{\"id\":", i ? "," : "");
-        jb_string(jb, t->name);
+        jb_string(jb, t->id);
         jb_printf(jb, ",\"label\":");
         jb_string(jb, t->label);
-        jb_printf(jb, ",\"hits\":%d,\"count\":", s->tg[i].hits);
+        jb_printf(jb, ",\"hits\":%d,\"count\":", t->hits);
         if (t->count_given) jb_printf(jb, "\"%llu\"", (unsigned long long)t->count);
         else jb_printf(jb, "null");
-        jb_printf(jb, ",\"done\":%s,\"expected\":", s->tg[i].done ? "true" : "false");
-        double e = target_expected(t);
-        if (isfinite(e)) jb_printf(jb, "%.0f", e);
+        jb_printf(jb, ",\"done\":%s,\"expected\":", t->done ? "true" : "false");
+        if (isfinite(t->expected)) jb_printf(jb, "%.0f", t->expected);
         else jb_printf(jb, "null");
-        jb_printf(jb, ",\"probability\":%.6g}", target_probability(t));
+        jb_printf(jb, ",\"probability\":%.6g}", t->probability);
     }
     jb_printf(jb, "],\"targets_truncated\":%s", s->n_targets > SNAP_TARGETS ? "true" : "false");
 
@@ -414,12 +444,24 @@ static void build_record(StatusState st, const char *reason, const char *message
         jb_string(jb, h->eq);
         jb_printf(jb, ",\"targets\":[");
         int emitted = 0;
-        for (int k = 0; k < h->n_targets; k++) {
-            int idx = h->targets[k];
-            if (idx < 0 || idx >= n_targets) continue; // EN: defensive bounds | RU: защитная проверка границ
-            jb_printf(jb, "%s", emitted ? "," : "");
-            emitted++;
-            jb_string(jb, targets[idx].label);
+        if (h->n_target_labels > 0 && h->target_labels_len > 0) {
+            int pos = 0;
+            for (int k = 0; k < h->n_target_labels && pos < h->target_labels_len; k++) {
+                const char *lbl = h->target_labels + pos;
+                size_t ll = strnlen(lbl, (size_t)(h->target_labels_len - pos));
+                jb_printf(jb, "%s", emitted ? "," : "");
+                emitted++;
+                jb_string(jb, lbl);
+                pos += (int)ll + 1;
+            }
+        } else {
+            for (int k = 0; k < h->n_targets; k++) {
+                int idx = h->targets[k];
+                if (idx < 0 || idx >= nt) continue; // EN: defensive bounds | RU: защитная проверка границ
+                jb_printf(jb, "%s", emitted ? "," : "");
+                emitted++;
+                jb_string(jb, s->tg[idx].label);
+            }
         }
         jb_printf(jb, "],\"verified\":%s,\"saved\":%s,\"file\":",
                   h->verified ? "true" : "false", h->saved ? "true" : "false");
@@ -568,6 +610,20 @@ void status_set_power(int power) {
     for (int i = 0; i < retained_n_devs && i < STATUS_DEVICES_MAX; i++)
         retained_devs[i].power = power;
     window_reset_needed = 1;
+    if (status_inited) mutex_unlock(&status_lock);
+}
+
+void status_set_priority(int prio) {
+    if (prio < PRIO_BELOW || prio > PRIO_HIGH) return;
+    if (status_inited) mutex_lock(&status_lock);
+    cur_priority = prio;
+    if (status_inited) mutex_unlock(&status_lock);
+}
+
+void status_set_reload_result(uint64_t seq, const char *err) {
+    if (status_inited) mutex_lock(&status_lock);
+    cur_reload_seq = seq;
+    snprintf(cur_reload_error, sizeof cur_reload_error, "%s", err ? err : "");
     if (status_inited) mutex_unlock(&status_lock);
 }
 

@@ -55,12 +55,13 @@ typedef struct {
     const uint8_t *pub;
     uint32_t n;
     uint8_t *flags;
+    const TargetSnapshot *snap;
 } MatchScanCtx;
 
 static void match_scan_fn(void *p, int tid, int nt) {
     MatchScanCtx *m = (MatchScanCtx *)p;
     for (uint32_t i = (uint32_t)tid; i < m->n; i += (uint32_t)nt) {
-        if (candidate_matches_pub(m->pub + (size_t)i * 32))
+        if (candidate_matches_pub_snap(m->pub + (size_t)i * 32, m->snap))
             m->flags[i] = 1;
     }
 }
@@ -97,11 +98,20 @@ void bip_process_hits(BipBatch *b, int threads) {
         crypto_wipe(idx, sizeof idx);
         return;
     }
-    if (!n_targets || !b->n) return;
+    if (!b->n) return;
+    TargetSnapshot *snap = target_snap_acquire();
+    if ((snap && snap->n_targets <= 0) || (!snap && !n_targets)) {
+        target_snap_release(snap);
+        return;
+    }
     uint8_t *flags = calloc(b->n, 1);
-    if (!flags) die(tr("out of memory", "не хватает памяти"));
-    MatchScanCtx ms = { b->pub, b->n, flags };
+    if (!flags) {
+        target_snap_release(snap);
+        die(tr("out of memory", "не хватает памяти"));
+    }
+    MatchScanCtx ms = { b->pub, b->n, flags, snap };
     hostpool_run_default(threads, match_scan_fn, &ms);
+    target_snap_release(snap);
     for (uint32_t i = 0; i < b->n; i++) {
         if (!flags[i]) continue;
         if (all_targets_done()) break;
@@ -122,11 +132,19 @@ int bip_collect_hits(BipBatch *b, int threads, PendingHit **out_hits, uint32_t *
         bip_process_hits(b, threads);
         return 0;
     }
-    if (!n_targets) return 0;
+    TargetSnapshot *snap = target_snap_acquire();
+    if ((snap && snap->n_targets <= 0) || (!snap && !n_targets)) {
+        target_snap_release(snap);
+        return 0;
+    }
     uint8_t *flags = calloc(b->n, 1);
-    if (!flags) return -1;
-    MatchScanCtx ms = { b->pub, b->n, flags };
+    if (!flags) {
+        target_snap_release(snap);
+        return -1;
+    }
+    MatchScanCtx ms = { b->pub, b->n, flags, snap };
     hostpool_run_default(threads, match_scan_fn, &ms);
+    target_snap_release(snap);
     uint32_t nh = 0;
     for (uint32_t i = 0; i < b->n; i++)
         if (flags[i]) nh++;
@@ -254,11 +272,20 @@ void ton_process_hits(TonBatch *b, int threads) {
         crypto_wipe(priv, sizeof priv);
         return;
     }
-    if (!n_targets || !b->n) return;
+    if (!b->n) return;
+    TargetSnapshot *snap = target_snap_acquire();
+    if ((snap && snap->n_targets <= 0) || (!snap && !n_targets)) {
+        target_snap_release(snap);
+        return;
+    }
     uint8_t *flags = calloc(b->n, 1);
-    if (!flags) die(tr("out of memory", "не хватает памяти"));
-    MatchScanCtx ms = { b->pub, b->n, flags };
+    if (!flags) {
+        target_snap_release(snap);
+        die(tr("out of memory", "не хватает памяти"));
+    }
+    MatchScanCtx ms = { b->pub, b->n, flags, snap };
     hostpool_run_default(threads, match_scan_fn, &ms);
+    target_snap_release(snap);
     for (uint32_t i = 0; i < b->n; i++) {
         if (!flags[i]) continue;
         if (all_targets_done()) break;
@@ -277,11 +304,19 @@ int ton_collect_hits(TonBatch *b, int threads, PendingHit **out_hits, uint32_t *
         ton_process_hits(b, threads);
         return 0;
     }
-    if (!n_targets) return 0;
+    TargetSnapshot *snap = target_snap_acquire();
+    if ((snap && snap->n_targets <= 0) || (!snap && !n_targets)) {
+        target_snap_release(snap);
+        return 0;
+    }
     uint8_t *flags = calloc(b->n, 1);
-    if (!flags) return -1;
-    MatchScanCtx ms = { b->pub, b->n, flags };
+    if (!flags) {
+        target_snap_release(snap);
+        return -1;
+    }
+    MatchScanCtx ms = { b->pub, b->n, flags, snap };
     hostpool_run_default(threads, match_scan_fn, &ms);
+    target_snap_release(snap);
     uint32_t nh = 0;
     for (uint32_t i = 0; i < b->n; i++)
         if (flags[i]) nh++;

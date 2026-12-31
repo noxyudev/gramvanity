@@ -21,6 +21,7 @@
 
 struct ComputeContext {
     int threads;
+    int last_proc_prio;
     HostPool *pool;
     Sha512SimdKind simd;
     uint64_t salt_mnemonic[16];
@@ -100,6 +101,7 @@ static ComputeContext *cpu_ctx_create(const BackendDeviceDesc *dev, int compute_
     int cores = cpu_count();
     if (cores < 1) cores = 1;
     ctx->threads = compute_threads > 0 ? compute_threads : cores;
+    ctx->last_proc_prio = -1;
     // EN: Lower OS priority keeps CPU compute workers from starving GPU feeder threads.
     // EN: Create threads - 1 helpers because the caller thread participates as tid 0.
     // RU: Пониженный приоритет ОС не даёт CPU-воркеру душить потоки GPU-фидеров.
@@ -237,6 +239,11 @@ static void cpu_worker_fn(void *p, int tid, int nt) {
 
 static int cpu_job_wait(ComputeContext *ctx, ComputeJob *j, double *iter_time_out) {
     if (!ctx || !j) return -1;
+    // EN: Keep tid 0 (the caller thread, and the sole thread when cpu_threads == 1) synced with
+    // EN: live process-priority updates so CPU workers never starve GPU feeders or the desktop.
+    // RU: Синхронизируем tid 0 (вызывающий поток, и единственный при cpu_threads == 1) с живыми
+    // RU: изменениями приоритета процесса, чтобы CPU-воркеры не душили GPU-фидеры и систему.
+    platform_sync_low_thread_priority(&ctx->last_proc_prio);
     double t0 = now_sec();
     CpuWorkerArg arg = {
         .ctx = ctx,

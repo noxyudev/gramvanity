@@ -23,6 +23,12 @@ typedef struct {
 } Pattern;
 
 typedef struct {
+    Pattern pre;
+    Pattern suf;
+    char str[260]; // EN: canonical "pre:suf" form | RU: каноническая форма "pre:suf"
+} ExcludePair;
+
+typedef struct {
     char **v;
     int n, cap;
 } StrList;
@@ -38,8 +44,12 @@ typedef struct {
                                       // RU: у --target было имя (label/given_name заданы)
     StrList prefix, suffix;           // EN: patterns given inside the target block
                                       // RU: шаблоны, заданные внутри блока цели
+    StrList exclude;                  // EN: excluded "pre:suf" pairs inside the target block
+                                      // RU: исключённые пары "pre:suf" внутри блока цели
     int has_prefix, has_suffix;       // EN: an own pattern list replaces the global default list
                                       // RU: свой список шаблонов заменяет глобальный список по умолчанию
+    int has_exclude;                  // EN: own exclusion list replaces the global default list
+                                      // RU: свой список исключений заменяет глобальный список по умолчанию
     int count_given;
     uint64_t count;                   // EN: 0 with count_given = 0 means unlimited
                                       // RU: 0 при count_given = 0 означает без ограничения
@@ -58,6 +68,9 @@ typedef struct {
     char out_dir[4096];               // EN: effective hit directory | RU: действующий каталог хитов
     Pattern *pre, *suf;
     int n_pre, n_suf;
+    ExcludePair *excl;                // EN: compiled excluded prefix:suffix pairs (AND targets)
+                                      // RU: скомпилированные исключённые пары prefix:suffix (цели AND)
+    int n_excl;
     int hits;                         // EN: hits saved for this target | RU: сохранённые хиты этой цели
 } Target;
 
@@ -76,13 +89,14 @@ extern int cur_target;
 // EN: --ignore-case works regardless of its position.
 // RU: Исходные глобальные списки шаблонов. Они компилируются для каждой цели после разбора всех опций,
 // RU: чтобы --ignore-case работал независимо от своей позиции.
-extern StrList g_prefix, g_suffix;
+extern StrList g_prefix, g_suffix, g_exclude;
 
 void strlist_add(StrList *l, const char *s, size_t len);
 // EN: One --prefix/--suffix value may hold several comma-separated patterns.
 // RU: Одно значение --prefix/--suffix может содержать несколько шаблонов через запятую.
 void strlist_add_csv(StrList *l, const char *s);
 void target_add_patterns(Target *t, int prefix, const char *value);
+void target_add_excludes(Target *t, const char *value);
 Target *new_target(void);
 // EN: Normalizes the --target name to UTF-8 (Windows may hand it over in CP1251).
 // RU: Приводит имя --target к UTF-8 (Windows может передать его в CP1251).
@@ -143,5 +157,59 @@ double target_probability(const Target *t);
 // EN: Expected number of phrases until a hit on this target alone.
 // RU: Ожидаемое число фраз до хита только по этой цели.
 double target_expected(const Target *t);
+
+// EN: Immutable reference-counted target + matcher snapshot for lock-free per-candidate scanning
+// EN: and zero-downtime live target hot-reload (Variant B).
+// RU: Неизменяемый снимок целей и матчера со счётчиком ссылок для lock-free проверки кандидатов
+// RU: и горячей перезагрузки целей без остановки GPU (Вариант B).
+typedef struct TargetSnapshot {
+    uint32_t refcount;
+    uint64_t gen;
+    Target  *targets;
+    int      n_targets;
+    uint32_t m_words;
+    uint32_t m_npat;
+    uint32_t m_suf_maxlen;
+    uint32_t m_pre_maxlen;
+    uint64_t *m_suf_tab;
+    uint64_t *m_pre_tab;
+    uint64_t *m_suf_len;
+    uint64_t *m_pre_len;
+    uint64_t *m_suf_all;
+    uint64_t *m_pre_all;
+    uint32_t *m_pat_target;
+    uint8_t  *m_pat_suf;
+    double   *cached_prob;
+    double   *cached_exp;
+} TargetSnapshot;
+
+// EN: Snapshot lifecycle helpers (caller holds stat_lock for *_locked variants; release is lock-free).
+// RU: Управление жизненным циклом снимка (для *_locked вызывающий держит stat_lock; release без блокировки).
+TargetSnapshot *target_snap_acquire_locked(void);
+TargetSnapshot *target_snap_peek_locked(void);
+void            target_snap_release(TargetSnapshot *snap);
+TargetSnapshot *target_snap_swap_locked(TargetSnapshot *next, uint64_t seq);
+
+// EN: Snapshot-scoped fast matching (lock-free, reads only immutable fields of snap).
+// RU: Быстрое сопоставление по снимку (lock-free, читает только неизменяемые поля snap).
+int targets_snap_have_suffix(const TargetSnapshot *snap);
+int targets_snap_match_all(const TargetSnapshot *snap, const char addr[49], uint8_t *matched);
+
+// EN: Non-fatal parser and compiler for the live --targets-file ("gramvanity-targets" v1 text format).
+// EN: Never calls die(); returns 0 on success with a freshly built TargetSnapshot (*out_snap, refcount=1),
+// EN: or -1 on error (filling err when non-NULL).
+// RU: Нефатальный парсер и компилятор для живого --targets-file (текстовый формат "gramvanity-targets" v1).
+// RU: Никогда не вызывает die(); возвращает 0 при успехе и готовый TargetSnapshot (*out_snap, refcount=1),
+// RU: либо -1 при ошибке (заполняя err).
+int targets_parse_live_text(const char *text, size_t len, const char *default_out_dir,
+                            TargetSnapshot **out_snap, char *err, size_t err_cap);
+
+// EN: Propagates a hit counted on an older snapshot to the currently active snapshot if a hot-reload
+// EN: occurred while the hit was being verified/saved. Caller MUST hold stat_lock.
+// RU: Переносит хит, засчитанный на старом снимке, в текущий активный снимок, если во время проверки
+// RU: и сохранения хита произошла горячая перезагрузка. Вызывающий ОБЯЗАН держать stat_lock.
+void targets_propagate_hit_locked(const TargetSnapshot *hit_snap, int hit_idx, int both,
+                                  uint8_t active_mask,
+                                  const char uq[49], const char eq[49], const char shown[49]);
 
 #endif

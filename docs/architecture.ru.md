@@ -155,12 +155,12 @@ JSON-вывода и тестов. `ocl_loader` зависит только от
 | Состояние | Владелец | Защита |
 |---|---|---|
 | `opt`, `root_dir`, `job_dir` | options.h | — (только чтение после старта) |
-| `targets[]`, `n_targets`, `cur_target`, `g_prefix/g_suffix` | pattern.h | — (финально после старта) |
+| `targets[]`, `n_targets`, `g_active_snap` (`TargetSnapshot`), `cur_target`, `g_prefix/g_suffix` | pattern.h | `TargetSnapshot` со счётчиком ссылок подменяется под `stat_lock` при живой перезагрузке `--targets-file` (`reload <seq>`); воркеры берут ссылку раз на пакет и проверяют lock-free; `handle_hit` и `checkpoint_save` удерживают ссылку на время I/O |
 | `det` (курсоры, ключ поиска, `last_save`) | detsearch.h | курсоры (`next`, `s1_next`, `cursor`, `backfill_base`, `backfill_end`) и `last_save`: `stat_lock` с обеих сторон — чтения и записи (F2 закрыта; `checkpoint_save` держит `stat_lock` вложенной в `checkpoint_lock`); ключ, `start`, `end`, `has_end`: неизменны после старта |
 | `ComputeBackend` / `ComputeContext` (дескрипторы, `chunk_iters`, `iter_cost`, `last_iter_time`) | backend.h / backend_opencl.c | — (без глобальных переменных на устройство; однопоточная настройка, поток цикла) |
 | счётчики, `hit_files[]`, `hit_lock`, `stat_lock` | stats.h | `stat_lock` |
 | кольцо `recent_hits` (`StatusHit ring[8]`, `ring_n`; каждая запись несёт `files_truncated` и `files_path_truncated`) | status.c | `stat_lock` (публикуется `handle_hit` внутри его существующих секций, только детерминированный режим; выносится `snap_fill`) |
-| состояние control (нормализованный локальный путь + флаг инициализации) | control.c | без блокировок: пишет `control_init()` до поиска, читает `control_poll()` только из главного поискового цикла (врезка Stage 8) |
+| состояние control (нормализованные локальные пути для `--control` и `--targets-file` + флаги инициализации) | control.c | без блокировок: пишет `control_init()` / `control_targets_init()` до поиска, читает `control_poll_ex()` / `control_targets_read()` только из главного поискового цикла |
 | состояние snapshot `run.lock` (cleanup-путь + флаг written) | runlock.c | без блокировок: `runlock_init()` пишет snapshot из `main.c` до поиска (только реальные поиски, после GPU-блокировки и папки задания); `save_all_and_report()` удаляет его внутри тел, сериализованных `finish_lock` + `g_finished`, включая callback-контекст закрытия консоли Windows |
 | `g_stop`, `g_ctrl_stop`, `g_finished` | platform.h | семантика обработчика сигналов / управления |
 | `g_sched` (кольца, `ton_fifo`, `stop_alloc`, `exhausted`) | scheduler.h / main.c | `sched_lock` (`GV_LOCK_SCHED`); `sched_lock -> stat_lock` |

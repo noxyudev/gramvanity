@@ -42,6 +42,8 @@ typedef struct {
     uint32_t n_suffix;
     char **prefix;
     uint32_t n_prefix;
+    char **exclude;
+    uint32_t n_exclude;
     // EN: saved hits per pattern; NULL when the list is empty
     // RU: сохранённые хиты по шаблонам; NULL, когда список пуст
     uint64_t *suf_hits, *pre_hits;
@@ -68,6 +70,13 @@ void checkpoint_free(struct Checkpoint *in);
 // RU: Windows (только мьютекс и сырой I/O; буфер сериализации и снимок состояния выделяются один
 // RU: раз и переиспользуются). Ничего не делает, если поиск не детерминированный.
 int checkpoint_save(void);
+
+// EN: Pre-grows reusable checkpoint serialization buffers for an upcoming hot-reload snapshot
+// EN: before target_snap_swap_locked() so a Windows console-close handler firing immediately after
+// EN: the swap never allocates under stat_lock.
+// RU: Заранее расширяет многоразовые буферы сериализации checkpoint для нового снимка целей до
+// RU: target_snap_swap_locked(), чтобы обработчик закрытия консоли Windows не выделял память.
+void checkpoint_pregrow_for_snapshot(const TargetSnapshot *snap);
 
 // EN: Prints a one-line warning for a failed checkpoint_save(), at most once per autosave
 // EN: interval (a persistently failing save warns once per retry, not on every line of output).

@@ -146,6 +146,28 @@ void cond_wait(cond_t *c, mutex_t *m);
 void cond_wait_ms(cond_t *c, mutex_t *m, int ms);
 void cond_signal(cond_t *c);
 void cond_broadcast(cond_t *c);
+// EN: Portable OS process priority levels (never exposes REALTIME).
+// RU: Переносимые уровни приоритета процесса ОС (REALTIME никогда не используется).
+enum {
+    PRIO_BELOW  = 0,
+    PRIO_NORMAL = 1,
+    PRIO_ABOVE  = 2,
+    PRIO_HIGH   = 3
+};
+
+int platform_parse_priority(const char *s);
+const char *platform_priority_name(int level);
+// EN: Sets the OS process scheduling priority. Returns 0 on success, -2 on permission denied
+// EN: (e.g. unprivileged negative nice on POSIX), or -1 on other error.
+// RU: Устанавливает приоритет процесса ОС. Возвращает 0 при успехе, -2 при нехватке прав
+// RU: (например, отрицательный nice без root на POSIX) или -1 при другой ошибке.
+int platform_set_process_priority(int level);
+// EN: Re-applies the low-priority CPU-worker thread guard whenever the process priority changes
+// EN: live over --control. Uses a single relaxed atomic load when unchanged.
+// RU: Повторно применяет защиту пониженного приоритета потоков CPU-воркера при живой смене
+// RU: приоритета процесса через --control. Без изменений выполняется одно relaxed atomic чтение.
+void platform_sync_low_thread_priority(int *last_proc_prio);
+
 int thread_start(thread_t *t, void (*fn)(void *), void *arg, int low_priority);
 void thread_join(thread_t *t);
 

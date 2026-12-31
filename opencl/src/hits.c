@@ -117,6 +117,10 @@ size_t target_desc(const Target *t, char *buf, size_t cap, size_t o) {
         o = sapp(buf, cap, o, "%s%s", sep, t->n_suf > 1 ? tr("endings", "окончания") : tr("ending", "окончание"));
         for (int k = 0; k < t->n_suf; k++) o = sapp(buf, cap, o, " \"%s\"", t->suf[k].str);
     }
+    if (t->n_excl) {
+        o = sapp(buf, cap, o, "%s", tr(", excluding", ", исключая"));
+        for (int k = 0; k < t->n_excl; k++) o = sapp(buf, cap, o, " \"%s\"", t->excl[k].str);
+    }
     o = sapp(buf, cap, o, "%s", t->match_or
              ? tr(" (one group suffices; OR)", " (достаточно одной группы; ИЛИ)")
              : tr(" (one from each group; AND)", " (по одному из каждой группы; И)"));
@@ -185,7 +189,8 @@ static const char *shorten(const char *path) {
 // RU: hit-A+B-<метка времени>.txt (случайный). Регистрирует файлы для stop-отчёта, заполняет
 // RU: out-структуру сводки статуса Stage 4 (out, обнулена вызывающим) и печатает строку в консоль.
 // RU: Детерминированный режим хранит ключ поиска и индекс вместо фразы.
-static int write_hit_files(const uint8_t *matched, int ok, uint64_t cand_index, int nw,
+static int write_hit_files(const Target *tlist, int nt, const uint8_t *matched, int ok,
+                           uint64_t cand_index, int nw,
                            const char *phrase, const char *sign_phrase, const char *pubhex,
                            const char *signhex, const char *uq, const char *eq, const char *checks,
                            const char *shown, const char *matched_form, HitFilesOut *out) {
@@ -193,22 +198,22 @@ static int write_hit_files(const uint8_t *matched, int ok, uint64_t cand_index, 
     char display_names[4096] = "";
     char matched_text[16384] = "";
     size_t no = 0, dno = 0, mo = 0;
-    const char **outs = malloc((size_t)(n_targets ? n_targets : 1) * sizeof *outs);
+    const char **outs = malloc((size_t)(nt ? nt : 1) * sizeof *outs);
     if (!outs) die(tr("out of memory", "не хватает памяти"));
     int n_outs = 0;
-    for (int i = 0; i < n_targets; i++) {
+    for (int i = 0; i < nt; i++) {
         if (!matched[i]) continue;
         char disp[MAX_TARGET_LABEL + MAX_TARGET_NAME + 4];
-        target_display(&targets[i], disp, sizeof disp);
-        no = sapp(names, sizeof names, no, "%s%s", no ? "+" : "", targets[i].name);
+        target_display(&tlist[i], disp, sizeof disp);
+        no = sapp(names, sizeof names, no, "%s%s", no ? "+" : "", tlist[i].name);
         dno = sapp(display_names, sizeof display_names, dno, "%s%s", dno ? "+" : "", disp);
         mo = sapp(matched_text, sizeof matched_text, mo, "matched target %s: ", disp);
-        mo = target_desc(&targets[i], matched_text, sizeof matched_text, mo);
+        mo = target_desc(&tlist[i], matched_text, sizeof matched_text, mo);
         mo = sapp(matched_text, sizeof matched_text, mo, "\n");
-        const char *dir = targets[i].out_dir[0] ? targets[i].out_dir : job_dir;
+        const char *dir = tlist[i].out_dir[0] ? tlist[i].out_dir : job_dir;
         int seen = 0;
         for (int k = 0; k < n_outs; k++) if (!strcmp(outs[k], dir)) { seen = 1; break; }
-        if (!seen && n_outs < n_targets) outs[n_outs++] = dir;
+        if (!seen && n_outs < nt) outs[n_outs++] = dir;
     }
     char stamp[64], ts[32], fname[4096], text[32768];
     char keyhex[65] = "";
@@ -358,41 +363,65 @@ static int write_hit_files(const uint8_t *matched, int ok, uint64_t cand_index, 
 }
 
 static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const uint8_t pub_gpu[32],
-                       const uint8_t *matched, uint64_t cand_index, const char *addr_uq,
-                       const char *addr_eq) {
+                       uint64_t cand_index, const char *addr_uq, const char *addr_eq) {
     int both = (opt.form == FORM_BOTH);
     const char *addr_shown = (opt.form == FORM_EQ) ? addr_eq : addr_uq;
     mutex_lock(&hit_lock);
-    uint8_t *active = calloc((size_t)(n_targets ? n_targets : 1), 1);
-    if (!active) die(tr("out of memory", "не хватает памяти"));
+    mutex_lock(&stat_lock);
+    TargetSnapshot *live_snap = target_snap_acquire_locked();
+    Target *ts = live_snap ? live_snap->targets : targets;
+    int nt = live_snap ? live_snap->n_targets : n_targets;
+    mutex_unlock(&stat_lock);
+    if (nt <= 0) {
+        mutex_unlock(&hit_lock);
+        target_snap_release(live_snap);
+        return;
+    }
+    uint8_t *matched = calloc((size_t)nt, 1);
+    uint8_t *active = calloc((size_t)nt, 1);
+    if (!matched || !active) {
+        free(matched);
+        free(active);
+        mutex_unlock(&hit_lock);
+        target_snap_release(live_snap);
+        die(tr("out of memory", "не хватает памяти"));
+    }
+    int any_matched = 0;
+    if (both) {
+        any_matched = targets_snap_match_all(live_snap, addr_uq, matched);
+        if (addr_eq[0]) any_matched |= targets_snap_match_all(live_snap, addr_eq, matched);
+    } else {
+        any_matched = targets_snap_match_all(live_snap, addr_shown, matched);
+    }
+    if (!any_matched) {
+        free(matched);
+        free(active);
+        mutex_unlock(&hit_lock);
+        target_snap_release(live_snap);
+        return;
+    }
     int any_active = 0;
     char full_names[512] = ""; // targets dropped because every fitted pattern is full (--all-patterns)
     size_t fno = 0;
     mutex_lock(&stat_lock);
-    for (int i = 0; i < n_targets; i++) {
+    for (int i = 0; i < nt; i++) {
         if (!matched[i]) continue;
         if (both) {
-            // EN: bit 0 = UQ matched and fills a needed pattern; bit 1 = EQ matched and fills one.
-            // EN: Keeping per-form bits avoids reporting UQ+EQ when one form only hit an already-full
-            // EN: --all-patterns variant.
-            // RU: бит 0 = UQ совпал и закрывает нужный шаблон; бит 1 = EQ совпал и закрывает его.
-            // RU: Поформовые биты не дают вывести UQ+EQ, если одна форма совпала лишь с уже полным
-            // RU: вариантом --all-patterns.
-            int mu_need = target_matches(&targets[i], addr_uq) &&
-                          target_fills_pattern_locked(&targets[i], addr_uq);
-            int me_need = target_matches(&targets[i], addr_eq) &&
-                          target_fills_pattern_locked(&targets[i], addr_eq);
-            active[i] = target_done_locked(&targets[i]) ? 0
+            int mu_need = target_matches(&ts[i], addr_uq) &&
+                          target_fills_pattern_locked(&ts[i], addr_uq);
+            int me_need = target_matches(&ts[i], addr_eq) &&
+                          target_fills_pattern_locked(&ts[i], addr_eq);
+            active[i] = target_done_locked(&ts[i]) ? 0
                       : (uint8_t)((mu_need ? 1 : 0) | (me_need ? 2 : 0));
         } else {
-            active[i] = (uint8_t)(!target_done_locked(&targets[i]) &&
-                                  target_fills_pattern_locked(&targets[i], addr_shown));
+            active[i] = (uint8_t)(!target_done_locked(&ts[i]) &&
+                                  target_fills_pattern_locked(&ts[i], addr_shown));
         }
         if (active[i]) {
             any_active = 1;
-        } else if (targets[i].all_patterns) {
+        } else if (ts[i].all_patterns) {
             char disp[MAX_TARGET_LABEL + MAX_TARGET_NAME + 4];
-            target_display(&targets[i], disp, sizeof disp);
+            target_display(&ts[i], disp, sizeof disp);
             fno = sapp(full_names, sizeof full_names, fno, "%s%s", fno ? ", " : "", disp);
         }
     }
@@ -400,21 +429,24 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
     if (!any_active) {
         if (both) {
             int dm_u = 0, dm_e = 0;
-            for (int i = 0; i < n_targets; i++) {
+            for (int i = 0; i < nt; i++) {
                 if (!matched[i]) continue;
-                if (target_matches(&targets[i], addr_uq)) dm_u = 1;
-                if (target_matches(&targets[i], addr_eq)) dm_e = 1;
+                if (target_matches(&ts[i], addr_uq)) dm_u = 1;
+                if (target_matches(&ts[i], addr_eq)) dm_e = 1;
             }
             if (dm_e && !dm_u) addr_shown = addr_eq;
         }
         mutex_unlock(&hit_lock);
+        target_snap_release(live_snap);
         if (full_names[0])
             printf(tr("hit %s matches %s %s but every pattern it fits already has its --count (--all-patterns); not saved\n",
                       "хит %s совпадает с %s %s, но у каждого подходящего шаблона уже есть свой --count (--all-patterns); не сохранён\n"),
                    addr_shown, strchr(full_names, ',') ? tr("targets", "целями") : tr("target", "целью"), full_names);
+        free(matched);
         free(active);
         return;
     }
+    free(matched);
     char phrase[256]; // the searched words: 12 (tg anchor) or 24/12 depending on the mode
     size_t plen = phrase_bytes(idx, nw, phrase);
     char sign_phrase[128] = "";
@@ -454,12 +486,12 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
     if (opt.mode == TG) hexs(sign_pub, 32, signhex);
     int ok = memcmp(priv, priv_gpu, 32) == 0 && memcmp(pub, pub_gpu, 32) == 0;
     int match_uq = 0, match_eq = 0;
-    for (int i = 0; i < n_targets; i++) {
+    for (int i = 0; i < nt; i++) {
         if (!active[i]) continue;
-        int mu = both ? ((active[i] & 1) && target_matches(&targets[i], uq))
-                      : (opt.form == FORM_UQ && target_matches(&targets[i], uq));
-        int me = both ? ((active[i] & 2) && target_matches(&targets[i], eq))
-                      : (opt.form == FORM_EQ && target_matches(&targets[i], eq));
+        int mu = both ? ((active[i] & 1) && target_matches(&ts[i], uq))
+                      : (opt.form == FORM_UQ && target_matches(&ts[i], uq));
+        int me = both ? ((active[i] & 2) && target_matches(&ts[i], eq))
+                      : (opt.form == FORM_EQ && target_matches(&ts[i], eq));
         if (mu) match_uq = 1;
         if (me) match_eq = 1;
         if (!(mu || me)) ok = 0;
@@ -499,6 +531,7 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
         crypto_wipe(priv, sizeof priv);
         free(active);
         mutex_unlock(&hit_lock);
+        target_snap_release(live_snap);
         return;
     }
     // EN: 3. independent verifier (tonutils-go)
@@ -525,36 +558,30 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
         size_t l = strlen(checks);
         snprintf(checks + l, sizeof checks - l, ", verifier not run (--no-verify)");
     }
-    HitFilesOut out = {0}; // EN: zeroed: no field of the summary may stay uninitialized
-                           // RU: обнулена: ни одно поле сводки не должно остаться неинициализированным
-    int wrote = write_hit_files(active, ok, cand_index, nw, phrase, sign_phrase, pubhex, signhex,
+    HitFilesOut out = {0};
+    int wrote = write_hit_files(ts, nt, active, ok, cand_index, nw, phrase, sign_phrase, pubhex, signhex,
                                 uq, eq, checks, shown, matched_form, &out);
-    // EN: Stage 4: the recent-hits summary of THIS hit only (docs/ui.md section 3). Zero-initialized:
-    // EN: files_path_truncated must never stay uninitialized. Strictly no cumulative values here
-    // EN: (hit_files[], hits_found, verified, targets[i].hits) and no phrase or key. index is filled
-    // EN: for the deterministic mode only - random is not published at all. ts is formatted before
-    // EN: stat_lock because publish does no formatting; targets hold the indices of the active
-    // EN: targets of this hit (more than STATUS_HIT_TARGETS_MAX keep the first ones, by design,
-    // EN: no flag).
-    // RU: Stage 4: сводка recent_hits только про ЭТОТ хит (docs/ui.md раздел 3). С обнулением:
-    // RU: files_path_truncated не должен остаться неинициализированным. Строго никаких
-    // RU: накопительных значений (hit_files[], hits_found, verified, targets[i].hits), фразы и ключа.
-    // RU: index заполняется только в детерминированном режиме - random не публикуется вовсе. ts
-    // RU: форматируется до stat_lock, потому что публикация ничего не форматирует; targets содержат
-    // RU: индексы активных целей этого хита (сверх STATUS_HIT_TARGETS_MAX сохраняются первые, по
-    // RU: дизайну, без флага).
     StatusHit hit = {0};
     if (det.enabled) {
         hit.index = cand_index;
         snprintf(hit.uq, sizeof hit.uq, "%s", uq);
         snprintf(hit.eq, sizeof hit.eq, "%s", eq);
-        for (int i = 0; i < n_targets && hit.n_targets < STATUS_HIT_TARGETS_MAX; i++)
-            if (active[i]) hit.targets[hit.n_targets++] = (uint16_t)i;
+        size_t lpos = 0;
+        for (int i = 0; i < nt && hit.n_targets < STATUS_HIT_TARGETS_MAX; i++) {
+            if (!active[i]) continue;
+            hit.targets[hit.n_targets++] = (uint16_t)i;
+            size_t ll = strlen(ts[i].label);
+            if (lpos + ll + 1 <= sizeof hit.target_labels) {
+                memcpy(hit.target_labels + lpos, ts[i].label, ll + 1);
+                lpos += ll + 1;
+                hit.n_target_labels++;
+            }
+        }
+        hit.target_labels_len = (int)lpos;
         hit.verified = ok;
         hit.saved = wrote;
         for (int k = 0; k < out.n_stored; k++)
-            snprintf(hit.files[k], sizeof hit.files[0], "%s", out.paths[k]); // EN: row by row, only the stored ones
-                                                                            // RU: построчно, только сохранённые
+            snprintf(hit.files[k], sizeof hit.files[0], "%s", out.paths[k]);
         hit.n_files = out.n_stored;
         hit.files_truncated = out.n_written > STATUS_HIT_FILES_MAX;
         hit.files_path_truncated = out.path_truncated;
@@ -562,26 +589,33 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
     }
     if (wrote) {
         mutex_lock(&stat_lock);
-        for (int i = 0; i < n_targets; i++)
+        int swapped = (live_snap != NULL && target_snap_peek_locked() != live_snap);
+        for (int i = 0; i < nt; i++)
             if (active[i]) {
-                targets[i].hits++;
-                if (both) target_count_pattern_hits_locked_both(&targets[i], uq, eq);
-                else target_count_pattern_hits_locked(&targets[i], shown);
+                ts[i].hits++;
+                if (both) {
+                    if ((active[i] & 3) == 3) target_count_pattern_hits_locked_both(&ts[i], uq, eq);
+                    else if (active[i] & 1) target_count_pattern_hits_locked(&ts[i], uq);
+                    else if (active[i] & 2) target_count_pattern_hits_locked(&ts[i], eq);
+                } else {
+                    target_count_pattern_hits_locked(&ts[i], shown);
+                }
+                if (!swapped && live_snap && targets != ts && live_snap->gen == 0 && i < n_targets) {
+                    targets[i].hits = ts[i].hits;
+                    for (int k = 0; k < ts[i].n_pre && k < targets[i].n_pre; k++)
+                        targets[i].pre_hits[k] = ts[i].pre_hits[k];
+                    for (int k = 0; k < ts[i].n_suf && k < targets[i].n_suf; k++)
+                        targets[i].suf_hits[k] = ts[i].suf_hits[k];
+                }
+                if (swapped)
+                    targets_propagate_hit_locked(live_snap, i, both, active[i], uq, eq, shown);
             }
         hits_found++;
         if (ok) verified++;
-        // EN: Stage 4: publish into the existing section, after the counters (docs/architecture.md
-        // EN: rule 5); deterministic mode only, ambiguous skips and !any_active never reach this point
-        // RU: Stage 4: публикация в существующей секции, после счётчиков (docs/architecture.md,
-        // RU: правило 5); только детерминированный режим; ambiguous-skip и !any_active сюда не доходят
         if (det.enabled) status_hit_publish(&hit);
         mutex_unlock(&stat_lock);
     } else if (ok) {
         mutex_lock(&stat_lock);
-        // EN: Stage 4: verified but nothing was saved - do not increment verified (must not exceed
-        // EN: hits_found); publish the same summary with saved=false, empty files and both flags false.
-        // RU: Stage 4: проверен, но ничего не сохранено - verified не увеличиваем (не должен
-        // RU: превышать hits_found); публикуем сводку с saved=false и пустыми files.
         if (det.enabled) status_hit_publish(&hit);
         mutex_unlock(&stat_lock);
     }
@@ -599,35 +633,44 @@ static void handle_hit(const int *idx, int nw, const uint8_t priv_gpu[32], const
     fflush(stdout);
     free(active);
     mutex_unlock(&hit_lock);
+    target_snap_release(live_snap);
 }
 
-int candidate_matches_pub(const uint8_t pub_gpu[32]) {
-    if (!n_targets) return 0;
+int candidate_matches_pub_snap(const uint8_t pub_gpu[32], const TargetSnapshot *snap) {
+    int nt = snap ? snap->n_targets : n_targets;
+    if (nt <= 0) return 0;
     uint8_t id[32];
     char addr_uq[49] = "", addr_eq[49] = "";
     account_id_for_mode(pub_gpu, id);
     if (opt.form == FORM_BOTH) {
         friendly(id, 0, addr_uq);
-        if (targets_have_suffix()) friendly(id, 1, addr_eq);
+        if (targets_snap_have_suffix(snap)) friendly(id, 1, addr_eq);
     } else if (opt.form == FORM_EQ) {
         friendly(id, 1, addr_eq);
     } else {
         friendly(id, 0, addr_uq);
     }
     uint8_t stack_matched[1024];
-    uint8_t *matched = n_targets <= (int)sizeof stack_matched
+    uint8_t *matched = nt <= (int)sizeof stack_matched
                            ? stack_matched
-                           : malloc((size_t)n_targets);
+                           : malloc((size_t)nt);
     if (!matched) die(tr("out of memory", "не хватает памяти"));
-    memset(matched, 0, (size_t)n_targets);
+    memset(matched, 0, (size_t)nt);
     int any;
     if (opt.form == FORM_BOTH) {
-        any = targets_match_all(addr_uq, matched);
-        if (!any && addr_eq[0]) any = targets_match_all(addr_eq, matched);
+        any = targets_snap_match_all(snap, addr_uq, matched);
+        if (!any && addr_eq[0]) any = targets_snap_match_all(snap, addr_eq, matched);
     } else {
-        any = targets_match_all(opt.form == FORM_EQ ? addr_eq : addr_uq, matched);
+        any = targets_snap_match_all(snap, opt.form == FORM_EQ ? addr_eq : addr_uq, matched);
     }
     if (matched != stack_matched) free(matched);
+    return any;
+}
+
+int candidate_matches_pub(const uint8_t pub_gpu[32]) {
+    TargetSnapshot *snap = target_snap_acquire();
+    int any = candidate_matches_pub_snap(pub_gpu, snap);
+    target_snap_release(snap);
     return any;
 }
 
@@ -636,9 +679,10 @@ void finish(const int *idx, int nw, const uint8_t priv[32], const uint8_t pub_gp
     uint8_t id[32];
     char addr_uq[49] = "", addr_eq[49] = "";
     account_id_for_mode(pub, id);
+    TargetSnapshot *snap = opt.dump ? NULL : target_snap_acquire();
     if (opt.form == FORM_BOTH) {
         friendly(id, 0, addr_uq);
-        if (targets_have_suffix()) friendly(id, 1, addr_eq);
+        if (targets_snap_have_suffix(snap)) friendly(id, 1, addr_eq);
     } else if (opt.form == FORM_EQ) {
         friendly(id, 1, addr_eq);
     } else {
@@ -674,33 +718,20 @@ void finish(const int *idx, int nw, const uint8_t priv[32], const uint8_t pub_gp
         mutex_unlock(&hit_lock);
         return;
     }
-    if (n_targets) {
-        // EN: a fixed buffer keeps the per-candidate path allocation-free for up to 1024 targets
-        // EN: (1 KB of stack); the heap covers anything beyond instead of an unbounded stack
-        // EN: frame (VLA is optional in C11).
-        // RU: фиксированный буфер держит покандидатный путь без выделений до 1024 целей
-        // RU: (1 КБ стека); сверх этого куча вместо неограниченного кадра стека (VLA
-        // RU: опциональны в C11).
-        uint8_t stack_matched[1024];
-        uint8_t *matched = n_targets <= (int)sizeof stack_matched
-                               ? stack_matched
-                               : malloc((size_t)n_targets);
-        if (!matched) die(tr("out of memory", "не хватает памяти"));
-        memset(matched, 0, (size_t)n_targets);
+    int nt = snap ? snap->n_targets : n_targets;
+    if (nt > 0) {
         int any;
         if (opt.form == FORM_BOTH) {
-            any = targets_match_all(addr_uq, matched);
-            if (addr_eq[0]) any |= targets_match_all(addr_eq, matched);
+            any = targets_snap_match_all(snap, addr_uq, NULL);
+            if (!any && addr_eq[0]) any = targets_snap_match_all(snap, addr_eq, NULL);
         } else {
-            any = targets_match_all(opt.form == FORM_EQ ? addr_eq : addr_uq, matched);
+            any = targets_snap_match_all(snap, opt.form == FORM_EQ ? addr_eq : addr_uq, NULL);
         }
-        // EN: when targets_have_suffix() is false, addr_eq is empty and prefixes match identically
-        // EN: on UQ and EQ; handle_hit() re-derives both true addresses before writing hit files.
-        // RU: если targets_have_suffix() == 0, addr_eq пуст и префиксы одинаковы для UQ и EQ;
-        // RU: handle_hit() заново выводит оба настоящих адреса перед записью файлов хита.
-        if (any) handle_hit(idx, nw, priv, pub, matched, cand_index, addr_uq,
+        target_snap_release(snap);
+        if (any) handle_hit(idx, nw, priv, pub, cand_index, addr_uq,
                             addr_eq[0] ? addr_eq : addr_uq);
-        if (matched != stack_matched) free(matched);
+    } else {
+        target_snap_release(snap);
     }
 }
 
@@ -712,17 +743,29 @@ void finish(const int *idx, int nw, const uint8_t priv[32], const uint8_t pub_gp
 // RU: Буфер выделяется один раз на процесс (за сессию пишется не больше одного отчёта).
 static char *stop_text;
 static size_t stop_text_cap;
+// EN: Guarded by finish_lock; prevents hits_preallocate_stop_buffer() from reallocating
+// EN: stop_text while win_ctrl_handler or another thread is writing the stop report.
+// RU: Под finish_lock; не даёт hits_preallocate_stop_buffer() перевыделить stop_text,
+// RU: пока win_ctrl_handler или другой поток пишет stop-отчёт.
+static int save_started = 0;
 
 static char *stop_text_reserve(int in_handler) {
     if (in_handler) return stop_text;
+    TargetSnapshot *snap = target_snap_acquire();
+    const Target *ts = snap ? snap->targets : targets;
+    int nt = snap ? snap->n_targets : n_targets;
     size_t need = 32768;
-    for (int i = 0; i < n_targets; i++) {
-        const Target *t = &targets[i];
+    for (int i = 0; i < nt; i++) {
+        const Target *t = &ts[i];
         need += 512 + strlen(t->name) + strlen(t->label) + strlen(t->out_dir);
         for (int k = 0; k < t->n_pre; k++) need += 2 * strlen(t->pre[k].str) + 96;
         for (int k = 0; k < t->n_suf; k++) need += 2 * strlen(t->suf[k].str) + 96;
+        need += (size_t)t->n_excl * 280;
     }
-    need += (size_t)n_hit_files * 512 + strlen(hits_dev_summary);
+    target_snap_release(snap);
+    // EN: Fixed cap matching hit_files[64] avoids racing write_hit_files() on n_hit_files.
+    // RU: Фиксированный предел hit_files[64] исключает гонку с write_hit_files() на n_hit_files.
+    need += 64u * 512u + strlen(hits_dev_summary);
     if (need > stop_text_cap) {
         char *p = realloc(stop_text, need);
         if (!p) return NULL;
@@ -733,7 +776,9 @@ static char *stop_text_reserve(int in_handler) {
 }
 
 void hits_preallocate_stop_buffer(void) {
-    (void)stop_text_reserve(0);
+    mutex_lock(&finish_lock);
+    if (!save_started) (void)stop_text_reserve(0);
+    mutex_unlock(&finish_lock);
 }
 
 static void write_stop_file(const char *reason, int in_handler) {
@@ -746,6 +791,9 @@ static void write_stop_file(const char *reason, int in_handler) {
     size_t cap = stop_text_cap;
     ts_name(ts, sizeof ts);
     ts_iso(stamp, sizeof stamp);
+    TargetSnapshot *snap = target_snap_acquire();
+    const Target *tlist = snap ? snap->targets : targets;
+    int nt = snap ? snap->n_targets : n_targets;
     mutex_lock(&stat_lock);
     double done = total_done;
     int hits = verified;
@@ -778,9 +826,9 @@ static void write_stop_file(const char *reason, int in_handler) {
     if (!in_handler && hits_dev_summary[0])
         o = sapp(text, cap, o, "%s", hits_dev_summary);
     o = sapp(text, cap, o, tr("wallet: %s\n", "кошелёк: %s\n"), wallet_desc());
-    o = sapp(text, cap, o, tr("targets (%d):\n", "цели (%d):\n"), n_targets);
-    for (int i = 0; i < n_targets; i++) {
-        const Target *t = &targets[i];
+    o = sapp(text, cap, o, tr("targets (%d):\n", "цели (%d):\n"), nt);
+    for (int i = 0; i < nt; i++) {
+        const Target *t = &tlist[i];
         char disp[MAX_TARGET_LABEL + MAX_TARGET_NAME + 4];
         target_display(t, disp, sizeof disp);
         mutex_lock(&stat_lock);
@@ -858,6 +906,7 @@ static void write_stop_file(const char *reason, int in_handler) {
     }
     if (write_new_secret(path, (const uint8_t *)text, o) == 0) snprintf(g_stop_path, sizeof g_stop_path, "%s", path);
     crypto_wipe(text, o);
+    target_snap_release(snap);
 }
 
 // EN: Saves the checkpoint, writes the stop report and prints the closing summary. Called from the
@@ -868,7 +917,6 @@ static void write_stop_file(const char *reason, int in_handler) {
 // RU: Обработчик сигнала не должен печатать, поэтому при in_handler сводка в консоль не выводится.
 void save_all_and_report_status(const char *reason, StatusState final_state,
                                 const char *status_reason, int in_handler) {
-    static int save_started = 0;
     int save_failed = 0;
     int did_work = 0;
     mutex_lock(&finish_lock);

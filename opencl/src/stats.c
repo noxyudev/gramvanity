@@ -56,23 +56,38 @@ void target_count_pattern_hits_locked_both(Target *t, const char uq[49], const c
 
 int all_targets_done(void) {
     int done = 1;
+    int nt = 0;
     mutex_lock(&stat_lock);
-    for (int i = 0; i < n_targets; i++)
-        if (!target_done_locked(&targets[i])) { done = 0; break; }
+    const TargetSnapshot *snap = target_snap_peek_locked();
+    const Target *ts = snap ? snap->targets : targets;
+    nt = snap ? snap->n_targets : n_targets;
+    for (int i = 0; i < nt; i++)
+        if (!target_done_locked(&ts[i])) { done = 0; break; }
     mutex_unlock(&stat_lock);
-    return n_targets > 0 && done;
+    return nt > 0 && done;
 }
 
 double expected_tries_remaining(int *active_out) {
     int active = 0;
     double miss = 1;
     mutex_lock(&stat_lock);
-    for (int i = 0; i < n_targets; i++) {
-        if (target_done_locked(&targets[i])) continue;
+    const TargetSnapshot *snap = target_snap_peek_locked();
+    const Target *ts = snap ? snap->targets : targets;
+    int nt = snap ? snap->n_targets : n_targets;
+    for (int i = 0; i < nt; i++) {
+        if (target_done_locked(&ts[i])) continue;
         active++;
-        miss *= 1 - target_probability(&targets[i]);
+        double p = (snap && snap->cached_prob) ? snap->cached_prob[i] : target_probability(&ts[i]);
+        miss *= 1 - p;
     }
     mutex_unlock(&stat_lock);
     if (active_out) *active_out = active;
     return miss < 1 ? 1 / (1 - miss) : INFINITY;
+}
+
+TargetSnapshot *target_snap_acquire(void) {
+    mutex_lock(&stat_lock);
+    TargetSnapshot *snap = target_snap_acquire_locked();
+    mutex_unlock(&stat_lock);
+    return snap;
 }

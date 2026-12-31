@@ -70,6 +70,21 @@ func TestSettingsRoundTripAndDefaults(t *testing.T) {
 	if _, err := st.SaveSettings(bad5); err == nil {
 		t.Fatal("expected error for invalid animation_level")
 	}
+
+	// All 9 supported UI languages validate and persist; unknown codes fail.
+	for _, code := range []string{"en", "ru", "uk", "zh-CN", "es", "tr", "pt-BR", "fa", "ar"} {
+		cand := reloaded
+		cand.Lang = code
+		savedLang, err := st.SaveSettings(cand)
+		if err != nil || savedLang.Lang != code {
+			t.Fatalf("expected lang %q to save, got %+v err=%v", code, savedLang, err)
+		}
+	}
+	badLang := reloaded
+	badLang.Lang = "xx-YY"
+	if _, err := st.SaveSettings(badLang); err == nil {
+		t.Fatal("expected error for unsupported lang xx-YY")
+	}
 }
 
 func TestBenchProfileMatchingFallbackOrder(t *testing.T) {
@@ -429,5 +444,29 @@ func TestBenchProfileCPUDedupAndTierAveraging(t *testing.T) {
 	})
 	if p == nil || q != "exact" || p.Rate != 410000 {
 		t.Fatalf("expected averaged exact rate 410000, got p=%+v q=%q", p, q)
+	}
+}
+
+func TestSettingsDefaultPriorityValidation(t *testing.T) {
+	s := DefaultSettings()
+	if s.DefaultPriority != "normal" {
+		t.Fatalf("expected default_priority=normal, got %q", s.DefaultPriority)
+	}
+	for _, okP := range []string{"", "below", "normal", "above", "high"} {
+		cp := DefaultSettings()
+		cp.DefaultPriority = okP
+		if err := cp.Validate(); err != nil {
+			t.Fatalf("priority %q unexpectedly failed: %v", okP, err)
+		}
+		if okP == "" && cp.DefaultPriority != "normal" {
+			t.Fatalf("empty priority should normalize to normal, got %q", cp.DefaultPriority)
+		}
+	}
+	for _, badP := range []string{"realtime", "idle", "HIGH", "0"} {
+		cp := DefaultSettings()
+		cp.DefaultPriority = badP
+		if err := cp.Validate(); err == nil {
+			t.Fatalf("priority %q should have failed validation", badP)
+		}
 	}
 }

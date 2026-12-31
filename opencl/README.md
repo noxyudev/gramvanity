@@ -131,6 +131,7 @@ Every option in one place (the program explains each in `--help` output and the 
 --count N                         (per target/default)
 --out DIR                         (job folder before the first target; hit dir inside a target)
 --threads N                       --power N             --device N
+--priority below|normal|above|high                      --targets-file PATH
 --list-devices                    --bench SEC           --verify / --no-verify
 --dump N FILE
 --start-offset N                  --tries N             --checkpoint FILE
@@ -146,6 +147,8 @@ Every option in one place (the program explains each in `--help` output and the 
 
 - `--threads N` — CPU threads for address checking and hit verification (default: all logical CPUs).
 - `--power N` — keep the GPU and CPU busy N% of the time (default 65, `100` = no limit).
+- `--priority below|normal|above|high` — OS process scheduling priority (default `normal`; `realtime` is never accepted). On Windows, CPU worker threads keep a lower relative thread priority when raised to `above`/`high`.
+- `--targets-file PATH` — pre-register a local ASCII path for zero-downtime live target hot-reload triggered by `reload <seq>` over `--control` (normal deterministic search only).
 - `--device N` — use GPU number N from `--list-devices`.
 - `--lang en|ru` — language of human-readable messages (default `en`; also `GRAMVANITY_LANG`).
 - `--no-verify` — skip the external verifier. The CPU re-derivation of every hit still runs.
@@ -158,7 +161,7 @@ Every option in one place (the program explains each in `--help` output and the 
   fresh key — see "Consolidating jobs" in the main README.
 - `--status PATH` — write machine-readable `status.json` v1 atomically (opt-in; normal deterministic search only).
 - `--status-interval MS` — status write period in milliseconds (`100..3600000`, default `2000`; requires `--status`).
-- `--control PATH` — poll a local stop-control file containing `stop` (opt-in; normal deterministic search only).
+- `--control PATH` — poll a local control file accepting `stop`, `power <1..100>`, `priority below|normal|above|high`, and `reload <uint64_seq>` (opt-in; normal deterministic search only).
 - `--pattern-info` — print CPU-only target probability/expectation estimates as JSON and exit without touching the GPU or taking the GPU lock.
 - `--json` — machine-readable JSON v1 output for `--list-devices`, `--checkpoint-info`, `--reveal` and `--derive` (no-op with `--pattern-info`).
 - `GRAMVANITY_DEBUG=1` — environment variable; prints batch size and kernel-length tuning for every

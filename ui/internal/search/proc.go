@@ -68,9 +68,10 @@ type Supervisor struct {
 	termWait time.Duration
 
 	mu        sync.Mutex
-	pollMu    sync.Mutex // serializes pollOnce calls (lock order: pollMu -> {persistMu, ctrlMu} -> mu; mu is always leaf)
+	pollMu    sync.Mutex // serializes pollOnce calls (lock order: pollMu -> {persistMu, ctrlMu} -> uiJobMu -> mu; mu is always leaf)
 	persistMu sync.Mutex // serializes InstanceRecord disk writes (lock order: persistMu -> mu; mu is always leaf)
-	ctrlMu    sync.Mutex // serializes control-file disk writes (lock order: ctrlMu -> mu; mu is always leaf)
+	ctrlMu    sync.Mutex // serializes control-file disk writes (lock order: ctrlMu -> uiJobMu -> mu; mu is always leaf)
+	uiJobMu   sync.Mutex // serializes ui-job.json disk writes (lock order: uiJobMu -> mu; mu is always leaf)
 	started   bool
 	closed    bool
 	starting  bool
@@ -82,10 +83,15 @@ type Supervisor struct {
 }
 
 type managedJob struct {
-	jobID           string
-	jobDir          string
-	launchID        string
-	controlPath     string
+	jobID            string
+	jobDir           string
+	launchID         string
+	controlPath      string
+	targetsFilePath  string
+	reloadSeq        uint64
+	pendingReloadSeq uint64
+	pendingTargets   []TargetSpec
+	pendingUITargets []TargetSpec
 	statusPath      string
 	logPath         string
 	pid             int
@@ -137,6 +143,9 @@ func cloneTargets(src []TargetSpec) []TargetSpec {
 		if len(t.Suffixes) > 0 {
 			out[i].Suffixes = append([]string(nil), t.Suffixes...)
 		}
+		if len(t.Excludes) > 0 {
+			out[i].Excludes = append([]string(nil), t.Excludes...)
+		}
 		if t.Group != nil {
 			g := *t.Group
 			out[i].Group = &g
@@ -160,7 +169,9 @@ func statusChanged(prev, next *Status) bool {
 		return prev != next
 	}
 	if prev.TS != next.TS || prev.State != next.State || prev.Phrases != next.Phrases ||
-		prev.Power != next.Power || prev.Hits != next.Hits || prev.Verified != next.Verified ||
+		prev.Power != next.Power || prev.Priority != next.Priority ||
+		prev.TargetsGen != next.TargetsGen || prev.ReloadSeq != next.ReloadSeq || prev.ReloadError != next.ReloadError ||
+		prev.Hits != next.Hits || prev.Verified != next.Verified ||
 		prev.Skipped != next.Skipped || prev.Rate != next.Rate || prev.Message != next.Message ||
 		len(prev.RecentHits) != len(next.RecentHits) || len(prev.Targets) != len(next.Targets) ||
 		len(prev.Devices) != len(next.Devices) {
@@ -543,11 +554,13 @@ func (s *Supervisor) Start(spec SearchSpec) (ActiveView, error) {
 	preExistingDir := dirExists(jobDir)
 	statusPath := filepath.Join(jobDir, "status.json")
 	controlPath := filepath.Join(jobDir, "control-"+jobLaunchID+".txt")
+	targetsFilePath := filepath.Join(jobDir, "live-targets-"+jobLaunchID+".txt")
 	spec.StatusPath = statusPath
 	if spec.StatusInterval == 0 {
 		spec.StatusInterval = 2000
 	}
 	spec.ControlPath = controlPath
+	spec.TargetsFilePath = targetsFilePath
 
 	argv, err := BuildSearchArgs(spec)
 	if err != nil {
@@ -656,11 +669,12 @@ func (s *Supervisor) Start(spec SearchSpec) (ActiveView, error) {
 		createdTS = resumeCreated
 	}
 	j := &managedJob{
-		jobID:          jobID,
-		jobDir:         jobDir,
-		launchID:       jobLaunchID,
-		controlPath:    controlPath,
-		statusPath:     statusPath,
+		jobID:           jobID,
+		jobDir:          jobDir,
+		launchID:        jobLaunchID,
+		controlPath:     controlPath,
+		targetsFilePath: targetsFilePath,
+		statusPath:      statusPath,
 		logPath:        logPath,
 		phase:          "preparing",
 		spec:           cloneSearchSpec(spec),
@@ -934,6 +948,11 @@ func (s *Supervisor) SetPower(power int) (ActiveView, error) {
 		s.mu.Unlock()
 		return v, errors.New("live power control is unavailable (no control file)")
 	}
+	if j.pendingReloadSeq > 0 {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, errors.New("target hot-reload is still applying; try again in a moment")
+	}
 	controlPath := j.controlPath
 	jobDir := j.jobDir
 	ready := !j.preExistingDir || j.confirmedOwnDir
@@ -955,6 +974,147 @@ func (s *Supervisor) SetPower(power int) (ActiveView, error) {
 	s.mu.Unlock()
 	s.broadcast(v)
 	return v, nil
+}
+
+// SetPriority sends a live OS process priority update over the control file.
+func (s *Supervisor) SetPriority(prio string) (ActiveView, error) {
+	if !IsValidPriority(prio) {
+		return s.View(), fmt.Errorf("invalid priority: %q (expected below, normal, above or high)", prio)
+	}
+	s.ctrlMu.Lock()
+	defer s.ctrlMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, errors.New("supervisor is shutting down")
+	}
+	j := s.active
+	if j == nil || j.exited {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, errors.New("no active search")
+	}
+	if j.readOnly {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, errors.New("job is read-only (controlled by another UI instance)")
+	}
+	if j.stopSent {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, errors.New("search is stopping")
+	}
+	if j.controlPath == "" {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, errors.New("live priority control is unavailable (no control file)")
+	}
+	if j.pendingReloadSeq > 0 {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, errors.New("target hot-reload is still applying; try again in a moment")
+	}
+	controlPath := j.controlPath
+	jobDir := j.jobDir
+	ready := !j.preExistingDir || j.confirmedOwnDir
+	s.mu.Unlock()
+
+	if !ready || !dirExists(jobDir) {
+		return s.View(), errors.New("search is still starting; try again in a moment")
+	}
+	payload := fmt.Sprintf("priority %s\n", prio)
+	if err := lock.WriteFileAtomic(controlPath, []byte(payload), false); err != nil {
+		return s.View(), fmt.Errorf("write control priority: %w", err)
+	}
+
+	s.mu.Lock()
+	if s.active == j && !j.exited && !j.stopSent {
+		j.spec.Priority = prio
+	}
+	v := s.snapshotLocked()
+	s.mu.Unlock()
+	s.broadcast(v)
+	return v, nil
+}
+
+// ReloadTargets atomically writes the pre-registered live targets file, updates ui-job.json,
+// and triggers an in-process zero-downtime hot-reload in C via `reload <seq>`.
+func (s *Supervisor) ReloadTargets(targets []TargetSpec, uiTargets []TargetSpec) (ActiveView, uint64, error) {
+	payload, err := FormatLiveTargets(targets)
+	if err != nil {
+		return s.View(), 0, err
+	}
+	s.ctrlMu.Lock()
+	defer s.ctrlMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, 0, errors.New("supervisor is shutting down")
+	}
+	j := s.active
+	if j == nil || j.exited {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, 0, errors.New("no active search")
+	}
+	if j.readOnly {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, 0, errors.New("job is read-only (controlled by another UI instance)")
+	}
+	if j.stopSent {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, 0, errors.New("search is stopping")
+	}
+	if j.controlPath == "" || j.targetsFilePath == "" {
+		v := s.snapshotLocked()
+		s.mu.Unlock()
+		return v, 0, errors.New("live target hot-reload is unavailable for this job")
+	}
+	controlPath := j.controlPath
+	targetsFilePath := j.targetsFilePath
+	jobDir := j.jobDir
+	ready := !j.preExistingDir || j.confirmedOwnDir
+	nextSeq := j.reloadSeq + 1
+	if j.lastStatus != nil && j.lastStatus.ReloadSeq >= nextSeq {
+		nextSeq = j.lastStatus.ReloadSeq + 1
+	}
+	if j.lastStatus != nil && j.lastStatus.TargetsGen >= nextSeq {
+		nextSeq = j.lastStatus.TargetsGen + 1
+	}
+	s.mu.Unlock()
+
+	if !ready || !dirExists(jobDir) {
+		return s.View(), 0, errors.New("search is still starting; try again in a moment")
+	}
+	if err := lock.WriteFileAtomic(targetsFilePath, payload, false); err != nil {
+		return s.View(), 0, fmt.Errorf("write live targets file: %w", err)
+	}
+	ctrlPayload := fmt.Sprintf("reload %d\n", nextSeq)
+	if err := lock.WriteFileAtomic(controlPath, []byte(ctrlPayload), false); err != nil {
+		return s.View(), 0, fmt.Errorf("write control reload: %w", err)
+	}
+
+	s.mu.Lock()
+	if s.active == j && !j.exited && !j.stopSent {
+		j.reloadSeq = nextSeq
+		j.pendingReloadSeq = nextSeq
+		j.pendingTargets = cloneTargets(targets)
+		if len(uiTargets) > 0 {
+			j.pendingUITargets = cloneTargets(uiTargets)
+		} else {
+			j.pendingUITargets = nil
+		}
+	}
+	v := s.snapshotLocked()
+	s.mu.Unlock()
+	s.broadcast(v)
+	return v, nextSeq, nil
 }
 
 func (s *Supervisor) escalateStop(j *managedJob) {
@@ -1423,14 +1583,35 @@ func (s *Supervisor) tryAdoptCandidate(c adoptCandidate, allowReadOnly bool) boo
 	}
 
 	var adoptedSpec SearchSpec
-	if prev, ok := readUIJobSpec(c.jobDir); ok {
-		adoptedSpec = prev
+	var adoptedTargetsFile string
+	adoptedCreated := float64(time.Now().UnixMilli()) / 1000.0
+	var adoptedMerged bool
+	var adoptedMergedFrom []string
+	var adoptedMergedDone string
+	var adoptedMergedHits int
+	var adoptedArgv []string
+	if prevMeta, ok := readUIJobMeta(c.jobDir); ok {
+		adoptedSpec = prevMeta.Spec
+		if prevMeta.Created > 0 {
+			adoptedCreated = prevMeta.Created
+		}
+		adoptedMerged = prevMeta.Merged
+		adoptedMergedFrom = append([]string(nil), prevMeta.MergedFrom...)
+		adoptedMergedDone = prevMeta.MergedDone
+		adoptedMergedHits = prevMeta.MergedHits
+		adoptedArgv = append([]string(nil), prevMeta.Argv...)
+		if prevMeta.Spec.TargetsFilePath != "" {
+			if clean, verr := lock.ValidateManagedPath(s.appRoot, prevMeta.Spec.TargetsFilePath, true); verr == nil {
+				adoptedTargetsFile = clean
+			}
+		}
 	}
 	j := &managedJob{
 		jobID:           c.jobID,
 		jobDir:          c.jobDir,
 		launchID:        c.launchID,
 		controlPath:     c.controlPath,
+		targetsFilePath: adoptedTargetsFile,
 		statusPath:      c.statusPath,
 		logPath:         c.logPath,
 		pid:             c.pid,
@@ -1438,13 +1619,18 @@ func (s *Supervisor) tryAdoptCandidate(c adoptCandidate, allowReadOnly bool) boo
 		run:             run,
 		phase:           "running",
 		spec:            adoptedSpec,
+		argv:            adoptedArgv,
+		merged:          adoptedMerged,
+		mergedFrom:      adoptedMergedFrom,
+		mergedDone:      adoptedMergedDone,
+		mergedHits:      adoptedMergedHits,
 		adopted:         true,
 		readOnly:        readOnly,
 		confirmedOwnDir: true,
 		claim:           claim,
 		uiJobWritten:    true,
 		lastStatus:      st,
-		created:         float64(time.Now().UnixMilli()) / 1000.0,
+		created:         adoptedCreated,
 	}
 	s.mu.Lock()
 	s.active = j
@@ -1496,17 +1682,6 @@ func (s *Supervisor) pollOnce() {
 	jRun := j.run
 	preExisting := j.preExistingDir
 	confirmedOwn := j.confirmedOwnDir
-	created := j.created
-	merged := j.merged
-	mergedFrom := append([]string(nil), j.mergedFrom...)
-	mergedDone := j.mergedDone
-	mergedHits := j.mergedHits
-	var specCopy SearchSpec
-	var argvCopy []string
-	if !uiJobWritten {
-		specCopy = cloneSearchSpec(j.spec)
-		argvCopy = append([]string(nil), j.argv...)
-	}
 	s.mu.Unlock()
 
 	changed := false
@@ -1534,6 +1709,7 @@ func (s *Supervisor) pollOnce() {
 	}
 
 	// Step B: read status.json ONLY if it matches THIS pid (and run if known).
+	var commitReloadSeq uint64
 	if statusPath != "" {
 		if st, err := ReadStatusFile(statusPath); err == nil {
 			if st.PID == pid && (jRun == "" || st.Run == jRun) {
@@ -1557,32 +1733,89 @@ func (s *Supervisor) pollOnce() {
 							needPersist = true
 						}
 					}
+					// Reconcile pending live target reload ONLY once C acknowledges it in status.json.
+					if j.pendingReloadSeq > 0 {
+						if st.TargetsGen >= j.pendingReloadSeq && st.ReloadError == "" {
+							commitReloadSeq = j.pendingReloadSeq
+						} else if st.ReloadSeq >= j.pendingReloadSeq && st.ReloadError != "" {
+							j.pendingReloadSeq = 0
+							j.pendingTargets = nil
+							j.pendingUITargets = nil
+							changed = true
+						}
+					}
 				}
 				s.mu.Unlock()
 			}
 		}
 	}
 
+	// Commit accepted live target reload to j.spec and ui-job.json under pollMu -> uiJobMu -> mu.
+	if commitReloadSeq > 0 {
+		var metaCopy *UIJobMetadata
+		s.uiJobMu.Lock()
+		s.mu.Lock()
+		if s.active == j && !j.exited && j.pendingReloadSeq == commitReloadSeq {
+			j.spec.Targets = cloneTargets(j.pendingTargets)
+			if len(j.pendingUITargets) > 0 {
+				j.spec.UITargets = cloneTargets(j.pendingUITargets)
+			} else {
+				j.spec.UITargets = nil
+			}
+			j.pendingReloadSeq = 0
+			j.pendingTargets = nil
+			j.pendingUITargets = nil
+			changed = true
+			if j.uiJobWritten {
+				mc := UIJobMetadata{
+					V:          1,
+					JobID:      j.jobID,
+					LaunchID:   j.launchID,
+					Created:    j.created,
+					Merged:     j.merged,
+					MergedFrom: append([]string(nil), j.mergedFrom...),
+					MergedDone: j.mergedDone,
+					MergedHits: j.mergedHits,
+					Spec:       cloneSearchSpec(j.spec),
+					Argv:       append([]string(nil), j.argv...),
+				}
+				metaCopy = &mc
+			}
+		}
+		s.mu.Unlock()
+		if metaCopy != nil {
+			if b, merr := json.MarshalIndent(metaCopy, "", "  "); merr == nil {
+				_ = lock.WriteFileAtomic(filepath.Join(jobDir, "ui-job.json"), append(b, '\n'), true)
+			}
+		}
+		s.uiJobMu.Unlock()
+	}
+
 	// Step C: once C owns jobDir (new folder appeared OR resume run confirmed), write ui-job.json, claim, flush earlyStop.
 	if dirExists(jobDir) && (!preExisting || confirmedOwn) {
 		if !uiJobWritten {
-			// Guard against writing ui-job.json after exit.
+			// Serialize with ReloadTargets() and snapshot fresh j.spec under uiJobMu -> mu
+			// so a concurrent live target reload is never overwritten with stale pre-reload targets.
+			s.uiJobMu.Lock()
 			s.mu.Lock()
-			stillLive := s.active == j && !j.exited
-			s.mu.Unlock()
+			stillLive := s.active == j && !j.exited && !j.uiJobWritten
+			var meta UIJobMetadata
 			if stillLive {
-				meta := UIJobMetadata{
+				meta = UIJobMetadata{
 					V:          1,
 					JobID:      jobID,
 					LaunchID:   launchID,
-					Created:    created,
-					Merged:     merged,
-					MergedFrom: mergedFrom,
-					MergedDone: mergedDone,
-					MergedHits: mergedHits,
-					Spec:       specCopy,
-					Argv:       argvCopy,
+					Created:    j.created,
+					Merged:     j.merged,
+					MergedFrom: append([]string(nil), j.mergedFrom...),
+					MergedDone: j.mergedDone,
+					MergedHits: j.mergedHits,
+					Spec:       cloneSearchSpec(j.spec),
+					Argv:       append([]string(nil), j.argv...),
 				}
+			}
+			s.mu.Unlock()
+			if stillLive {
 				if data, err := json.MarshalIndent(meta, "", "  "); err == nil {
 					data = append(data, '\n')
 					if err := lock.WriteFileAtomic(filepath.Join(jobDir, "ui-job.json"), data, true); err == nil {
@@ -1594,6 +1827,7 @@ func (s *Supervisor) pollOnce() {
 					}
 				}
 			}
+			s.uiJobMu.Unlock()
 		}
 		if !hasClaim && !adopted && !starting {
 			c, err := lock.AcquireJobClaim(jobDir)

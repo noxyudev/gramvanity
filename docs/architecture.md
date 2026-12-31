@@ -150,12 +150,12 @@ Every global has exactly one owning module and is exported from its header:
 | State | Owner | Guards |
 |---|---|---|
 | `opt`, `root_dir`, `job_dir` | options.h | — (read-only after startup) |
-| `targets[]`, `n_targets`, `cur_target`, `g_prefix/g_suffix` | pattern.h | — (final after startup) |
+| `targets[]`, `n_targets`, `g_active_snap` (`TargetSnapshot`), `cur_target`, `g_prefix/g_suffix` | pattern.h | `TargetSnapshot` is reference-counted and swapped under `stat_lock` on live `--targets-file` hot-reload (`reload <seq>`); workers acquire a ref once per batch and scan lock-free; `handle_hit` and `checkpoint_save` retain a ref across I/O |
 | `det` (cursors, search key, `last_save`) | detsearch.h | cursors (`next`, `s1_next`, `cursor`, `backfill_base`, `backfill_end`) and `last_save`: `stat_lock` on both read and write sides (F2 closed; `checkpoint_save` holds `stat_lock` nested in `checkpoint_lock`); the key, `start`, `end`, `has_end`: final after startup |
 | `ComputeBackend` / `ComputeContext` (handles, `chunk_iters`, `iter_cost`, `last_iter_time`) | backend.h / backend_opencl.c | — (no per-device globals; single-threaded setup, loop thread) |
 | counters, `hit_files[]`, `hit_lock`, `stat_lock` | stats.h | `stat_lock` |
 | the `recent_hits` ring (`StatusHit ring[8]`, `ring_n`; every entry carries `files_truncated` and `files_path_truncated`) | status.c | `stat_lock` (published by `handle_hit` inside its existing sections, deterministic mode only; copied out by `snap_fill`) |
-| the control state (the normalized local path + the initialized flag) | control.c | no locks: written by `control_init()` before the search, read by `control_poll()` from the main search loop only (Stage 8 wiring) |
+| the control state (the normalized local paths for `--control` and `--targets-file` + initialized flags) | control.c | no locks: written by `control_init()` / `control_targets_init()` before the search, read by `control_poll_ex()` / `control_targets_read()` from the main search loop only |
 | the `run.lock` snapshot state (the cleanup path + the written flag) | runlock.c | no locks: `runlock_init()` writes the snapshot from `main.c` before the search (real searches only, after the GPU lock and the job folder); `save_all_and_report()` removes it inside the bodies serialized by `finish_lock` + `g_finished`, including the Windows console-close callback context |
 | `g_stop`, `g_ctrl_stop`, `g_finished` | platform.h | signal / control semantics |
 | `g_sched` (rings, `ton_fifo`, `stop_alloc`, `exhausted`) | scheduler.h / main.c | `sched_lock` (`GV_LOCK_SCHED`); `sched_lock -> stat_lock` |

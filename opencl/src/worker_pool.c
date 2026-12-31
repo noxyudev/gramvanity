@@ -18,6 +18,7 @@ typedef struct PoolTask {
 
 struct HostPool {
     int nthreads;
+    int low_priority;
     int stopping;
     mutex_t mu;
     cond_t work_cv;
@@ -78,6 +79,7 @@ static void task_unlink(HostPool *pool, PoolTask *t) {
 
 static void pool_worker_main(void *arg) {
     HostPool *pool = (HostPool *)arg;
+    int last_proc_prio = -1;
     for (;;) {
         mutex_lock(&pool->mu);
         while (!pool->stopping && !pool->head)
@@ -91,6 +93,7 @@ static void pool_worker_main(void *arg) {
         if (t->next_tid >= t->nt) task_unlink(pool, t);
         mutex_unlock(&pool->mu);
 
+        if (pool->low_priority) platform_sync_low_thread_priority(&last_proc_prio);
         t->fn(t->ctx, tid, t->nt);
 
         mutex_lock(&pool->mu);
@@ -105,6 +108,7 @@ HostPool *hostpool_create(int nthreads, int low_priority) {
     HostPool *pool = calloc(1, sizeof *pool);
     if (!pool) return NULL;
     pool->nthreads = nthreads;
+    pool->low_priority = low_priority ? 1 : 0;
     mutex_init(&pool->mu);
     cond_init(&pool->work_cv);
     pool->threads = calloc((size_t)nthreads, sizeof *pool->threads);

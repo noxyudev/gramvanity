@@ -199,6 +199,9 @@ static void parse_args(int argc, char **argv) {
         } else if (!strcmp(a, "--prefix")) {
             if (cur_target >= 0) target_add_patterns(&targets[cur_target], 1, NEXT());
             else { strlist_add_csv(&g_prefix, NEXT()); opt.set_prefix = 1; }
+        } else if (!strcmp(a, "--exclude")) {
+            if (cur_target >= 0) target_add_excludes(&targets[cur_target], NEXT());
+            else { strlist_add_csv(&g_exclude, NEXT()); opt.set_exclude = 1; }
         } else if (!strcmp(a, "--mode")) {
             const char *m = NEXT();
             if (!strcmp(m, "bip39-12")) opt.mode = BIP12;
@@ -273,6 +276,15 @@ static void parse_args(int argc, char **argv) {
                 die_reason("usage_error", tr("--power: expected 1..100 (percent, 100 = no limit)",
                                              "--power: ожидается 1..100 (проценты, 100 = без ограничения)"));
             opt.power = (int)nv;
+        }
+        else if (!strcmp(a, "--priority")) {
+            const char *ps = NEXT();
+            int pr = platform_parse_priority(ps);
+            if (pr < 0)
+                die_reason("usage_error", tr("--priority: expected below, normal, above or high",
+                                             "--priority: ожидается below, normal, above или high"));
+            opt.priority = pr;
+            opt.set_priority = 1;
         }
         else if (!strcmp(a, "--count")) {
             uint64_t nv;
@@ -387,6 +399,13 @@ static void parse_args(int argc, char **argv) {
                                              "--control: пустой или слишком длинный путь"));
             snprintf(opt.control_path, sizeof opt.control_path, "%s", p);
             opt.set_control = 1;
+        } else if (!strcmp(a, "--targets-file")) {
+            const char *p = NEXT();
+            if (!p[0] || strlen(p) >= sizeof opt.targets_file)
+                die_reason("usage_error", tr("--targets-file: empty or too-long path",
+                                             "--targets-file: пустой или слишком длинный путь"));
+            snprintf(opt.targets_file, sizeof opt.targets_file, "%s", p);
+            opt.set_targets_file = 1;
         } else if (!strcmp(a, "--pattern-info")) opt.pattern_info = 1;
         else if (!strcmp(a, "--json")) opt.json = 1;
         else if (!strcmp(a, "--start-offset")) {
@@ -462,7 +481,7 @@ static void validate_args(void) {
         if (opt.probe_env || opt.pattern_info || opt.selftest_det || opt.list_devices || opt.checkpoint_info ||
             opt.checkpoint_fix || opt.checkpoint_merge || opt.n_merge_ins || opt.set_reveal ||
             opt.set_derive || opt.set_resume || opt.set_status || opt.status_interval_given ||
-            opt.set_control || opt.set_run_lock || opt.set_bench || opt.set_dump ||
+            opt.set_control || opt.set_targets_file || opt.set_priority || opt.set_run_lock || opt.set_bench || opt.set_dump ||
             opt.random_mode || opt.tries_given || opt.set_stop_after || opt.start_given ||
             opt.out_given || opt.set_any_target_out || opt.set_checkpoint ||
             opt.set_checkpoint_interval || opt.set_backend || opt.set_device ||
@@ -475,12 +494,12 @@ static void validate_args(void) {
         if (opt.probe_backend || opt.pattern_info || opt.selftest_det || opt.list_devices || opt.checkpoint_info ||
             opt.checkpoint_fix || opt.checkpoint_merge || opt.n_merge_ins || opt.set_reveal ||
             opt.set_derive || opt.set_resume || opt.set_status || opt.status_interval_given ||
-            opt.set_control || opt.set_run_lock || opt.set_bench || opt.set_dump ||
+            opt.set_control || opt.set_targets_file || opt.set_priority || opt.set_run_lock || opt.set_bench || opt.set_dump ||
             opt.random_mode || opt.tries_given || opt.set_stop_after || opt.start_given ||
             opt.out_given || opt.set_any_target_out || opt.set_checkpoint ||
             opt.set_checkpoint_interval || opt.set_backend || opt.set_device ||
             opt.set_devices || opt.set_cpu_threads || opt.no_cpu_fallback ||
-            opt.set_mode || opt.set_form || opt.set_net || opt.set_prefix || opt.set_suffix ||
+            opt.set_mode || opt.set_form || opt.set_net || opt.set_prefix || opt.set_suffix || opt.set_exclude ||
             opt.set_case || opt.set_match || opt.set_all_patterns || opt.count_given || targets_declared)
             die_reason("usage_error",
                        tr("--probe-env cannot be combined with run or other utility flags",
@@ -492,6 +511,7 @@ static void validate_args(void) {
         // RU: docs/ui.md раздел 4.1: все флаги запуска и других служебных режимов отклоняются,
         // RU: если явно указаны, даже со значением по умолчанию (--json — no-op).
         if (opt.set_resume || opt.set_status || opt.status_interval_given || opt.set_control ||
+            opt.set_targets_file || opt.set_priority ||
             opt.set_run_lock || opt.set_bench || opt.set_dump || opt.list_devices ||
             opt.random_mode || opt.tries_given || opt.set_stop_after || opt.start_given ||
             opt.out_given || opt.set_any_target_out || opt.set_checkpoint ||
@@ -506,11 +526,14 @@ static void validate_args(void) {
     int cpu_util = opt.selftest_det || opt.checkpoint_info || opt.checkpoint_fix ||
                    opt.checkpoint_merge || opt.n_merge_ins || opt.set_reveal ||
                    opt.set_derive || opt.pattern_info || opt.probe_backend || opt.probe_env;
-    if ((opt.set_status || opt.set_control) &&
+    if (opt.set_targets_file && !opt.set_control)
+        die_reason("usage_error", tr("--targets-file requires --control",
+                                     "--targets-file требует --control"));
+    if ((opt.set_status || opt.set_control || opt.set_targets_file) &&
         (opt.set_bench || opt.set_dump || opt.random_mode || opt.list_devices || cpu_util))
         die_reason("usage_error",
-                   tr("--status and --control are only supported for a normal deterministic search",
-                      "--status и --control поддерживаются только для обычного детерминированного поиска"));
+                   tr("--status, --control and --targets-file are only supported for a normal deterministic search",
+                      "--status, --control и --targets-file поддерживаются только для обычного детерминированного поиска"));
     if (opt.json && (!opt.list_devices && !opt.checkpoint_info && !opt.set_reveal &&
                      !opt.set_derive && !opt.pattern_info && !opt.probe_backend && !opt.probe_env))
         die_reason("usage_error",
@@ -552,6 +575,7 @@ static void validate_args(void) {
     if (opt.reveal_file[0]) check_path_ascii(opt.reveal_file, "--reveal");
     if (opt.set_status) check_path_ascii(opt.status_path, "--status");
     if (opt.set_control) check_path_ascii(opt.control_path, "--control");
+    if (opt.set_targets_file) check_path_ascii(opt.targets_file, "--targets-file");
     for (int i = 0; i < opt.n_merge_ins; i++)
         check_path_ascii(opt.merge_ins[i], "--in");
 }
@@ -580,10 +604,16 @@ static int cmd_pattern_info(void) {
     double log_miss = 0.0;
     for (int i = 0; i < n_targets; i++) {
         const Target *t = &targets[i];
+        if (t->n_excl > 0 && (t->match_or || t->all_patterns || !t->n_pre || !t->n_suf))
+            die_reason("usage_error",
+                       tr("target \"%s\": --exclude requires both --prefix and --suffix with --match and (without --all-patterns)",
+                          "цель \"%s\": --exclude требует одновременно --prefix и --suffix в режиме --match and (без --all-patterns)"),
+                       t->name);
         int possible = 1;
         for (int k = 0; k < t->n_pre; k++)
             if (!pattern_possible(&t->pre[k])) { possible = 0; break; }
         double p = target_probability(t);
+        if (p <= 0.0) possible = 0;
         double e = target_expected(t);
         if (p >= 1.0) certain = 1;
         else if (p > 0.0) log_miss += log1p(-p);
@@ -600,6 +630,13 @@ static int cmd_pattern_info(void) {
         for (int k = 0; k < t->n_suf; k++) {
             if (k) jb_printf(&jb, ",");
             jb_string(&jb, t->suf[k].str);
+        }
+        if (t->n_excl > 0) {
+            jb_printf(&jb, "],\"exclude\":[");
+            for (int k = 0; k < t->n_excl; k++) {
+                if (k) jb_printf(&jb, ",");
+                jb_string(&jb, t->excl[k].str);
+            }
         }
         jb_printf(&jb, "],\"ignore_case\":%s,\"match\":\"%s\",\"possible\":%s,\"probability\":%.6g,\"expected\":",
                   t->ignore_case ? "true" : "false", t->match_or ? "or" : "and",
@@ -674,6 +711,13 @@ static int cmd_checkpoint_info(void) {
                 if (ct->suf_hits) jb_printf(&jb, ",\"hits\":\"%llu\"}", (unsigned long long)ct->suf_hits[k]);
                 else jb_printf(&jb, ",\"hits\":null}");
             }
+            if (ct->n_exclude > 0) {
+                jb_printf(&jb, "],\"exclude\":[");
+                for (uint32_t k = 0; k < ct->n_exclude; k++) {
+                    if (k) jb_printf(&jb, ",");
+                    jb_string(&jb, ct->exclude[k]);
+                }
+            }
             jb_printf(&jb, "]}");
         }
         jb_printf(&jb, "]}");
@@ -721,6 +765,12 @@ static int cmd_checkpoint_info(void) {
                 printf("%s \"%s\"%s", isep, ct->suffix[k], h);
                 isep = ",";
             }
+            printf("\n");
+        }
+        if (ct->n_exclude) {
+            printf("      exclusions:");
+            for (uint32_t k = 0; k < ct->n_exclude; k++)
+                printf("%s \"%s\"", k ? "," : "", ct->exclude[k]);
             printf("\n");
         }
     }
@@ -2059,21 +2109,100 @@ static void run_search_loop(int real_search) {
             save_all_and_report_status(why, ST_STOPPED, "signal", 0);
         }
         if (opt.set_control) {
-            int req_power = 0;
-            int cmd = g_ctrl_stop ? CONTROL_CMD_STOP : control_poll_cmd(&req_power);
-            if (cmd == CONTROL_CMD_POWER && req_power >= 1 && req_power <= 100) {
+            static uint64_t last_reload_seq;
+            static int last_failed_prio = -1;
+            ControlCmd cmd = {0};
+            int kind = g_ctrl_stop ? CONTROL_CMD_STOP : control_poll_ex(&cmd);
+            if (kind == CONTROL_CMD_POWER && cmd.power >= 1 && cmd.power <= 100) {
                 int cur_p = __atomic_load_n(&opt.power, __ATOMIC_RELAXED);
-                if (req_power != cur_p) {
-                    __atomic_store_n(&opt.power, req_power, __ATOMIC_RELAXED);
+                if (cmd.power != cur_p) {
+                    __atomic_store_n(&opt.power, cmd.power, __ATOMIC_RELAXED);
                     if (opt.set_status) {
-                        status_set_power(req_power);
+                        status_set_power(cmd.power);
                         status_force();
                     }
                     printf(tr("\npower updated via control file: %d%%\n",
-                              "\nмощность обновлена через файл управления: %d%%\n"), req_power);
+                              "\nмощность обновлена через файл управления: %d%%\n"), cmd.power);
                     fflush(stdout);
                 }
-            } else if (cmd == CONTROL_CMD_STOP) {
+            } else if (kind == CONTROL_CMD_PRIORITY) {
+                int cur_pr = __atomic_load_n(&opt.priority, __ATOMIC_RELAXED);
+                if (cmd.priority != cur_pr && cmd.priority != last_failed_prio) {
+                    int prc = platform_set_process_priority(cmd.priority);
+                    if (prc == 0) {
+                        last_failed_prio = -1;
+                        __atomic_store_n(&opt.priority, cmd.priority, __ATOMIC_RELAXED);
+                        if (opt.set_status) {
+                            status_set_priority(cmd.priority);
+                            status_force();
+                        }
+                        printf(tr("\npriority updated via control file: %s\n",
+                                  "\nприоритет обновлён через файл управления: %s\n"),
+                               platform_priority_name(cmd.priority));
+                        fflush(stdout);
+                    } else if (prc == -2) {
+                        last_failed_prio = cmd.priority;
+                        fprintf(stderr, tr("\nwarning: cannot raise process priority to '%s' without elevated privileges\n",
+                                           "\nпредупреждение: нельзя повысить приоритет процесса до '%s' без прав администратора\n"),
+                                platform_priority_name(cmd.priority));
+                    } else {
+                        last_failed_prio = cmd.priority;
+                    }
+                }
+            } else if (kind == CONTROL_CMD_RELOAD_TARGETS && cmd.reload_seq > last_reload_seq) {
+                last_reload_seq = cmd.reload_seq;
+                char *tbuf = NULL;
+                size_t tlen = 0;
+                char rerr[256] = "";
+                if (!opt.set_targets_file) {
+                    snprintf(rerr, sizeof rerr, "live target reload requires --targets-file");
+                    if (opt.set_status) {
+                        status_set_reload_result(cmd.reload_seq, rerr);
+                        status_force();
+                    }
+                    fprintf(stderr, tr("\ntarget reload #%llu failed: %s\n",
+                                       "\nперезагрузка целей #%llu не удалась: %s\n"),
+                            (unsigned long long)cmd.reload_seq, rerr);
+                } else if (control_targets_read(&tbuf, &tlen, CONTROL_TARGETS_MAX_BYTES, rerr, sizeof rerr) != 0) {
+                    if (opt.set_status) {
+                        status_set_reload_result(cmd.reload_seq, rerr);
+                        status_force();
+                    }
+                    fprintf(stderr, tr("\ntarget reload #%llu failed: %s\n",
+                                       "\nперезагрузка целей #%llu не удалась: %s\n"),
+                            (unsigned long long)cmd.reload_seq, rerr);
+                } else {
+                    TargetSnapshot *next_snap = NULL;
+                    int prc = targets_parse_live_text(tbuf, tlen, job_dir, &next_snap, rerr, sizeof rerr);
+                    free(tbuf);
+                    if (prc != 0 || !next_snap) {
+                        if (opt.set_status) {
+                            status_set_reload_result(cmd.reload_seq, rerr[0] ? rerr : "invalid targets file");
+                            status_force();
+                        }
+                        fprintf(stderr, tr("\ntarget reload #%llu rejected: %s\n",
+                                           "\nперезагрузка целей #%llu отклонена: %s\n"),
+                                (unsigned long long)cmd.reload_seq, rerr[0] ? rerr : "invalid targets file");
+                    } else {
+                        if (det.enabled) checkpoint_pregrow_for_snapshot(next_snap);
+                        mutex_lock(&stat_lock);
+                        TargetSnapshot *old_snap = target_snap_swap_locked(next_snap, cmd.reload_seq);
+                        int new_nt = next_snap->n_targets;
+                        mutex_unlock(&stat_lock);
+                        target_snap_release(old_snap);
+                        hits_preallocate_stop_buffer();
+                        if (det.enabled && checkpoint_save() != 0) checkpoint_save_warn();
+                        if (opt.set_status) {
+                            status_set_reload_result(cmd.reload_seq, NULL);
+                            status_force();
+                        }
+                        printf(tr("\ntargets hot-reloaded (gen %llu, %d targets)\n",
+                                  "\nцели обновлены на лету (поколение %llu, целей: %d)\n"),
+                               (unsigned long long)cmd.reload_seq, new_nt);
+                        fflush(stdout);
+                    }
+                }
+            } else if (kind == CONTROL_CMD_STOP) {
                 g_ctrl_stop = 1;
                 const char *why = tr("stop requested via control file",
                                      "запрошена остановка через файл управления");
@@ -2199,6 +2328,7 @@ static int real_main(int argc, char **argv) {
     opt.verify = 1;
     opt.threads = cpu_count();
     opt.power = 65;
+    opt.priority = PRIO_NORMAL;
     opt.checkpoint_interval = 30;
     opt.status_interval = 2000;
     exe_dir(root_dir, sizeof root_dir);
@@ -2247,6 +2377,27 @@ static int real_main(int argc, char **argv) {
                                          "--control: неверный или неподдерживаемый путь: %s"),
                        opt.control_path);
     }
+    if (opt.set_targets_file) {
+        if (control_targets_init(opt.targets_file) != 1)
+            die_reason("usage_error", tr("--targets-file: invalid or unsupported path: %s",
+                                         "--targets-file: неверный или неподдерживаемый путь: %s"),
+                       opt.targets_file);
+    }
+    if (opt.set_priority && opt.priority != PRIO_NORMAL) {
+        int prc = platform_set_process_priority(opt.priority);
+        if (prc == -2) {
+            fprintf(stderr, tr("warning: cannot raise process priority to '%s' without elevated privileges; continuing at default priority\n",
+                               "предупреждение: нельзя повысить приоритет процесса до '%s' без прав администратора; продолжаем с обычным приоритетом\n"),
+                    platform_priority_name(opt.priority));
+            opt.priority = PRIO_NORMAL;
+        } else if (prc != 0) {
+            fprintf(stderr, tr("warning: failed to set process priority to '%s'; continuing at default priority\n",
+                               "предупреждение: не удалось задать приоритет процесса '%s'; продолжаем с обычным приоритетом\n"),
+                    platform_priority_name(opt.priority));
+            opt.priority = PRIO_NORMAL;
+        }
+    }
+    status_set_priority(opt.priority);
 
     int real_search = !opt.bench && !opt.dump && !opt.list_devices;
     g_real_search = real_search;

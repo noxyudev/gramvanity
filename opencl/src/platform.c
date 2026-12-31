@@ -27,6 +27,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -35,7 +36,6 @@ extern char **environ;
 #ifdef __linux__
 #include <sched.h>
 #include <sys/random.h>
-#include <sys/resource.h>
 #include <sys/syscall.h>
 #endif
 #ifdef _WIN32
@@ -813,6 +813,84 @@ void cond_broadcast(cond_t *c) {
 #endif
 }
 
+static volatile int g_proc_priority = PRIO_NORMAL;
+
+static unsigned char prio_fold(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static int prio_eq(const char *s, const char *lit) {
+    if (!s || !lit) return 0;
+    while (*s && *lit) {
+        if (prio_fold((unsigned char)*s++) != (unsigned char)*lit++) return 0;
+    }
+    return *s == 0 && *lit == 0;
+}
+
+int platform_parse_priority(const char *s) {
+    if (prio_eq(s, "below"))  return PRIO_BELOW;
+    if (prio_eq(s, "normal")) return PRIO_NORMAL;
+    if (prio_eq(s, "above"))  return PRIO_ABOVE;
+    if (prio_eq(s, "high"))   return PRIO_HIGH;
+    return -1;
+}
+
+const char *platform_priority_name(int level) {
+    switch (level) {
+        case PRIO_BELOW:  return "below";
+        case PRIO_ABOVE:  return "above";
+        case PRIO_HIGH:   return "high";
+        case PRIO_NORMAL:
+        default:          return "normal";
+    }
+}
+
+int platform_set_process_priority(int level) {
+    if (level < PRIO_BELOW || level > PRIO_HIGH) return -1;
+#ifdef _WIN32
+    DWORD cls = NORMAL_PRIORITY_CLASS;
+    switch (level) {
+        case PRIO_BELOW:  cls = BELOW_NORMAL_PRIORITY_CLASS; break;
+        case PRIO_NORMAL: cls = NORMAL_PRIORITY_CLASS;       break;
+        case PRIO_ABOVE:  cls = ABOVE_NORMAL_PRIORITY_CLASS; break;
+        case PRIO_HIGH:   cls = HIGH_PRIORITY_CLASS;         break;
+        default:          return -1;
+    }
+    if (!SetPriorityClass(GetCurrentProcess(), cls)) return -1;
+    __atomic_store_n(&g_proc_priority, level, __ATOMIC_RELAXED);
+    return 0;
+#else
+    int nice_val = 0;
+    switch (level) {
+        case PRIO_BELOW:  nice_val = 10;  break;
+        case PRIO_NORMAL: nice_val = 0;   break;
+        case PRIO_ABOVE:  nice_val = -5;  break;
+        case PRIO_HIGH:   nice_val = -10; break;
+        default:          return -1;
+    }
+    errno = 0;
+    if (setpriority(PRIO_PROCESS, 0, nice_val) != 0) {
+        if (errno == EPERM || errno == EACCES) return -2;
+        return -1;
+    }
+    __atomic_store_n(&g_proc_priority, level, __ATOMIC_RELAXED);
+    return 0;
+#endif
+}
+
+void platform_sync_low_thread_priority(int *last_proc_prio) {
+    int cur = __atomic_load_n(&g_proc_priority, __ATOMIC_RELAXED);
+    if (last_proc_prio && *last_proc_prio == cur) return;
+    if (last_proc_prio) *last_proc_prio = cur;
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(),
+                      cur >= PRIO_ABOVE ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__linux__)
+    long tid = syscall(SYS_gettid);
+    if (tid > 0) (void)setpriority(PRIO_PROCESS, (id_t)tid, 10);
+#endif
+}
+
 typedef struct {
     void (*fn)(void *);
     void *arg;
@@ -823,7 +901,7 @@ typedef struct {
 static unsigned __stdcall raw_thread_thunk(void *p) {
     RawThreadArg a = *(RawThreadArg *)p;
     free(p);
-    if (a.low_priority) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    if (a.low_priority) platform_sync_low_thread_priority(NULL);
     a.fn(a.arg);
     return 0;
 }
@@ -831,12 +909,7 @@ static unsigned __stdcall raw_thread_thunk(void *p) {
 static void *raw_thread_thunk(void *p) {
     RawThreadArg a = *(RawThreadArg *)p;
     free(p);
-#ifdef __linux__
-    if (a.low_priority) {
-        long tid = syscall(SYS_gettid);
-        if (tid > 0) (void)setpriority(PRIO_PROCESS, (id_t)tid, 10);
-    }
-#endif
+    if (a.low_priority) platform_sync_low_thread_priority(NULL);
     a.fn(a.arg);
     return NULL;
 }

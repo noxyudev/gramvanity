@@ -46,6 +46,7 @@ enum {
     STATUS_HIT_FILES_MAX   = 8,
     STATUS_HIT_PATH_MAX    = 300,
     STATUS_HIT_TARGETS_MAX = 64,
+    STATUS_HIT_LABELS_BUF  = 1024,
     STATUS_DEVICES_MAX     = 32
 };
 
@@ -87,6 +88,9 @@ typedef struct {
     char eq[49];         // EN: bounceable address | RU: bounceable-адрес
     int n_targets;       // EN: entries used in targets[] | RU: число занятых записей targets[]
     uint16_t targets[STATUS_HIT_TARGETS_MAX]; // EN: indices into targets[] | RU: индексы в targets[]
+    int n_target_labels; // EN: resolved NUL-separated label count in target_labels[] | RU: число разрешённых меток
+    int target_labels_len;
+    char target_labels[STATUS_HIT_LABELS_BUF];
     int verified;        // EN: passed CPU re-derivation (+ verifier) | RU: прошёл повторный вывод (+ верификатор)
     int saved;           // EN: at least one hit file was written | RU: записан хотя бы один hit-файл
     int n_files;         // EN: entries used in files[] | RU: число занятых записей files[]
@@ -122,6 +126,12 @@ void status_update_device(int slot, uint64_t phrases, uint32_t batch_n, const ch
 // EN: Updates live power in retained device descriptors under status_lock.
 // RU: Обновляет живую мощность в описаниях устройств под status_lock.
 void status_set_power(int power);
+// EN: Records the active OS process priority level for status.json ("priority").
+// RU: Запоминает активный уровень приоритета процесса ОС для status.json ("priority").
+void status_set_priority(int prio);
+// EN: Records the outcome of a live target hot-reload attempt ("reload_seq", "reload_error").
+// RU: Запоминает результат попытки горячей перезагрузки целей ("reload_seq", "reload_error").
+void status_set_reload_result(uint64_t seq, const char *err);
 
 // EN: Initializes the status file and writes the initial `starting` record. Call once per process,
 // EN: after the GPU lock, the job folder and the run.lock attempt (docs/ui.md section 1.3 step 9);

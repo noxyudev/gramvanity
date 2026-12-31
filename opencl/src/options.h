@@ -29,6 +29,10 @@ typedef struct {
     // EN: performance limit, percent of the wall time the GPU and the CPU stay busy
     // RU: предел нагрузки, процент времени, в течение которого GPU и CPU заняты
     int power;
+    // EN: OS process priority level (PRIO_BELOW..PRIO_HIGH; default PRIO_NORMAL)
+    // RU: уровень приоритета процесса ОС (PRIO_BELOW..PRIO_HIGH; по умолчанию PRIO_NORMAL)
+    int priority;
+    int set_priority;
     // EN: tg-wallet testnet (0Q addresses, subwallet 0x7FFF7FFD)
     // RU: testnet tg-wallet (адреса 0Q, subwallet 0x7FFF7FFD)
     int testnet;
@@ -61,13 +65,15 @@ typedef struct {
     int set_all_patterns;
     // EN: which search-defining options came from the command line (checked on --resume)
     // RU: какие опции, задающие поиск, пришли из командной строки (проверяется при --resume)
-    int set_mode, set_suffix, set_prefix, set_form, set_case, set_net, set_match;
+    int set_mode, set_suffix, set_prefix, set_exclude, set_form, set_case, set_net, set_match;
     // EN: Control Center introspection & stop control (PR 1, docs/ui.md section 4)
     // RU: интроспекция и управление остановкой Control Center (PR 1, docs/ui.md раздел 4)
     char status_path[4096];
     int status_interval;
     int status_interval_given;
     char control_path[4096];
+    char targets_file[4096];
+    int set_targets_file;
     int pattern_info;
     int json;
     // EN: explicit-presence flags so --pattern-info rejects forbidden flags even at default values

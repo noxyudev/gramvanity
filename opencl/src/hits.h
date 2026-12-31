@@ -37,6 +37,7 @@ size_t target_desc(const Target *t, char *buf, size_t cap, size_t o);
 // EN: Lock-free pre-filter returning 1 if pub_gpu matches any target (without deriving words).
 // RU: Потокобезопасная предпроверка без блокировок: 1, если pub_gpu подходит хотя бы одной цели.
 int candidate_matches_pub(const uint8_t pub_gpu[32]);
+int candidate_matches_pub_snap(const uint8_t pub_gpu[32], const TargetSnapshot *snap);
 
 // EN: Final CPU part for one derived private key: wallet address and target check. pub is the
 // EN: Ed25519 public key computed on the GPU (handle_hit re-derives it on the CPU and compares).

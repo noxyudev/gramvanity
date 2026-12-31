@@ -8,9 +8,34 @@
   var MAX_EXPAND_VARIANTS = 256;
   var MAX_PATTERN_LEN = 10;
   var MAX_PER_VARIANT_TARGETS = 64;
-  var VARIANTS_PAGE_SIZE = 5;
+  var VARIANTS_PAGE_SIZE = 40;
+  var DONATE_ADDR_UQ = "UQB5e72rCKctJnP4gtlMjVT8vKgkd_Fm7gnBwmIXyuDONATE";
 
   var dict = {};
+  var UI_LANGS = {
+    "en":    { dir: "ltr", intl: "en-US", engine: "en" },
+    "ru":    { dir: "ltr", intl: "ru-RU", engine: "ru" },
+    "uk":    { dir: "ltr", intl: "uk-UA", engine: "en" },
+    "zh-CN": { dir: "ltr", intl: "zh-CN", engine: "en" },
+    "es":    { dir: "ltr", intl: "es-ES", engine: "en" },
+    "tr":    { dir: "ltr", intl: "tr-TR", engine: "en" },
+    "pt-BR": { dir: "ltr", intl: "pt-BR", engine: "en" },
+    "fa":    { dir: "rtl", intl: "fa-IR", engine: "en" },
+    "ar":    { dir: "rtl", intl: "ar",    engine: "en" }
+  };
+
+  function normalizeUILang(lang) {
+    return (lang && UI_LANGS[lang]) ? lang : "en";
+  }
+
+  function engineLang() {
+    return (UI_LANGS[currentLang] && UI_LANGS[currentLang].engine) || "en";
+  }
+
+  function uiIntlLocale() {
+    return (UI_LANGS[currentLang] && UI_LANGS[currentLang].intl) || "en-US";
+  }
+
   var currentLang = "en";
   var currentSettings = null;
   var currentDevices = [];
@@ -25,7 +50,7 @@
 
   var targetsState = [];
   var selectedTargetIdx = 0;
-  var selectedLiveTargetIdx = 0;
+  var selectedLiveTargetIdx = -1; // -1 = All targets
   var liveRightTab = "variants"; // "variants" | "hits"
 
   var estimateTimer = null;
@@ -40,8 +65,10 @@
   var logsSeq = 0;
   var jobsSeq = 0;
   var devicesSeq = 0;
+  var langSeq = 0;
   var statusGen = 0;
   var livePowerSeq = 0;
+  var livePrioritySeq = 0;
   var powerToggleBusy = false;
   var resumeBusy = false;
 
@@ -99,10 +126,14 @@
   var lastSelftestBanner = null; // { cls, key, raw }
 
   var currentRevealPhrase = "";
-  var qrAddrs = { uq: "", eq: "" };
-  var qrSelectedForm = "uq";
-  var qrTransferMode = false;
   var activeActivateCtx = null;
+  var lastSyncedPriorityRun = "";
+  var lastObservedStatusPriority = "";
+  var livePriorityInFlight = false;
+  var pendingReloadSeq = 0;
+  var liveTargetsDraft = [];
+  var liveTargetsBusy = false;
+  var heroBlobCtrl = null;
 
   var modalStack = [];
   var activeTermBtn = null;
@@ -312,8 +343,10 @@
     if (!modalStack.length) return false;
     var top = modalStack[modalStack.length - 1];
     if (top.id === "infoModal") closeInfoModal();
+    else if (top.id === "activateQrLightbox") closeActivateQrLightbox();
     else if (top.id === "revealModal") closeRevealModal();
-    else if (top.id === "qrModal") closeQRModal();
+    else if (top.id === "donateModal") closeDonateModal();
+    else if (top.id === "liveTargetsModal") closeLiveTargetsModal();
     else if (top.id === "activateModal") closeActivateModal();
     else if (top.id === "confirmDeleteModal") closeDeleteModal();
     else if (top.id === "confirmMergeModal") closeMergeModal();
@@ -381,23 +414,42 @@
     return sign + String(Math.abs(rounded)).replace(/\B(?=(\d{3})+(?!\d))/g, NNBSP);
   }
 
+  var LOCALE_UNITS = {
+    "en":    { s: " s", min: " min", mShort: "m", h: " h", hTight: "h", d: " d", y: " y", lt1s: "< 1 s", gt1My: "> 1M y", k: "K", m: "M", b: "B", t: "T", sep: "", bU: " B", kbU: " KB", mbU: " MB", compactSpace: false },
+    "ru":    { s: " с", min: " мин", mShort: " мин", h: " ч", hTight: " ч", d: " дн", y: " лет", lt1s: "< 1 с", gt1My: "> 1 млн лет", k: " тыс", m: " млн", b: " млрд", t: " трлн", sep: " ", bU: " Б", kbU: " КБ", mbU: " МБ", compactSpace: true },
+    "uk":    { s: " с", min: " хв", mShort: " хв", h: " год", hTight: " год", d: " дн", y: " років", lt1s: "< 1 с", gt1My: "> 1 млн років", k: " тис", m: " млн", b: " млрд", t: " трлн", sep: " ", bU: " Б", kbU: " КБ", mbU: " МБ", compactSpace: true },
+    "zh-CN": { s: " 秒", min: " 分", mShort: " 分", h: " 小时", hTight: " 时", d: " 天", y: " 年", lt1s: "< 1 秒", gt1My: "> 100 万年", k: "K", m: "M", b: "B", t: "T", sep: "", bU: " B", kbU: " KB", mbU: " MB", compactSpace: false },
+    "es":    { s: " s", min: " min", mShort: "m", h: " h", hTight: "h", d: " d", y: " a", lt1s: "< 1 s", gt1My: "> 1M a", k: "K", m: "M", b: "B", t: "T", sep: "", bU: " B", kbU: " KB", mbU: " MB", compactSpace: false },
+    "tr":    { s: " sn", min: " dk", mShort: " dk", h: " sa", hTight: " sa", d: " g", y: " y", lt1s: "< 1 sn", gt1My: "> 1M y", k: "K", m: "M", b: "B", t: "T", sep: "", bU: " B", kbU: " KB", mbU: " MB", compactSpace: false },
+    "pt-BR": { s: " s", min: " min", mShort: "m", h: " h", hTight: "h", d: " d", y: " a", lt1s: "< 1 s", gt1My: "> 1M a", k: "K", m: "M", b: "B", t: "T", sep: "", bU: " B", kbU: " KB", mbU: " MB", compactSpace: false },
+    "fa":    { s: " ث", min: " دق", mShort: " دق", h: " س", hTight: " س", d: " روز", y: " سال", lt1s: "کمتر از 1 ث", gt1My: "بیش از 1 میلیون سال", k: " هزار", m: " میلیون", b: " میلیارد", t: " تریلیون", sep: " ", bU: " بایت", kbU: " کیلوبایت", mbU: " مگابایت", compactSpace: true },
+    "ar":    { s: " ث", min: " د", mShort: " د", h: " س", hTight: " س", d: " ي", y: " سنة", lt1s: "أقل من 1 ث", gt1My: "أكثر من 1 مليون سنة", k: " ألف", m: " مليون", b: " مليار", t: " تريليون", sep: " ", bU: " بايت", kbU: " ك.ب", mbU: " م.ب", compactSpace: true }
+  };
+
+  function localeUnits() {
+    return LOCALE_UNITS[currentLang] || LOCALE_UNITS.en;
+  }
+
   function formatCompactCount(n) {
     if (typeof n !== "number" || !isFinite(n) || n < 0) return EM_DASH;
     if (n < 1e6) return formatNumber(n);
     if (n >= 9.9995e14) return "10^" + Math.round(Math.log10(n));
-    var ru = currentLang === "ru";
-    if (n >= 1e12) return (n / 1e12).toFixed(1).replace(/\.0$/, "") + (ru ? " трлн" : "T");
-    if (n >= 1e9) return (n / 1e9).toFixed(1).replace(/\.0$/, "") + (ru ? " млрд" : "B");
-    return (n / 1e6).toFixed(1).replace(/\.0$/, "") + (ru ? " млн" : "M");
+    var u = localeUnits();
+    var p = u.compactSpace && u.m.charAt(0) !== " " ? " " : "";
+    if (n >= 1e12) return (n / 1e12).toFixed(1).replace(/\.0$/, "") + p + u.t;
+    if (n >= 1e9) return (n / 1e9).toFixed(1).replace(/\.0$/, "") + p + u.b;
+    return (n / 1e6).toFixed(1).replace(/\.0$/, "") + p + u.m;
   }
 
   function formatCompactRate(rate) {
     if (typeof rate !== "number" || !isFinite(rate) || rate <= 0) return EM_DASH;
-    var ru = currentLang === "ru";
-    if (rate >= 1e9) return (rate / 1e9).toFixed(2).replace(/\.?0+$/, "") + (ru ? " млрд/с" : "B/s");
-    if (rate >= 1e6) return (rate / 1e6).toFixed(2).replace(/\.?0+$/, "") + (ru ? " млн/с" : "M/s");
-    if (rate >= 1e3) return (rate / 1e3).toFixed(1).replace(/\.0$/, "") + (ru ? " тыс/с" : "K/s");
-    return formatNumber(rate) + (ru ? "/с" : "/s");
+    var u = localeUnits();
+    var perS = dict.unit_per_sec_short || "/s";
+    var p = u.compactSpace && u.k.charAt(0) !== " " ? " " : "";
+    if (rate >= 1e9) return (rate / 1e9).toFixed(2).replace(/\.?0+$/, "") + p + u.b + perS;
+    if (rate >= 1e6) return (rate / 1e6).toFixed(2).replace(/\.?0+$/, "") + p + u.m + perS;
+    if (rate >= 1e3) return (rate / 1e3).toFixed(1).replace(/\.0$/, "") + p + u.k + perS;
+    return formatNumber(rate) + perS;
   }
 
   function formatPercent(ratio) {
@@ -418,41 +470,53 @@
     return "лет";
   }
 
+  function ukYearWord(years, isFractional) {
+    if (isFractional) return "роки";
+    var n = Math.abs(Math.round(years)) % 100;
+    var n1 = n % 10;
+    if (n > 10 && n < 20) return "років";
+    if (n1 === 1) return "рік";
+    if (n1 >= 2 && n1 <= 4) return "роки";
+    return "років";
+  }
+
   function formatDuration(sec) {
     if (typeof sec !== "number" || !isFinite(sec) || sec < 0) return EM_DASH;
+    var u = localeUnits();
     var ru = currentLang === "ru";
-    if (sec === 0) return ru ? "0 с" : "0 s";
-    if (sec < 1) return ru ? "< 1 с" : "< 1 s";
-    if (sec < 60) return Math.round(sec) + (ru ? " с" : " s");
+    var uk = currentLang === "uk";
+    if (sec === 0) return "0" + u.s;
+    if (sec < 1) return u.lt1s;
+    if (sec < 60) return Math.round(sec) + u.s;
     if (sec < 600) {
       var mins = Math.floor(sec / 60);
       var remS = Math.round(sec % 60);
       if (remS === 60) { mins += 1; remS = 0; }
-      if (remS === 0) return mins + (ru ? " мин" : "m");
-      return ru ? (mins + " мин " + remS + " с") : (mins + "m " + remS + "s");
+      if (remS === 0) return mins + u.mShort;
+      return mins + u.mShort + " " + remS + (u.s.charAt(0) === " " && !u.compactSpace && u.mShort === "m" ? u.s.slice(1) : u.s);
     }
-    if (sec < 3600) return Math.round(sec / 60) + (ru ? " мин" : " min");
+    if (sec < 3600) return Math.round(sec / 60) + u.min;
     if (sec < 172800) {
       var hrs = Math.floor(sec / 3600);
       var remM = Math.round((sec % 3600) / 60);
       if (remM === 60) { hrs += 1; remM = 0; }
-      if (remM === 0 || hrs >= 10) return hrs + (ru ? " ч" : " h");
-      return ru ? (hrs + " ч " + remM + " мин") : (hrs + "h " + remM + "m");
+      if (remM === 0 || hrs >= 10) return hrs + u.h;
+      return hrs + u.hTight + " " + remM + u.mShort;
     }
-    if (sec < 31557600) return Math.round(sec / 86400) + (ru ? " дн" : " d");
+    if (sec < 31557600) return Math.round(sec / 86400) + u.d;
     var yrs = sec / 31557600;
-    if (yrs > 1e6) return ru ? "> 1 млн лет" : "> 1M y";
-    if (yrs >= 100) return formatNumber(yrs) + (ru ? (" " + ruYearWord(yrs, false)) : " y");
+    if (yrs > 1e6) return u.gt1My;
+    if (yrs >= 100) return formatNumber(yrs) + (uk ? (" " + ukYearWord(yrs, false)) : (ru ? (" " + ruYearWord(yrs, false)) : u.y));
     var fixed = yrs.toFixed(1);
     var frac = !fixed.endsWith(".0");
     var clean = frac ? fixed : String(Math.round(yrs));
-    return clean + (ru ? (" " + ruYearWord(yrs, frac)) : " y");
+    return clean + (uk ? (" " + ukYearWord(yrs, frac)) : (ru ? (" " + ruYearWord(yrs, frac)) : u.y));
   }
 
   function formatCheckpointAge(sec) {
     if (typeof sec !== "number" || !isFinite(sec) || sec < 0) return EM_DASH;
     if (sec < 2) return tr("ckpt_just_now");
-    return formatDuration(sec) + (currentLang === "ru" ? " назад" : " ago");
+    return tr("ckpt_ago", { t: formatDuration(sec) });
   }
 
   function formatClock(totalSec) {
@@ -480,7 +544,7 @@
     }
     if (!d || isNaN(d.getTime())) return s;
     try {
-      return new Intl.DateTimeFormat(currentLang === "ru" ? "ru-RU" : "en-US", {
+      return new Intl.DateTimeFormat(uiIntlLocale(), {
         day: "numeric",
         month: "short",
         hour: "2-digit",
@@ -493,10 +557,10 @@
 
   function formatBytes(n) {
     var b = Number(n) || 0;
-    var ru = currentLang === "ru";
-    if (b >= 1048576) return (b / 1048576).toFixed(1).replace(/\.0$/, "") + (ru ? " МБ" : " MB");
-    if (b >= 1024) return Math.max(1, Math.round(b / 1024)) + (ru ? " КБ" : " KB");
-    return formatNumber(b) + (ru ? " Б" : " B");
+    var u = localeUnits();
+    if (b >= 1048576) return (b / 1048576).toFixed(1).replace(/\.0$/, "") + u.mbU;
+    if (b >= 1024) return Math.max(1, Math.round(b / 1024)) + u.kbU;
+    return formatNumber(b) + u.bU;
   }
 
   function formatFormLabel(form) {
@@ -536,6 +600,7 @@
     var v = (level === "fast" || level === "off") ? level : "full";
     document.documentElement.setAttribute("data-anim", v);
     try { window.localStorage.setItem("gv_anim", v); } catch (e) {}
+    if (heroBlobCtrl && heroBlobCtrl.onAnimChange) heroBlobCtrl.onAnimChange(v);
   }
 
   function currentSoundEnabled() {
@@ -817,16 +882,12 @@
       var pk = phNodes[p].getAttribute("data-i18n-placeholder");
       if (dict[pk]) phNodes[p].setAttribute("placeholder", dict[pk]);
     }
-    var titleBtns = document.querySelectorAll("[data-target-title-btn]");
-    for (var tb = 0; tb < titleBtns.length; tb++) {
-      var txtNode = titleBtns[tb].querySelector(".target-title-text");
-      var nm = (txtNode && txtNode.textContent) || "";
-      titleBtns[tb].setAttribute("aria-label", nm ? (nm + " \u2014 " + tr("aria_rename_target")) : tr("aria_rename_target"));
-    }
     syncSegLabels();
   }
 
   async function loadLang(lang) {
+    var seq = ++langSeq;
+    var targetLang = normalizeUILang(lang);
     var scrollSnaps = [];
     var panes = document.querySelectorAll(".pane");
     for (var pi = 0; pi < panes.length; pi++) {
@@ -838,15 +899,24 @@
     var prevLimDet = $("jobDetailPane") ? $("jobDetailPane").querySelector("[data-resume-limits]") : null;
     var prevLimOpen = !!(prevLimDet && prevLimDet.open);
 
-    currentLang = lang === "ru" ? "ru" : "en";
-    document.documentElement.lang = currentLang;
+    var nextDict = null;
     try {
-      var res = await fetch("/i18n/" + currentLang + ".json", { credentials: "same-origin" });
+      var res = await fetch("/i18n/" + targetLang + ".json", { credentials: "same-origin" });
+      if (seq !== langSeq) return;
       if (res.ok) {
-        dict = await res.json();
-        applyI18nInPlace();
+        nextDict = await res.json();
+        if (seq !== langSeq) return;
       }
-    } catch (e) {}
+    } catch (e) {
+      if (seq !== langSeq) return;
+    }
+    if (!nextDict) return;
+
+    currentLang = targetLang;
+    document.documentElement.lang = currentLang;
+    document.documentElement.dir = UI_LANGS[currentLang].dir;
+    dict = nextDict;
+    applyI18nInPlace();
     try { window.localStorage.setItem("gv_lang", currentLang); } catch (e) {}
     lastLiveTargetsSig = "";
     lastLiveVariantsSig = "";
@@ -917,7 +987,9 @@
             if (!line) continue;
             var sep = line.indexOf(" \u2014 ");
             var row = el("div", "info-ed-row");
-            row.appendChild(el("span", "info-ed-tok", line.slice(0, sep)));
+            var tokText = line.slice(0, sep);
+            var isAsciiTok = /^[ -~\u2013\u2014]+$/.test(tokText);
+            row.appendChild(el("span", isAsciiTok ? "info-ed-tok mono" : "info-ed-tok", tokText));
             row.appendChild(el("span", "info-ed-desc", line.slice(sep + 3)));
             edList.appendChild(row);
           }
@@ -976,6 +1048,7 @@
     }
     if (name === "logs") refreshLogs(selectedLogFile);
     syncNavHitsBadge();
+    if (heroBlobCtrl && heroBlobCtrl.syncVisibility) heroBlobCtrl.syncVisibility();
   }
 
   function syncNavHitsBadge() {
@@ -1452,10 +1525,17 @@
     }
   }
 
+  function formatPriorityLabel(p) {
+    var v = String(p || "normal").toLowerCase();
+    if (v === "below" || v === "above" || v === "high") return tr("prio_" + v);
+    return tr("prio_normal");
+  }
+
   function updateAdvancedSummary() {
     var node = $("advancedSummary");
     if (!node) return;
     var be = ($("fBackend") && $("fBackend").value) || "auto";
+    var prio = ($("fPriority") && $("fPriority").value) || "normal";
     var pwr = parseInt(($("fPower") && $("fPower").value) || "65", 10) || 65;
     var th = parseInt(($("fThreads") && $("fThreads").value) || "0", 10) || 0;
     var tries = parseInt(($("fTries") && $("fTries").value) || "0", 10) || 0;
@@ -1463,6 +1543,7 @@
     var flags = selectionDeviceFlags(resolveSelectedDeviceIndices(), be);
     var parts = [formatBackendName(be)];
     if (!flags.cpuOnly) parts.push(String(pwr) + "%");
+    if (prio && prio !== "normal") parts.push(formatPriorityLabel(prio));
     if (flags.hasCpu) parts.push(th > 0 ? (formatNumber(th) + " CPU") : tr("val_auto"));
     if (tries > 0) parts.push(tr("field_tries_short") + " " + formatCompactCount(tries));
     if (stop > 0) parts.push(tr("field_stop_short") + " " + formatCompactCount(stop));
@@ -1585,12 +1666,54 @@
     return s;
   }
 
+  function pickCharClassRepresentative(body) {
+    // Expand simple ranges (e.g. A-D -> A..D) and pick one clean representative:
+    // prefer uppercase ASCII letter, then any alphanumeric, else underscore for separator classes ([_-]).
+    var chars = [];
+    for (var i = 0; i < body.length; i++) {
+      if (i + 2 < body.length && body[i + 1] === "-") {
+        var c0 = body.charCodeAt(i);
+        var c1 = body.charCodeAt(i + 2);
+        if (c0 <= c1 && (c1 - c0) <= 64) {
+          for (var c = c0; c <= c1; c++) chars.push(String.fromCharCode(c));
+          i += 2;
+          continue;
+        }
+      }
+      chars.push(body[i]);
+    }
+    var firstAlnum = "";
+    for (var j = 0; j < chars.length; j++) {
+      var ch = chars[j];
+      if (ch >= "A" && ch <= "Z") return ch;
+      if (!firstAlnum && /[A-Za-z0-9]/.test(ch)) firstAlnum = ch;
+    }
+    return firstAlnum || "_";
+  }
+
+  function collapsePatternForAutoLabel(pat) {
+    var s = String(pat || "");
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      if (s[i] === "[") {
+        var end = s.indexOf("]", i + 1);
+        if (end > i + 1) {
+          out += pickCharClassRepresentative(s.slice(i + 1, end));
+          i = end;
+          continue;
+        }
+      }
+      out += s[i];
+    }
+    return out;
+  }
+
   function autoLabelForTarget(t, idx) {
     var raw = String((t && t.label) || "").trim();
     if (raw) return sanitizeTargetLabel(raw, "t" + (idx + 1));
     var prefs = splitPatterns(t && t.prefixes);
     var sufs = splitPatterns(t && t.suffixes);
-    var seed = (sufs[0] || prefs[0] || "").replace(/[\[\]]+/g, "");
+    var seed = collapsePatternForAutoLabel(sufs[0] || prefs[0] || "");
     return sanitizeTargetLabel(seed, "t" + (idx + 1));
   }
 
@@ -1750,6 +1873,116 @@
     return false;
   }
 
+  function isRedundantAllFirstPrefix(pat, ignoreCase) {
+    var p = parsePatternTokens(pat, ignoreCase);
+    if (!p.ok || p.slots.length !== 1) return false;
+    var first = p.slots[0];
+    var mask = 0;
+    for (var i = 0; i < first.length; i++) {
+      var ch = ignoreCase ? first[i].toUpperCase() : first[i];
+      if (ch === "A") mask |= 1;
+      else if (ch === "B") mask |= 2;
+      else if (ch === "C") mask |= 4;
+      else if (ch === "D") mask |= 8;
+    }
+    return mask === 15;
+  }
+
+  function allPrefixesRedundantAD(prefs, ignoreCase) {
+    if (!prefs || !prefs.length) return false;
+    for (var i = 0; i < prefs.length; i++) {
+      if (!isRedundantAllFirstPrefix(prefs[i], ignoreCase)) return false;
+    }
+    return true;
+  }
+
+  function hasAnyRedundantADPrefix(prefs, ignoreCase) {
+    if (!prefs || !prefs.length) return false;
+    for (var i = 0; i < prefs.length; i++) {
+      if (isRedundantAllFirstPrefix(prefs[i], ignoreCase)) return true;
+    }
+    return false;
+  }
+
+  function effectivePrefixesForTarget(target, prefs, sufs) {
+    if (!prefs || !prefs.length) return [];
+    var ic = !!(target && target.ignore_case);
+    var match = (target && target.match) || "and";
+    if (!target.all_patterns && match === "and" && sufs && sufs.length > 0 && hasAnyRedundantADPrefix(prefs, ic)) {
+      return [];
+    }
+    return prefs;
+  }
+
+  function variantSubsumes(exV, actV, ignoreCase) {
+    if (!exV || !actV || exV.kind !== "both" || actV.kind !== "both" || exV.key === actV.key) return false;
+    var exP = ignoreCase ? String(exV.prefix || "").toLowerCase() : String(exV.prefix || "");
+    var actP = ignoreCase ? String(actV.prefix || "").toLowerCase() : String(actV.prefix || "");
+    var exS = ignoreCase ? String(exV.suffix || "").toLowerCase() : String(exV.suffix || "");
+    var actS = ignoreCase ? String(actV.suffix || "").toLowerCase() : String(actV.suffix || "");
+    if (!exP || !exS || actP.length < exP.length || actS.length < exS.length) return false;
+    return actP.indexOf(exP) === 0 && actS.slice(actS.length - exS.length) === exS;
+  }
+
+  function pruneSubsumingMutes(target, variants) {
+    if (!target || target.all_patterns || !target.variantOverrides || !variants || variants.length < 2) return;
+    var ic = !!target.ignore_case;
+    var changed = true;
+    while (changed) {
+      changed = false;
+      for (var i = 0; i < variants.length; i++) {
+        var exV = variants[i];
+        if (exV.kind !== "both") continue;
+        var ov = getVariantOverride(target, exV.key);
+        if (!ov || (!ov.muted && ov.count !== 0)) continue;
+        for (var j = 0; j < variants.length; j++) {
+          var actV = variants[j];
+          if (actV.kind !== "both" || actV.key === exV.key) continue;
+          var aov = getVariantOverride(target, actV.key);
+          if (aov && (aov.muted || aov.count === 0)) continue;
+          if (variantSubsumes(exV, actV, ic)) {
+            setVariantOverride(target, exV.key, { muted: false, count: null });
+            changed = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  function expandExcludePairKeys(excludes, ignoreCase) {
+    var out = {};
+    if (!Array.isArray(excludes) || !excludes.length) return out;
+    var totalAdded = 0;
+    for (var i = 0; i < excludes.length; i++) {
+      var raw = String(excludes[i] || "");
+      var colon = raw.indexOf(":");
+      if (colon <= 0 || colon >= raw.length - 1) continue;
+      var pre = raw.slice(0, colon);
+      var suf = raw.slice(colon + 1);
+      var pe = expandPatternList([pre], ignoreCase, MAX_EXPAND_VARIANTS);
+      var se = expandPatternList([suf], ignoreCase, MAX_EXPAND_VARIANTS);
+      if (!pe.ok || !se.ok || pe.overflow || se.overflow ||
+          pe.items.length * se.items.length > MAX_EXPAND_VARIANTS ||
+          totalAdded + pe.items.length * se.items.length > MAX_EXPAND_VARIANTS * 4) {
+        out[variantKey("both", pre, suf, ignoreCase)] = true;
+        continue;
+      }
+      for (var pi = 0; pi < pe.items.length; pi++) {
+        for (var si = 0; si < se.items.length; si++) {
+          out[variantKey("both", pe.items[pi], se.items[si], ignoreCase)] = true;
+          totalAdded++;
+        }
+      }
+    }
+    return out;
+  }
+
+  function buildExcludedKeySet(target) {
+    if (!target || !Array.isArray(target.excludes) || !target.excludes.length) return null;
+    return expandExcludePairKeys(target.excludes, !!target.ignore_case);
+  }
+
   function analyzeSmartHint(target) {
     var prefs = splitPatterns(target.prefixes);
     var sufs = splitPatterns(target.suffixes);
@@ -1786,7 +2019,28 @@
       };
     }
 
-    // 2. Merge similar prefixes (e.g. [A-D]x, [A-D]y -> [A-D][xy], ATON, BTON, CTON, DTON -> [A-D]TON)
+    // 2. Redundant bare [A-D] prefix (every valid TON address already starts with A-D)
+    if (hasAnyRedundantADPrefix(prefs, ic)) {
+      var keptPrefs = [];
+      for (var rp = 0; rp < prefs.length; rp++) {
+        if (!isRedundantAllFirstPrefix(prefs[rp], ic)) keptPrefs.push(prefs[rp]);
+      }
+      var sugRed = keptPrefs.join(", ");
+      if (keptPrefs.length === 0 && sufs.length > 0 && (target.match || "and") === "and") {
+        return {
+          field: "prefixes",
+          suggested: sugRed,
+          messageKey: target.all_patterns ? "hint_prefix_ad_redundant_each" : "hint_prefix_ad_redundant_and"
+        };
+      }
+      return {
+        field: "prefixes",
+        suggested: sugRed,
+        messageKey: "hint_prefix_ad_matches_all"
+      };
+    }
+
+    // 3. Merge similar prefixes (e.g. [A-D]x, [A-D]y -> [A-D][xy], ATON, BTON, CTON, DTON -> [A-D]TON)
     if (prefs.length >= 2) {
       var mp = tryMergePatternSeries(prefs, ic);
       if (mp && mp !== String(target.prefixes || "").trim()) {
@@ -1798,7 +2052,7 @@
       }
     }
 
-    // 3. Merge similar suffixes (e.g. VIP7, VIP8, VIP9 -> VIP[7-9])
+    // 4. Merge similar suffixes (e.g. VIP7, VIP8, VIP9 -> VIP[7-9])
     if (sufs.length >= 2) {
       var ms = tryMergePatternSeries(sufs, ic);
       if (ms && ms !== String(target.suffixes || "").trim()) {
@@ -1861,8 +2115,9 @@
   }
 
   function expandTargetVariants(target) {
-    var prefs = Array.isArray(target.prefixes) ? target.prefixes : splitPatterns(target.prefixes);
+    var rawPrefs = Array.isArray(target.prefixes) ? target.prefixes : splitPatterns(target.prefixes);
     var sufs = Array.isArray(target.suffixes) ? target.suffixes : splitPatterns(target.suffixes);
+    var prefs = effectivePrefixesForTarget(target, rawPrefs, sufs);
     var ic = !!target.ignore_case;
     var match = target.match || "and";
 
@@ -1990,9 +2245,9 @@
     var span = el("span", "pat-inline");
     var p0 = prefs[0] || "";
     var s0 = sufs[0] || "";
-    var pAuto = p0 ? sanitizeTargetLabel(p0.replace(/[\[\]]+/g, ""), "") : "";
-    var sAuto = s0 ? sanitizeTargetLabel(s0.replace(/[\[\]]+/g, ""), "") : "";
-    var psAuto = (p0 && s0) ? sanitizeTargetLabel((p0 + "_" + s0).replace(/[\[\]]+/g, ""), "") : "";
+    var pAuto = p0 ? sanitizeTargetLabel(collapsePatternForAutoLabel(p0), "") : "";
+    var sAuto = s0 ? sanitizeTargetLabel(collapsePatternForAutoLabel(s0), "") : "";
+    var psAuto = (p0 && s0) ? sanitizeTargetLabel(collapsePatternForAutoLabel(p0 + "_" + s0), "") : "";
     var dupLabel = prefixLabel && (
       prefixLabel === p0 ||
       prefixLabel === s0 ||
@@ -2016,13 +2271,6 @@
       span.appendChild(el("span", "row-count-more tabular", " +" + String(extra)));
     }
     return span;
-  }
-
-  function isAnyOfAndLocked(target) {
-    if (!target || target.all_patterns) return false;
-    var prefs = Array.isArray(target.prefixes) ? target.prefixes : splitPatterns(target.prefixes);
-    var sufs = Array.isArray(target.suffixes) ? target.suffixes : splitPatterns(target.suffixes);
-    return prefs.length > 0 && sufs.length > 0 && (target.match || "and") === "and";
   }
 
   function hasAnyInvalidTargetSyntax() {
@@ -2060,9 +2308,8 @@
         continue;
       }
       var multi = exp.variants.length > 1;
-      var lockMute = isAnyOfAndLocked(t);
       for (var v = 0; v < exp.variants.length; v++) {
-        var ov = (multi && !lockMute) ? getVariantOverride(t, exp.variants[v].key) : null;
+        var ov = multi ? getVariantOverride(t, exp.variants[v].key) : null;
         if (ov && (ov.muted || ov.count === 0)) continue;
         if (estimateVariantPhrasesLocal(exp.variants[v], !!t.ignore_case, formVal).possible) {
           foundValid = true;
@@ -2073,10 +2320,25 @@
     return foundValid;
   }
 
-  /* ==================== UNIFIED VARIANTS INSPECTOR (SEARCH / LIVE / HISTORY) ==================== */
+  /* ==================== UNIFIED VARIANTS INSPECTOR (SEARCH / LIVE / HISTORY, VARIANT 3 2-COL GRID) ==================== */
+  function fillVariantEstNode(node, ewc, rate) {
+    if (!node) return;
+    clearEl(node);
+    node.setAttribute("data-variant-expected", String(ewc));
+    if (rate > 0) {
+      node.appendChild(el("strong", "", "~" + formatDuration(ewc / rate)));
+      node.appendChild(el("span", "", formatCompactCount(ewc)));
+    } else {
+      node.appendChild(el("strong", "", "~" + formatCompactCount(ewc)));
+      node.appendChild(el("span", "", tr("unit_phrases")));
+    }
+    node.title = (ewc >= 1e15 ? formatCompactCount(ewc) : formatNumber(ewc)) + " " + tr("unit_phrases");
+  }
+
   function renderVariantsInspector(container, opts) {
     clearEl(container);
     var scope = opts.scope || "search";
+    var multiTargets = (!opts.editable && Array.isArray(opts.targets) && opts.targets.length > 0) ? opts.targets : null;
     var target = opts.target;
     var editable = !!opts.editable;
     var formVal = opts.form || ($("fForm") && $("fForm").value) || "uq";
@@ -2091,6 +2353,168 @@
     var box = el("div", "inspector-box");
     container.appendChild(box);
 
+    // Multi-target combined "All" view (Live & History)
+    if (multiTargets) {
+      var combined = [];
+      var overflowCount = 0;
+      var combinedProb = 0;
+      for (var mi = 0; mi < multiTargets.length; mi++) {
+        var mt = multiTargets[mi];
+        if (!mt || !mt.target) continue;
+        var mexp = expandTargetVariants(mt.target);
+        if (!mexp.ok) continue;
+        if (mexp.overflow) { overflowCount += mexp.total; continue; }
+        var mActive = mt.activeVariantKeys || null;
+        var mExcl = buildExcludedKeySet(mt.target);
+        for (var mv = 0; mv < mexp.variants.length; mv++) {
+          var vItem = mexp.variants[mv];
+          if (mActive && !mActive[vItem.key]) continue;
+          if (mExcl && mExcl[vItem.key]) continue;
+          combined.push({
+            v: vItem,
+            target: mt.target,
+            tLabel: mt.label || autoLabelForTarget(mt.target, mi),
+            vp: (mt.variantProgress && mt.variantProgress[vItem.key]) ? mt.variantProgress[vItem.key] : null
+          });
+        }
+        var mtExp = (!mt.target.all_patterns && mt.expected > 0)
+          ? mt.expected
+          : computeLocalCombinedExpected(mexp, mt.target, formVal, mt.variantProgress, mt.activeVariantKeys);
+        if (mtExp > 0) combinedProb += 1 / mtExp;
+      }
+
+      var mHead = el("div", "sec-head");
+      var mLeft = el("div", "sec-title");
+      var mTitleSp = el("span", "", tr("variants_title"));
+      mTitleSp.setAttribute("data-i18n", "variants_title");
+      mLeft.appendChild(mTitleSp);
+      if (combined.length > 0) mLeft.appendChild(el("span", "variants-count tabular", String(combined.length)));
+      mHead.appendChild(mLeft);
+      if (combinedProb > 0) {
+        var mCombExp = 1 / combinedProb;
+        var mSum = el("div", "inspector-summary tabular");
+        if (scope === "live") mSum.setAttribute("data-live-summary-expected", String(mCombExp));
+        fillReadOnlyInspectorSummary(mSum, mCombExp, estRate);
+        mHead.appendChild(mSum);
+      }
+      box.appendChild(mHead);
+
+      if (!combined.length && overflowCount > 0) {
+        box.appendChild(el("div", "banner warn", tr("variants_overflow", { n: formatNumber(overflowCount) })));
+        return;
+      }
+      if (!combined.length) {
+        box.appendChild(makeEmptyState("variants_empty_hint"));
+        return;
+      }
+
+      var mListHost = el("div", "inspector-list grid-2");
+      var mPagerHost = el("div", "inspector-pager hidden");
+      if (combined.length > 6 || stateRef.query) {
+        var mSw = el("div", "input-search-wrap");
+        mSw.appendChild(svgIcon("ic-search", "ic ic-sm input-search-ic"));
+        var mInp = el("input", "input pill");
+        mInp.type = "text";
+        mInp.value = stateRef.query;
+        mInp.setAttribute("data-i18n-placeholder", "variants_search_ph");
+        mInp.placeholder = tr("variants_search_ph");
+        mInp.setAttribute("data-i18n-aria", "variants_search_ph");
+        mInp.setAttribute("aria-label", tr("variants_search_ph"));
+        mInp.addEventListener("input", function () {
+          stateRef.query = mInp.value;
+          stateRef.page = 1;
+          renderMultiPage();
+        });
+        mSw.appendChild(mInp);
+        box.appendChild(mSw);
+      }
+      box.appendChild(mListHost);
+      box.appendChild(mPagerHost);
+
+      function renderMultiPage() {
+        clearEl(mListHost);
+        clearEl(mPagerHost);
+        var q = String(stateRef.query || "").trim().toLowerCase();
+        var filt = [];
+        for (var fi = 0; fi < combined.length; fi++) {
+          var ci = combined[fi];
+          var hay = (ci.tLabel + " " + ci.v.prefix + " " + ci.v.suffix).toLowerCase();
+          if (!q || hay.indexOf(q) >= 0) filt.push(ci);
+        }
+        if (!filt.length) {
+          mListHost.appendChild(makeEmptyState("variants_no_match"));
+          mPagerHost.classList.add("hidden");
+          return;
+        }
+        var totalPages = Math.max(1, Math.ceil(filt.length / VARIANTS_PAGE_SIZE));
+        if (stateRef.page > totalPages) stateRef.page = totalPages;
+        if (stateRef.page < 1) stateRef.page = 1;
+        var stIdx = (stateRef.page - 1) * VARIANTS_PAGE_SIZE;
+        var enIdx = Math.min(filt.length, stIdx + VARIANTS_PAGE_SIZE);
+
+        for (var j = stIdx; j < enIdx; j++) {
+          var item = filt[j];
+          var v = item.v;
+          var vp = item.vp;
+          var isDoneVar = !!(vp && vp.done);
+          var vEst = estimateVariantPhrasesLocal(v, !!item.target.ignore_case, formVal);
+          var row = el("div", "variant-row" + (isDoneVar ? " is-done" : "") + (!vEst.possible ? " is-impossible" : ""));
+          var mainCol = el("div", "variant-main-col");
+          var patEl = el("div", "variant-pattern");
+          fillVariantPattern(patEl, v, formVal);
+          mainCol.appendChild(patEl);
+          if (multiTargets.length > 1) {
+            mainCol.appendChild(el("div", "variant-target-sub", item.tLabel));
+          }
+          row.appendChild(mainCol);
+
+          var right = el("div", "variant-right");
+          if (isDoneVar) {
+            right.appendChild(buildTargetProgressNode({ hits: vp.hits, count: vp.countStr || "1", done: true }, true));
+          } else if (!vEst.possible) {
+            right.appendChild(el("span", "tag danger", tr("estimate_impossible_short")));
+          } else {
+            var estSpan = el("div", "variant-est tabular");
+            var baseCntM = (vp && vp.count > 0) ? vp.count : ((item.target.all_patterns && item.target.count > 0) ? item.target.count : 1);
+            var remCnt = (vp && vp.count > 1 && vp.hits > 0 && vp.hits < vp.count) ? (vp.count - vp.hits) : baseCntM;
+            var ewc = vEst.expected * Math.max(1, remCnt);
+            estSpan.setAttribute("data-variant-est-key", v.key);
+            fillVariantEstNode(estSpan, ewc, estRate);
+            row.appendChild(estSpan);
+            if (vp && vp.count > 1) {
+              right.appendChild(buildTargetProgressNode({ hits: vp.hits, count: vp.countStr || String(vp.count), done: false }, true));
+            }
+          }
+          if (right.childNodes.length > 0) row.appendChild(right);
+          mListHost.appendChild(row);
+        }
+
+        if (totalPages > 1) {
+          mPagerHost.classList.remove("hidden");
+          var prevB = el("button", "pill-btn sm");
+          prevB.type = "button";
+          prevB.disabled = stateRef.page <= 1;
+          prevB.appendChild(svgIcon("ic-chevron-left", "ic ic-xs"));
+          prevB.appendChild(el("span", "", tr("btn_prev")));
+          prevB.addEventListener("click", function () { if (stateRef.page > 1) { stateRef.page--; renderMultiPage(); } });
+          var infoS = el("span", "row-sub tabular", tr("pager_info", { page: stateRef.page, pages: totalPages, total: formatNumber(filt.length) }));
+          var nextB = el("button", "pill-btn sm");
+          nextB.type = "button";
+          nextB.disabled = stateRef.page >= totalPages;
+          nextB.appendChild(el("span", "", tr("btn_next")));
+          nextB.appendChild(svgIcon("ic-chevron-right", "ic ic-xs"));
+          nextB.addEventListener("click", function () { if (stateRef.page < totalPages) { stateRef.page++; renderMultiPage(); } });
+          mPagerHost.appendChild(prevB);
+          mPagerHost.appendChild(infoS);
+          mPagerHost.appendChild(nextB);
+        } else {
+          mPagerHost.classList.add("hidden");
+        }
+      }
+      renderMultiPage();
+      return;
+    }
+
     if (!target) {
       box.appendChild(makeEmptyState("variants_empty_hint"));
       return;
@@ -2098,7 +2522,10 @@
 
     var exp = expandTargetVariants(target);
     var multi = !exp.overflow && exp.variants.length > 1;
-    var lockAnyAndMute = editable && isAnyOfAndLocked(target);
+    var roExclSet = !editable ? buildExcludedKeySet(target) : null;
+    if (editable && multi && !target.all_patterns) {
+      pruneSubsumingMutes(target, exp.variants);
+    }
 
     // Open section header: Title + active count tag + (i) on left, inline summary on right (no footer box!)
     var head = el("div", "sec-head");
@@ -2112,8 +2539,9 @@
     var totalVariantsShown = 0;
     for (var ac = 0; ac < exp.variants.length; ac++) {
       if (activeKeysTop && !activeKeysTop[exp.variants[ac].key]) continue;
+      if (roExclSet && roExclSet[exp.variants[ac].key]) continue;
       totalVariantsShown++;
-      var ov0 = (editable && multi && !lockAnyAndMute) ? getVariantOverride(target, exp.variants[ac].key) : null;
+      var ov0 = (editable && multi) ? getVariantOverride(target, exp.variants[ac].key) : null;
       if (!ov0 || (!ov0.muted && ov0.count !== 0)) activeCount++;
     }
 
@@ -2163,11 +2591,11 @@
       return;
     }
 
-    // Filter input (shown when > 5 variants or user already typed a query)
-    var listHost = el("div", "inspector-list");
+    // Compact 2-column grid (Variant 3) across both Any-of and Per-variant modes
+    var listHost = el("div", "inspector-list grid-2");
     var pagerHost = el("div", "inspector-pager hidden");
 
-    if (exp.variants.length > VARIANTS_PAGE_SIZE || stateRef.query) {
+    if (totalVariantsShown > 6 || stateRef.query) {
       var sw = el("div", "input-search-wrap");
       sw.appendChild(svgIcon("ic-search", "ic ic-sm input-search-ic"));
       var fInp = el("input", "input pill");
@@ -2203,6 +2631,7 @@
       for (var i = 0; i < exp.variants.length; i++) {
         var v = exp.variants[i];
         if (activeKeys && !activeKeys[v.key]) continue;
+        if (roExclSet && roExclSet[v.key]) continue;
         var hay = (v.prefix + " " + v.suffix).toLowerCase();
         if (!q || hay.indexOf(q) >= 0) filtered.push(v);
       }
@@ -2221,8 +2650,8 @@
 
       for (var j = start; j < end; j++) {
         (function (v) {
-          var ov = (editable && multi && !lockAnyAndMute) ? getVariantOverride(target, v.key) : null;
-          var isMuted = editable && multi && !lockAnyAndMute && !!(ov && (ov.muted || ov.count === 0));
+          var ov = (editable && multi) ? getVariantOverride(target, v.key) : null;
+          var isMuted = editable && multi && !!(ov && (ov.muted || ov.count === 0));
           var effCount = isMuted ? 0 : ((ov && ov.count != null && ov.count > 0) ? ov.count : baseCount);
           var isCustomCount = editable && !isMuted && !!(ov && ov.count != null && ov.count !== baseCount);
           var vEst = estimateVariantPhrasesLocal(v, !!target.ignore_case, formVal);
@@ -2231,25 +2660,18 @@
           if (vp && vp.count > 0) effCount = vp.count;
 
           var row = el("div", "variant-row" + (isMuted ? " is-muted" : "") + (isDoneVar ? " is-done" : "") + (!vEst.possible ? " is-impossible" : ""));
+          var mainCol = el("div", "variant-main-col");
           var patEl = el("div", "variant-pattern");
           fillVariantPattern(patEl, v, formVal);
-          row.appendChild(patEl);
+          mainCol.appendChild(patEl);
+          row.appendChild(mainCol);
 
           var right = el("div", "variant-right");
           var estSpan = null;
           function fillRowEst(countForRow, rateForRow) {
             if (!estSpan) return;
-            clearEl(estSpan);
             var mc = (target.all_patterns || !multi) ? Math.max(1, countForRow) : 1;
-            var ewc = vEst.expected * mc;
-            estSpan.setAttribute("data-variant-expected", String(ewc));
-            if (rateForRow > 0) {
-              estSpan.appendChild(el("strong", "", "~" + formatDuration(ewc / rateForRow)));
-              estSpan.appendChild(el("span", "", formatCompactCount(ewc)));
-            } else {
-              estSpan.appendChild(el("span", "", "~" + formatCompactCount(ewc) + " " + tr("unit_phrases")));
-            }
-            estSpan.title = (ewc >= 1e15 ? formatCompactCount(ewc) : formatNumber(ewc)) + " " + tr("unit_phrases");
+            fillVariantEstNode(estSpan, vEst.expected * mc, rateForRow);
           }
           if (isDoneVar) {
             var doneNode = buildTargetProgressNode({ hits: vp.hits, count: vp.countStr || String(effCount || 1), done: true }, true);
@@ -2257,11 +2679,11 @@
           } else if (!vEst.possible) {
             right.appendChild(el("span", "tag danger", tr("estimate_impossible_short")));
           } else {
-            estSpan = el("span", "variant-est tabular");
+            estSpan = el("div", "variant-est tabular");
             estSpan.setAttribute("data-variant-est-key", v.key);
             var remCount = (vp && vp.count > 1 && vp.hits > 0 && vp.hits < vp.count) ? (vp.count - vp.hits) : effCount;
             fillRowEst(remCount, estRate);
-            right.appendChild(estSpan);
+            row.appendChild(estSpan);
             if (vp && vp.count > 1) {
               right.appendChild(buildTargetProgressNode({ hits: vp.hits, count: vp.countStr || String(vp.count), done: false }, true));
             }
@@ -2299,13 +2721,26 @@
           }
 
           if (editable && multi && !target.all_patterns) {
+            var subsumesActive = false;
+            if (!isMuted && v.kind === "both") {
+              for (var sa = 0; sa < exp.variants.length; sa++) {
+                var actCand = exp.variants[sa];
+                if (actCand.key === v.key || actCand.kind !== "both") continue;
+                var aov = getVariantOverride(target, actCand.key);
+                if (aov && (aov.muted || aov.count === 0)) continue;
+                if (variantSubsumes(v, actCand, !!target.ignore_case)) {
+                  subsumesActive = true;
+                  break;
+                }
+              }
+            }
             var muteBtn = el("button", "icon-btn xs");
             muteBtn.type = "button";
-            if (lockAnyAndMute) {
+            if (subsumesActive) {
               muteBtn.disabled = true;
               muteBtn.setAttribute("aria-pressed", "false");
-              muteBtn.setAttribute("aria-label", tr("variants_and_mute_disabled"));
-              muteBtn.title = tr("variants_and_mute_disabled");
+              muteBtn.setAttribute("aria-label", tr("variants_subsumes_active"));
+              muteBtn.title = tr("variants_subsumes_active");
               muteBtn.appendChild(svgIcon("ic-eye", "ic ic-xs"));
             } else {
               muteBtn.setAttribute("aria-pressed", String(isMuted));
@@ -2317,6 +2752,7 @@
                 clearEstimateState();
                 if (isMuted) setVariantOverride(target, v.key, { muted: false, count: null });
                 else setVariantOverride(target, v.key, { muted: true, count: 0 });
+                pruneSubsumingMutes(target, exp.variants);
                 renderVariantsInspector(container, opts);
                 renderTargetsList();
                 updateOrbSummary();
@@ -2326,7 +2762,7 @@
             right.appendChild(muteBtn);
           }
 
-          row.appendChild(right);
+          if (right.childNodes.length > 0) row.appendChild(right);
           listHost.appendChild(row);
         })(filtered[j]);
       }
@@ -2438,12 +2874,13 @@
     var baseCount = (target && target.count > 0) ? target.count : 1;
     var ic = !!(target && target.ignore_case);
     var allPat = !!(target && target.all_patterns);
-    var lockMute = isAnyOfAndLocked(target);
+    var exclSet = buildExcludedKeySet(target);
     if (allPat) {
       var items = [];
       for (var i = 0; i < exp.variants.length; i++) {
         var v = exp.variants[i];
         if (activeVariantKeys && !activeVariantKeys[v.key]) continue;
+        if (exclSet && exclSet[v.key]) continue;
         var ov = (target && target.variantOverrides) ? getVariantOverride(target, v.key) : null;
         if (ov && (ov.muted || ov.count === 0)) continue;
         var vp = (variantProgress && variantProgress[v.key]) ? variantProgress[v.key] : null;
@@ -2459,7 +2896,8 @@
     for (var j = 0; j < exp.variants.length; j++) {
       var v2 = exp.variants[j];
       if (activeVariantKeys && !activeVariantKeys[v2.key]) continue;
-      var ov2 = (!lockMute && target && target.variantOverrides) ? getVariantOverride(target, v2.key) : null;
+      if (exclSet && exclSet[v2.key]) continue;
+      var ov2 = (target && target.variantOverrides) ? getVariantOverride(target, v2.key) : null;
       if (ov2 && (ov2.muted || ov2.count === 0)) continue;
       var v2e = estimateVariantPhrasesLocal(v2, ic, formVal);
       if (v2e.possible && v2e.expected > 0) rateSum += 1 / v2e.expected;
@@ -2553,87 +2991,169 @@
     }
   }
 
-  /* ==================== TARGETS LIST (LEFT PANE) & EDITOR (RIGHT PANE) ==================== */
+  /* ==================== TARGETS CHIPS (RIGHT PANE TOP, INLINE RENAME ON ACTIVE CHIP) ==================== */
+  var activeChipRename = null;
+
   function renderTargetsList() {
     var box = $("targetsList");
     if (!box) return;
+    activeChipRename = null;
     clearEl(box);
     if (selectedTargetIdx >= targetsState.length) selectedTargetIdx = Math.max(0, targetsState.length - 1);
-    var formVal = ($("fForm") && $("fForm").value) || "uq";
 
     for (var i = 0; i < targetsState.length; i++) {
       (function (idx) {
         var t = targetsState[idx];
         var isSel = idx === selectedTargetIdx;
         var exp = expandTargetVariants(t);
-        var prefs = splitPatterns(t.prefixes);
-        var sufs = splitPatterns(t.suffixes);
-
         var hasDel = targetsState.length > 1;
-        var row = el("div", "capsule-row compact target-list-row" + (isSel ? " selected" : "") + (hasDel ? "" : " no-delete"));
-        row.setAttribute("data-target-row-idx", String(idx));
 
-        var pickBtn = el("button", "target-row-select");
+        var wrap = el("div", "live-target-chip-wrap" + (isSel ? " selected" : ""));
+        wrap.setAttribute("data-target-row-idx", String(idx));
+
+        var pickBtn = el("button", "live-target-chip" + (isSel ? " active" : ""));
         pickBtn.type = "button";
         pickBtn.setAttribute("aria-pressed", String(isSel));
 
-        var left = el("div", "row-main");
-        var title = el("div", "row-title");
-        var listTitleSpan = el("span", "", t.label || autoLabelForTarget(t, idx));
+        var dispTitle = t.label || autoLabelForTarget(t, idx);
+        var listTitleSpan = el("span", "chip-lbl", dispTitle);
         listTitleSpan.setAttribute("data-target-list-title", String(idx));
-        title.appendChild(listTitleSpan);
-        left.appendChild(title);
+        pickBtn.appendChild(listTitleSpan);
 
-        var subTxt = "";
-        var hasPatText = false;
-        if (prefs.length && sufs.length) {
-          var pPart = formatPrefixBase(formVal) + prefs[0] + (prefs.length > 1 ? (" +" + (prefs.length - 1)) : "");
-          var sPart = sufs[0] + (sufs.length > 1 ? (" +" + (sufs.length - 1)) : "");
-          subTxt = pPart + "\u00B7\u00B7\u00B7" + sPart;
-          hasPatText = true;
-        } else if (prefs.length) {
-          subTxt = formatPrefixBase(formVal) + prefs.join(", ") + "\u00B7\u00B7\u00B7";
-          hasPatText = true;
-        } else if (sufs.length) {
-          subTxt = "\u00B7\u00B7\u00B7" + sufs.join(", ");
-          hasPatText = true;
-        } else {
-          subTxt = tr("target_empty_sub");
-        }
-        left.appendChild(el("div", hasPatText ? "row-sub mono" : "row-sub", subTxt));
-        pickBtn.appendChild(left);
-
-        var right = el("div", "row-right");
         if (exp.total > 0) {
-          right.appendChild(el("span", "row-val tabular", tr("estimate_variants_toggle", { n: formatCompactCount(exp.total) })));
+          var activeCnt = exp.total;
+          if (!exp.overflow && exp.variants.length > 1) {
+            activeCnt = 0;
+            for (var vc = 0; vc < exp.variants.length; vc++) {
+              var ovc = getVariantOverride(t, exp.variants[vc].key);
+              if (!ovc || (!ovc.muted && ovc.count !== 0)) activeCnt++;
+            }
+          }
+          pickBtn.appendChild(el("span", "chip-cnt tabular", formatCompactCount(activeCnt)));
         }
-        right.appendChild(svgIcon("ic-chevron-right", "ic ic-xs row-chev"));
-        pickBtn.appendChild(right);
+
+        var editBtn = null;
+        var renameInp = null;
+        var renameInitialShown = "";
+        var renameCancelled = false;
+
+        function startChipRename() {
+          if (!renameInp) return;
+          renameInitialShown = t.label || autoLabelForTarget(t, idx);
+          renameCancelled = false;
+          renameInp.value = renameInitialShown;
+          pickBtn.classList.add("hidden");
+          if (editBtn) editBtn.classList.add("hidden");
+          renameInp.classList.remove("hidden");
+          activeChipRename = { idx: idx, finish: finishChipRename };
+          try {
+            renameInp.focus();
+            renameInp.select();
+          } catch (e) {}
+        }
+
+        function finishChipRename(save) {
+          if (!renameInp || renameInp.classList.contains("hidden")) return;
+          if (activeChipRename && activeChipRename.idx === idx) activeChipRename = null;
+          if (save) {
+            var raw = String(renameInp.value || "").trim();
+            var prevLabel = t.label;
+            if (!raw) {
+              t.label = "";
+            } else if (raw === renameInitialShown && !t.label) {
+              t.label = "";
+            } else {
+              t.label = raw;
+            }
+            listTitleSpan.textContent = t.label || autoLabelForTarget(t, idx);
+            if (t.label !== prevLabel) {
+              scheduleEstimate();
+            }
+          }
+          renameInp.classList.add("hidden");
+          pickBtn.classList.remove("hidden");
+          if (editBtn) editBtn.classList.remove("hidden");
+        }
+
+        pickBtn.addEventListener("mousedown", function (ev) {
+          if (activeChipRename && activeChipRename.idx !== idx) ev.preventDefault();
+        });
         pickBtn.addEventListener("click", function () {
           if (selectedTargetIdx === idx) return;
+          if (activeChipRename) activeChipRename.finish(true);
           selectedTargetIdx = idx;
           inspectorState.search.query = "";
           inspectorState.search.page = 1;
-          var rows = box.querySelectorAll("[data-target-row-idx]");
-          for (var ri = 0; ri < rows.length; ri++) {
-            var isRowSel = rows[ri].getAttribute("data-target-row-idx") === String(idx);
-            rows[ri].classList.toggle("selected", isRowSel);
-            var pb = rows[ri].querySelector(".target-row-select");
-            if (pb) pb.setAttribute("aria-pressed", String(isRowSel));
-          }
+          renderTargetsList();
           renderSelectedTargetEditor();
         });
-        row.appendChild(pickBtn);
+        if (isSel) {
+          pickBtn.addEventListener("dblclick", function (ev) {
+            ev.preventDefault();
+            startChipRename();
+          });
+        }
+        wrap.appendChild(pickBtn);
+
+        if (isSel) {
+          renameInp = el("input", "chip-rename-input hidden");
+          renameInp.type = "text";
+          renameInp.maxLength = 63;
+          renameInp.setAttribute("data-i18n-placeholder", "target_label_auto_ph");
+          renameInp.placeholder = tr("target_label_auto_ph");
+          renameInp.setAttribute("data-i18n-aria", "target_label");
+          renameInp.setAttribute("aria-label", tr("target_label"));
+          renameInp.addEventListener("keydown", function (ev) {
+            if (ev.key === "Enter") {
+              ev.preventDefault();
+              finishChipRename(true);
+              try { pickBtn.focus(); } catch (e) {}
+            } else if (ev.key === "Escape") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              renameCancelled = true;
+              finishChipRename(false);
+              try { pickBtn.focus(); } catch (e) {}
+            }
+          });
+          renameInp.addEventListener("blur", function () {
+            if (renameCancelled) {
+              renameCancelled = false;
+              return;
+            }
+            finishChipRename(true);
+          });
+          wrap.appendChild(renameInp);
+
+          editBtn = el("button", "chip-edit-btn");
+          editBtn.type = "button";
+          editBtn.setAttribute("data-i18n-title", "aria_rename_target");
+          editBtn.setAttribute("data-i18n-aria", "aria_rename_target");
+          editBtn.title = tr("aria_rename_target");
+          editBtn.setAttribute("aria-label", tr("aria_rename_target"));
+          editBtn.appendChild(svgIcon("ic-edit", "ic ic-xs"));
+          editBtn.addEventListener("click", function (ev) {
+            ev.stopPropagation();
+            startChipRename();
+          });
+          wrap.appendChild(editBtn);
+        }
 
         if (hasDel) {
-          var actsWrap = el("div", "target-row-actions");
-          var delBtn = el("button", "icon-btn xs danger");
+          var delBtn = el("button", "chip-del-btn");
           delBtn.type = "button";
           delBtn.setAttribute("aria-label", tr("btn_remove_target"));
           delBtn.title = tr("btn_remove_target");
-          delBtn.appendChild(svgIcon("ic-trash", "ic ic-xs"));
+          delBtn.appendChild(svgIcon("ic-close", "ic ic-xs"));
+          delBtn.addEventListener("mousedown", function (ev) {
+            if (activeChipRename) ev.preventDefault();
+          });
           delBtn.addEventListener("click", function (ev) {
             ev.stopPropagation();
+            if (activeChipRename) {
+              if (activeChipRename.idx === idx) activeChipRename.finish(false);
+              else activeChipRename.finish(true);
+            }
             targetsState.splice(idx, 1);
             if (selectedTargetIdx >= targetsState.length) selectedTargetIdx = Math.max(0, targetsState.length - 1);
             inspectorState.search.page = 1;
@@ -2643,10 +3163,9 @@
             updateOrbSummary();
             scheduleEstimate();
           });
-          actsWrap.appendChild(delBtn);
-          row.appendChild(actsWrap);
+          wrap.appendChild(delBtn);
         }
-        box.appendChild(row);
+        box.appendChild(wrap);
       })(i);
     }
   }
@@ -2661,106 +3180,11 @@
     var idx = selectedTargetIdx;
     var t = targetsState[idx];
 
-    // Open Header directly on #000000: Inline-editable Target Title (36px fixed slot, 0px shift)
-    var head = el("div", "sec-head");
-    var titleSlot = el("div", "target-title-slot");
-
-    var titleBtn = el("button", "sec-title-lg target-title-btn");
-    titleBtn.type = "button";
-    titleBtn.setAttribute("data-target-title-btn", "1");
-    titleBtn.setAttribute("data-i18n-title", "aria_rename_target");
-    titleBtn.title = tr("aria_rename_target");
-
-    var initDisplayTitle = t.label || autoLabelForTarget(t, idx);
-    titleBtn.setAttribute("aria-label", initDisplayTitle + " \u2014 " + tr("aria_rename_target"));
-
-    var titleSpan = el("span", "target-title-text", initDisplayTitle);
-    titleSpan.setAttribute("data-target-header-title", "1");
-    titleBtn.appendChild(titleSpan);
-
-    var editIc = el("span", "target-edit-ic");
-    editIc.setAttribute("aria-hidden", "true");
-    editIc.appendChild(svgIcon("ic-edit", "ic ic-xs"));
-    titleBtn.appendChild(editIc);
-
-    var titleInput = el("input", "input target-title-input hidden");
-    titleInput.type = "text";
-    titleInput.maxLength = 63;
-    titleInput.setAttribute("data-i18n-placeholder", "target_label_auto_ph");
-    titleInput.placeholder = tr("target_label_auto_ph");
-    titleInput.setAttribute("data-i18n-aria", "target_label");
-    titleInput.setAttribute("aria-label", tr("target_label"));
-
-    var renameInitialShown = "";
-    var renameCancelled = false;
-
     function syncTitleDisplay() {
       var curDisplay = t.label || autoLabelForTarget(t, idx);
-      titleSpan.textContent = curDisplay;
-      titleBtn.setAttribute("aria-label", curDisplay + " \u2014 " + tr("aria_rename_target"));
       var listTitle = document.querySelector('[data-target-list-title="' + idx + '"]');
       if (listTitle) listTitle.textContent = curDisplay;
     }
-
-    function startInlineRename() {
-      renameInitialShown = t.label || autoLabelForTarget(t, idx);
-      renameCancelled = false;
-      titleInput.value = renameInitialShown;
-      titleBtn.classList.add("hidden");
-      titleInput.classList.remove("hidden");
-      try {
-        titleInput.focus();
-        titleInput.select();
-      } catch (e) {}
-    }
-
-    function finishInlineRename(save) {
-      if (titleInput.classList.contains("hidden")) return;
-      if (save) {
-        var raw = String(titleInput.value || "").trim();
-        var prevLabel = t.label;
-        if (!raw) {
-          t.label = "";
-        } else if (raw === renameInitialShown && !t.label) {
-          t.label = "";
-        } else {
-          t.label = raw;
-        }
-        syncTitleDisplay();
-        if (t.label !== prevLabel) {
-          scheduleEstimate();
-        }
-      }
-      titleInput.classList.add("hidden");
-      titleBtn.classList.remove("hidden");
-    }
-
-    titleBtn.addEventListener("click", startInlineRename);
-    titleInput.addEventListener("keydown", function (ev) {
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        finishInlineRename(true);
-        try { titleBtn.focus(); } catch (e) {}
-      } else if (ev.key === "Escape") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        renameCancelled = true;
-        finishInlineRename(false);
-        try { titleBtn.focus(); } catch (e) {}
-      }
-    });
-    titleInput.addEventListener("blur", function () {
-      if (renameCancelled) {
-        renameCancelled = false;
-        return;
-      }
-      finishInlineRename(true);
-    });
-
-    titleSlot.appendChild(titleBtn);
-    titleSlot.appendChild(titleInput);
-    head.appendChild(titleSlot);
-    pane.appendChild(head);
 
     // Prefix, Suffix & Count in 3-column grid (1fr 1fr auto, wraps cleanly on narrow panes)
     var grid = el("div", "target-editor-grid");
@@ -2938,11 +3362,15 @@
         matchBtns[k].disabled = !bothFilled;
       }
       var expCur = expandTargetVariants(t);
-      var canMultiMode = expCur.ok && !expCur.overflow && expCur.variants.length > 1;
-      var canPerVariant = canMultiMode && expCur.variants.length <= MAX_PER_VARIANT_TARGETS;
+      var expEach = t.all_patterns ? expCur : expandTargetVariants({
+        prefixes: t.prefixes, suffixes: t.suffixes,
+        ignore_case: t.ignore_case, match: t.match, all_patterns: true
+      });
+      var canMultiMode = expEach.ok && !expEach.overflow && expEach.variants.length > 1;
+      var canPerVariant = canMultiMode && expEach.variants.length <= MAX_PER_VARIANT_TARGETS;
       if (t.all_patterns && !canPerVariant) {
         t.all_patterns = false;
-        if (expCur.ok && (expCur.overflow || expCur.variants.length > MAX_PER_VARIANT_TARGETS)) {
+        if (expEach.ok && (expEach.overflow || expEach.variants.length > MAX_PER_VARIANT_TARGETS)) {
           showOk(tr("variants_per_variant_limit", { max: MAX_PER_VARIANT_TARGETS }));
         }
       }
@@ -2953,7 +3381,7 @@
       modeSeg.classList.toggle("disabled-seg", !canMultiMode);
       anyBtn.disabled = !canMultiMode;
       eachBtn.disabled = !canPerVariant;
-      if (expCur.ok && (expCur.overflow || expCur.variants.length > MAX_PER_VARIANT_TARGETS)) {
+      if (expEach.ok && (expEach.overflow || expEach.variants.length > MAX_PER_VARIANT_TARGETS)) {
         eachBtn.title = tr("variants_per_variant_limit", { max: MAX_PER_VARIANT_TARGETS });
       } else {
         eachBtn.removeAttribute("title");
@@ -2988,11 +3416,13 @@
       body.appendChild(svgIcon("ic-spark", "ic ic-sm smart-hint-ic"));
       var txt = el("div", "smart-hint-text");
       txt.appendChild(document.createTextNode(tr(hint.messageKey)));
-      txt.appendChild(el("code", "smart-hint-code", hint.suggested));
+      if (hint.suggested) {
+        txt.appendChild(el("code", "smart-hint-code", hint.suggested));
+      }
       body.appendChild(txt);
       bar.appendChild(body);
 
-      var applyBtn = el("button", "pill-btn sm primary", tr("btn_apply_hint"));
+      var applyBtn = el("button", "pill-btn sm primary", tr(hint.suggested ? "btn_apply_hint" : "btn_remove_hint"));
       applyBtn.type = "button";
       applyBtn.addEventListener("click", function () {
         if (hint.field === "prefixes") {
@@ -3067,14 +3497,7 @@
         var node = estNodes[e];
         var expVal = parseFloat(node.getAttribute("data-variant-expected") || "0");
         if (!(expVal > 0)) continue;
-        clearEl(node);
-        if (estRate > 0) {
-          node.appendChild(el("strong", "", "~" + formatDuration(expVal / estRate)));
-          node.appendChild(el("span", "", formatCompactCount(expVal)));
-        } else {
-          node.appendChild(el("span", "", "~" + formatCompactCount(expVal) + " " + tr("unit_phrases")));
-        }
-        node.title = (expVal >= 1e15 ? formatCompactCount(expVal) : formatNumber(expVal)) + " " + tr("unit_phrases");
+        fillVariantEstNode(node, expVal, estRate);
       }
 
       var sumNode = host.querySelector("[data-target-summary-idx]");
@@ -3110,9 +3533,10 @@
     var usedLabels = {};
     for (var i = 0; i < targetsState.length; i++) {
       var t = targetsState[i];
-      var prefs = splitPatterns(t.prefixes);
+      var rawPrefs = splitPatterns(t.prefixes);
       var sufs = splitPatterns(t.suffixes);
-      if (!prefs.length && !sufs.length) continue;
+      if (!rawPrefs.length && !sufs.length) continue;
+      var prefs = effectivePrefixesForTarget(t, rawPrefs, sufs);
       var baseLabel = autoLabelForTarget(t, i);
       var baseCount = (t.count && t.count > 0) ? t.count : 1;
       var uiIdx = uiTargets.length;
@@ -3129,11 +3553,14 @@
       var exp = expandTargetVariants(t);
       var effAllPatterns = !!t.all_patterns && exp.ok && !exp.overflow &&
         exp.variants.length > 1 && exp.variants.length <= MAX_PER_VARIANT_TARGETS;
-      var lockAnyAndMute = !effAllPatterns && prefs.length > 0 && sufs.length > 0 && (t.match || "and") === "and";
       uiTargets[uiIdx].all_patterns = effAllPatterns;
 
+      if (!effAllPatterns && exp.ok && !exp.overflow && exp.variants.length > 1) {
+        pruneSubsumingMutes(t, exp.variants);
+      }
+
       var hasOverrides = false;
-      if (exp.ok && !exp.overflow && exp.variants.length > 1 && !lockAnyAndMute) {
+      if (exp.ok && !exp.overflow && exp.variants.length > 1) {
         for (var vi = 0; vi < exp.variants.length; vi++) {
           var ov = getVariantOverride(t, exp.variants[vi].key);
           if (ov && (ov.muted || ov.count === 0 || (effAllPatterns && ov.count != null && ov.count !== baseCount))) {
@@ -3220,17 +3647,36 @@
           });
           meta.push({ uiTargetIdx: i, parentLabel: baseLabel, prefixes: ap, suffixes: as, count: baseCount });
         } else {
-          // Defense-in-depth: never silently turn an Any-of target into K separate targets.
-          targets.push({
+          // Non-rectangular Any-of AND subset: send exact excluded prefix:suffix pairs to C (--exclude),
+          // guarding that no excluded pair subsumes a still-active variant.
+          var exclPairs = [];
+          for (var mi = 0; mi < exp.variants.length; mi++) {
+            var mv = exp.variants[mi];
+            if (mv.kind !== "both") continue;
+            var mov = getVariantOverride(t, mv.key);
+            if (!mov || (!mov.muted && mov.count !== 0)) continue;
+            var killsActive = false;
+            for (var ak = 0; ak < active.length; ak++) {
+              if (variantSubsumes(mv, active[ak].v, !!t.ignore_case)) { killsActive = true; break; }
+            }
+            if (!killsActive) exclPairs.push(mv.prefix + ":" + mv.suffix);
+          }
+          uiTargets[uiIdx].prefixes = prefs;
+          uiTargets[uiIdx].suffixes = sufs;
+          uiTargets[uiIdx].match = "and";
+          if (exclPairs.length) uiTargets[uiIdx].excludes = exclPairs;
+          var tObj = {
             label: colLabel,
             prefixes: prefs,
             suffixes: sufs,
-            match: t.match || "and",
+            match: "and",
             count: baseCount,
             ignore_case: !!t.ignore_case,
             all_patterns: false,
             group: uiIdx
-          });
+          };
+          if (exclPairs.length) tObj.excludes = exclPairs;
+          targets.push(tObj);
           meta.push({ uiTargetIdx: i, parentLabel: baseLabel, prefixes: prefs, suffixes: sufs, count: baseCount });
         }
         continue;
@@ -3288,13 +3734,14 @@
       form: $("fForm").value,
       net: "mainnet",
       power: clampPowerVal($("fPower") && $("fPower").value),
+      priority: ($("fPriority") && $("fPriority").value) || "normal",
       threads: flags.cpuOnly ? threads : 0,
       device: primaryDev,
       backend: backendVal,
       verify: true,
       tries: tries > 0 ? tries : 0,
       stop_after: stopAfter > 0 ? stopAfter : 0,
-      lang: currentLang,
+      lang: engineLang(),
       targets: targets,
       ui_targets: uiTargets
     };
@@ -3475,36 +3922,7 @@
     lastNotifState = state;
   }
 
-  /* ==================== QR, ACTIVATE, REVEAL MODALS ==================== */
-  function closeQRModal() {
-    qrAddrs = { uq: "", eq: "" };
-    qrSelectedForm = "uq";
-    qrTransferMode = false;
-    clearEl($("qrStage"));
-    $("qrTextValue").textContent = "";
-    closeModal("qrModal");
-  }
-
-  function syncQRControls() {
-    var modeBtns = $("qrModeSeg").querySelectorAll(".seg-opt");
-    for (var i = 0; i < modeBtns.length; i++) {
-      var on = (modeBtns[i].getAttribute("data-qrmode") === "transfer") === qrTransferMode;
-      modeBtns[i].classList.toggle("active", on);
-      modeBtns[i].setAttribute("aria-pressed", String(on));
-    }
-    var formSeg = $("qrFormSeg");
-    var hasBoth = !!(qrAddrs.uq && qrAddrs.eq);
-    formSeg.classList.toggle("hidden", !hasBoth);
-    if (hasBoth) {
-      var fBtns = formSeg.querySelectorAll(".seg-opt");
-      for (var j = 0; j < fBtns.length; j++) {
-        var fon = fBtns[j].getAttribute("data-qrform") === qrSelectedForm;
-        fBtns[j].classList.toggle("active", fon);
-        fBtns[j].setAttribute("aria-pressed", String(fon));
-      }
-    }
-  }
-
+  /* ==================== DONATE, ACTIVATE (+ QR LIGHTBOX), REVEAL MODALS ==================== */
   function renderQRInto(stage, payload, size) {
     clearEl(stage);
     var img = el("img", "qr-img");
@@ -3519,25 +3937,29 @@
     stage.appendChild(img);
   }
 
-  function updateQRDisplay() {
-    var base = (qrSelectedForm === "eq" ? qrAddrs.eq : qrAddrs.uq) || qrAddrs.uq || qrAddrs.eq;
-    if (!base) return;
-    syncQRControls();
-    var payload = qrTransferMode ? ("ton://transfer/" + base) : base;
-    renderQRInto($("qrStage"), payload, 224);
-    $("qrTextValue").textContent = payload;
+  function openDonateModal() {
+    var addrEl = $("donateAddrVal");
+    if (addrEl) addrEl.textContent = DONATE_ADDR_UQ;
+    renderQRInto($("donateQRStage"), DONATE_ADDR_UQ, 196);
+    openModal("donateModal");
   }
 
-  function openQRModal(addrUQ, addrEQ, formHint) {
-    var uq = addrUQ || "";
-    var eq = addrEQ || "";
-    if (!uq && !eq) return;
-    qrAddrs = { uq: uq, eq: eq };
-    var prefForm = String(formHint || ($("fForm") && $("fForm").value) || "uq").toLowerCase();
-    qrSelectedForm = (prefForm === "eq" && eq) ? "eq" : (uq ? "uq" : "eq");
-    qrTransferMode = false;
-    updateQRDisplay();
-    openModal("qrModal");
+  function closeDonateModal() {
+    clearEl($("donateQRStage"));
+    closeModal("donateModal");
+  }
+
+  function openActivateQrLightbox() {
+    var uq = (activeActivateCtx && activeActivateCtx.uq) || "";
+    if (!uq) return;
+    renderQRInto($("activateQRLargeStage"), "ton://transfer/" + uq + "?amount=50000000", 296);
+    if ($("activateQRLightboxAddr")) $("activateQRLightboxAddr").textContent = uq;
+    openModal("activateQrLightbox");
+  }
+
+  function closeActivateQrLightbox() {
+    clearEl($("activateQRLargeStage"));
+    closeModal("activateQrLightbox");
   }
 
   function setActivateFunded(checked) {
@@ -3550,6 +3972,7 @@
   }
 
   function closeActivateModal() {
+    closeActivateQrLightbox();
     activateSeq++;
     activateBusy = false;
     activeActivateCtx = null;
@@ -3709,7 +4132,7 @@
     var d = (typeof ts === "number") ? new Date(ts * 1000) : new Date(String(ts));
     if (!isNaN(d.getTime())) {
       try {
-        return d.toLocaleTimeString(currentLang === "ru" ? "ru-RU" : "en-US", { hour: "2-digit", minute: "2-digit" });
+        return d.toLocaleTimeString(uiIntlLocale(), { hour: "2-digit", minute: "2-digit" });
       } catch (e) {
         return d.toLocaleTimeString();
       }
@@ -3833,15 +4256,6 @@
     row.appendChild(main);
 
     var acts = el("div", "hit-actions-icons");
-    if (h.uq || h.eq) {
-      var qrBtn = el("button", "icon-btn sm");
-      qrBtn.type = "button";
-      qrBtn.title = tr("btn_qr");
-      qrBtn.setAttribute("aria-label", tr("btn_qr"));
-      qrBtn.appendChild(svgIcon("ic-qr", "ic ic-sm"));
-      qrBtn.addEventListener("click", function () { openQRModal(h.uq, h.eq, ctx.form); });
-      acts.appendChild(qrBtn);
-    }
     if (ctx.checkpoint && h.index !== undefined && h.index !== "") {
       var revBtn = el("button", "icon-btn sm");
       revBtn.type = "button";
@@ -3860,13 +4274,13 @@
       fBtn.addEventListener("click", function () { openFolder(ctx.jobDir); });
       acts.appendChild(fBtn);
     }
-    // Activate is hidden outside tg-wallet (and requires verified hit)
+    // Activate is hidden outside tg-wallet (and requires verified hit) — Variant 1 soft coral pill
     if (extVerified && ctx.mode === "tg-wallet" && ctx.checkpoint && h.index !== undefined && h.index !== "") {
-      var actBtn = el("button", "icon-btn sm accent-tint");
+      var actBtn = el("button", "act-pill-btn");
       actBtn.type = "button";
       actBtn.title = tr("btn_activate");
-      actBtn.setAttribute("aria-label", tr("btn_activate"));
-      actBtn.appendChild(svgIcon("ic-bolt", "ic ic-sm"));
+      actBtn.appendChild(svgIcon("ic-bolt", "ic ic-xs"));
+      actBtn.appendChild(el("span", "", tr("btn_activate")));
       actBtn.addEventListener("click", function () { openActivateModal(ctx.checkpoint, h.index, h.uq || h.eq, ctx.net || ""); });
       acts.appendChild(actBtn);
     }
@@ -3915,12 +4329,23 @@
 
   function resetLiveUIState() {
     liveRightTab = "variants";
-    selectedLiveTargetIdx = 0;
+    selectedLiveTargetIdx = -1;
     inspectorState.live = { query: "", page: 1 };
     lastLiveTargetsSig = "";
     lastLiveVariantsSig = "";
     lastLiveHitsSig = "";
     lastRunConfigSig = "";
+    lastSyncedPriorityRun = "";
+    pendingReloadSeq = 0;
+    if ($("liveParamsDrawer")) $("liveParamsDrawer").classList.add("hidden");
+    if ($("btnLiveParamsToggle")) {
+      $("btnLiveParamsToggle").classList.remove("is-open");
+      $("btnLiveParamsToggle").setAttribute("aria-expanded", "false");
+    }
+    if ($("liveReloadBanner")) {
+      $("liveReloadBanner").textContent = "";
+      $("liveReloadBanner").className = "banner hidden";
+    }
   }
 
   function parseUintBig(raw) {
@@ -4300,70 +4725,69 @@
     }
 
     var countLen = groups.length;
-    if (selectedLiveTargetIdx >= countLen) selectedLiveTargetIdx = 0;
+    if (countLen === 1) selectedLiveTargetIdx = 0;
+    else if (selectedLiveTargetIdx >= countLen) selectedLiveTargetIdx = -1;
     var formVal = (v && v.spec && v.spec.form) || (st && st.form) || "uq";
 
+    var totalHitsAll = 0;
+    var totalCountAll = 0;
+    var allUnlimited = false;
     var runSig = (v && (v.launch_id || v.run || v.job_id)) || "";
     var structParts = [runSig, currentLang, formVal, String(selectedLiveTargetIdx), String(!!(st && st.targets_truncated))];
     for (var si = 0; si < countLen; si++) {
       var gg = groups[si];
+      totalHitsAll += (gg.hits || 0);
+      var tc0 = parseTargetCount(gg.countStr);
+      if (tc0 > 0) totalCountAll += tc0;
+      else allUnlimited = true;
       var patSig = gg.spec ? ((gg.spec.prefixes || []).join(",") + "/" + (gg.spec.suffixes || []).join(",")) : "";
-      structParts.push(gg.label + ":" + patSig + ":" + Math.round(gg.expected || 0) + ":" + gg.countStr);
+      structParts.push(gg.label + ":" + patSig + ":" + String(gg.hits || 0) + ":" + gg.countStr + ":" + String(!!gg.done));
     }
     var targetsSig = structParts.join("|");
 
     if (targetsSig !== lastLiveTargetsSig) {
       lastLiveTargetsSig = targetsSig;
       clearEl(box);
+
+      function selectLiveChip(nextIdx) {
+        if (selectedLiveTargetIdx === nextIdx) return;
+        selectedLiveTargetIdx = nextIdx;
+        inspectorState.live.query = "";
+        inspectorState.live.page = 1;
+        lastLiveTargetsSig = "";
+        lastLiveVariantsSig = "";
+        lastLiveHitsSig = "";
+        renderDashTargetsAndLiveVariants(v, st);
+        renderDashHits(v, st);
+      }
+
+      if (countLen > 1) {
+        var allChip = el("button", "live-target-chip" + (selectedLiveTargetIdx === -1 ? " active" : ""));
+        allChip.type = "button";
+        allChip.setAttribute("aria-pressed", String(selectedLiveTargetIdx === -1));
+        allChip.appendChild(el("span", "chip-lbl", tr("targets_all_chip")));
+        var allCntStr = allUnlimited ? String(totalHitsAll) : (String(totalHitsAll) + "/" + String(totalCountAll));
+        allChip.appendChild(el("span", "chip-cnt tabular", allCntStr));
+        allChip.addEventListener("click", function () { selectLiveChip(-1); });
+        box.appendChild(allChip);
+      }
+
       for (var i = 0; i < countLen; i++) {
         (function (idx) {
           var g = groups[idx];
-          var stSpec = g.spec;
           var isSel = idx === selectedLiveTargetIdx;
-
-          var row = el("button", "capsule-row compact clickable" + (isSel ? " selected" : ""));
-          row.type = "button";
-          row.setAttribute("data-live-target-row", String(idx));
-
-          var main = el("div", "row-main");
-          var title = el("div", "row-title");
-          if (stSpec && ((stSpec.prefixes && stSpec.prefixes.length) || (stSpec.suffixes && stSpec.suffixes.length))) {
-            title.appendChild(makeTargetPatInline(stSpec, formVal, g.label));
-          } else {
-            title.appendChild(el("span", "", g.label));
+          var chip = el("button", "live-target-chip" + (isSel ? " active" : "") + (g.done ? " is-done" : ""));
+          chip.type = "button";
+          chip.setAttribute("aria-pressed", String(isSel));
+          if (g.done || (g.hits || 0) > 0) {
+            chip.appendChild(el("span", "hit-verified-dot"));
           }
-          main.appendChild(title);
-
-          if (g.expected > 0) {
-            main.appendChild(el("div", "row-sub tabular", "~" + formatCompactCount(g.expected) + " " + tr("unit_phrases")));
-          }
-          var tCount = parseTargetCount(g.countStr);
-          if (tCount > 1) {
-            var prog = el("progress", "thin-progress");
-            prog.max = tCount;
-            prog.value = Math.min(tCount, g.hits || 0);
-            prog.setAttribute("data-live-target-progress", String(idx));
-            main.appendChild(prog);
-          }
-          row.appendChild(main);
-
-          var right = el("div", "row-right tabular");
-          var rightValWrap = el("span", "row-right");
-          rightValWrap.setAttribute("data-live-target-right", String(idx));
-          right.appendChild(rightValWrap);
-          right.appendChild(svgIcon("ic-chevron-right", "ic ic-xs row-chev"));
-          row.appendChild(right);
-
-          row.addEventListener("click", function () {
-            if (selectedLiveTargetIdx === idx) return;
-            selectedLiveTargetIdx = idx;
-            inspectorState.live.query = "";
-            inspectorState.live.page = 1;
-            lastLiveTargetsSig = "";
-            lastLiveVariantsSig = "";
-            renderDashTargetsAndLiveVariants(v, st);
-          });
-          box.appendChild(row);
+          chip.appendChild(el("span", "chip-lbl", g.label));
+          var tc = parseTargetCount(g.countStr);
+          var cStr = tc > 0 ? (String(g.hits || 0) + "/" + String(tc)) : String(g.hits || 0);
+          chip.appendChild(el("span", "chip-cnt tabular", cStr));
+          chip.addEventListener("click", function () { selectLiveChip(idx); });
+          box.appendChild(chip);
         })(i);
       }
 
@@ -4372,67 +4796,84 @@
       }
     }
 
-    // Update target hit counts, progress bars & done labels in place without rebuilding rows
-    for (var ui = 0; ui < countLen; ui++) {
-      var gItem = groups[ui];
-      var gCount = parseTargetCount(gItem.countStr);
-      var pNode = box.querySelector('[data-live-target-progress="' + ui + '"]');
-      if (pNode && gCount > 1) {
-        pNode.max = gCount;
-        pNode.value = Math.min(gCount, gItem.hits || 0);
-      }
-      var rNode = box.querySelector('[data-live-target-right="' + ui + '"]');
-      if (!rNode) continue;
-      var nextKey = currentLang + "|" + String(gItem.hits || 0) + "|" + gItem.countStr + "|" + String(!!gItem.done);
-      if (rNode.getAttribute("data-val-sig") === nextKey) continue;
-      rNode.setAttribute("data-val-sig", nextKey);
-      clearEl(rNode);
-      if (gItem.children.length > 0) {
-        rNode.appendChild(buildTargetProgressNode({ hits: gItem.hits, count: gItem.countStr, done: gItem.done }, true));
+    // Rebuild live variants inspector ONLY when selected target(s)/spec/progress/form/lang changes
+    if (varHost) {
+      var liveRate = (st && st.rate > 0) ? st.rate : 0;
+      if (selectedLiveTargetIdx === -1 && countLen > 1) {
+        var multiItems = [];
+        var mSigParts = [currentLang, formVal, "ALL"];
+        for (var mi = 0; mi < countLen; mi++) {
+          var mg = groups[mi];
+          if (!mg || !mg.spec) continue;
+          multiItems.push({
+            label: mg.label,
+            target: mg.spec,
+            expected: mg.expected || 0,
+            variantProgress: mg.variantProgress || null,
+            activeVariantKeys: mg.activeVariantKeys || null
+          });
+          mSigParts.push(mg.label + ":" + Math.round(mg.expected || 0) + ":" + JSON.stringify(mg.variantProgress || {}) + ":" + JSON.stringify(mg.spec));
+        }
+        var mSig = mSigParts.join("|");
+        if (mSig !== lastLiveVariantsSig) {
+          lastLiveVariantsSig = mSig;
+          if (multiItems.length) {
+            renderVariantsInspector(varHost, {
+              scope: "live",
+              targets: multiItems,
+              editable: false,
+              form: formVal,
+              rate: liveRate
+            });
+          } else {
+            clearEl(varHost);
+            varHost.appendChild(makeEmptyState("empty_targets_title", "empty_targets_sub"));
+          }
+        } else if (liveRate > 0) {
+          updateLiveInspectorTimes(varHost, liveRate);
+        }
+      } else {
+        var activeG = groups[Math.max(0, selectedLiveTargetIdx)] || null;
+        var activeSpecT = activeG ? activeG.spec : null;
+        var liveExpected = activeG ? (activeG.expected || 0) : 0;
+        var vpSig = activeG ? JSON.stringify(activeG.variantProgress || {}) : "";
+        var vSig = currentLang + "|" + formVal + "|" + String(selectedLiveTargetIdx) + "|" + Math.round(liveExpected) + "|" + vpSig + "|" + (activeSpecT ? JSON.stringify(activeSpecT) : "none");
+        if (vSig !== lastLiveVariantsSig) {
+          lastLiveVariantsSig = vSig;
+          if (activeSpecT) {
+            renderVariantsInspector(varHost, {
+              scope: "live",
+              target: activeSpecT,
+              editable: false,
+              form: formVal,
+              rate: liveRate,
+              expected: liveExpected,
+              variantProgress: activeG ? activeG.variantProgress : null,
+              activeVariantKeys: activeG ? activeG.activeVariantKeys : null
+            });
+          } else {
+            clearEl(varHost);
+            varHost.appendChild(makeEmptyState("empty_targets_title", "empty_targets_sub"));
+          }
+        } else if (liveRate > 0) {
+          updateLiveInspectorTimes(varHost, liveRate);
+        }
       }
     }
+  }
 
-    // Rebuild live variants inspector ONLY when selected target spec/progress/form/lang changes
-    if (varHost) {
-      var activeG = groups[selectedLiveTargetIdx] || null;
-      var activeSpecT = activeG ? activeG.spec : null;
-      var liveRate = (st && st.rate > 0) ? st.rate : 0;
-      var liveExpected = activeG ? (activeG.expected || 0) : 0;
-      var vpSig = activeG ? JSON.stringify(activeG.variantProgress || {}) : "";
-      var vSig = currentLang + "|" + formVal + "|" + String(selectedLiveTargetIdx) + "|" + Math.round(liveExpected) + "|" + vpSig + "|" + (activeSpecT ? JSON.stringify(activeSpecT) : "none");
-      if (vSig !== lastLiveVariantsSig) {
-        lastLiveVariantsSig = vSig;
-        if (activeSpecT) {
-          renderVariantsInspector(varHost, {
-            scope: "live",
-            target: activeSpecT,
-            editable: false,
-            form: formVal,
-            rate: liveRate,
-            expected: liveExpected,
-            variantProgress: activeG ? activeG.variantProgress : null,
-            activeVariantKeys: activeG ? activeG.activeVariantKeys : null
-          });
-        } else {
-          clearEl(varHost);
-          varHost.appendChild(makeEmptyState("empty_targets_title", "empty_targets_sub"));
-        }
-      } else if (liveRate > 0) {
-        var liveEsts = varHost.querySelectorAll("[data-variant-est-key]");
-        for (var le = 0; le < liveEsts.length; le++) {
-          var lnode = liveEsts[le];
-          var lexp = parseFloat(lnode.getAttribute("data-variant-expected") || "0");
-          if (!(lexp > 0)) continue;
-          clearEl(lnode);
-          lnode.appendChild(el("strong", "", "~" + formatDuration(lexp / liveRate)));
-          lnode.appendChild(el("span", "", formatCompactCount(lexp)));
-        }
-        var liveSumNode = varHost.querySelector("[data-live-summary-expected]");
-        if (liveSumNode) {
-          var sumExp = parseFloat(liveSumNode.getAttribute("data-live-summary-expected") || "0");
-          if (sumExp > 0) fillReadOnlyInspectorSummary(liveSumNode, sumExp, liveRate);
-        }
-      }
+  function updateLiveInspectorTimes(varHost, liveRate) {
+    var liveEsts = varHost.querySelectorAll("[data-variant-est-key]");
+    for (var le = 0; le < liveEsts.length; le++) {
+      var lnode = liveEsts[le];
+      var lexp = parseFloat(lnode.getAttribute("data-variant-expected") || "0");
+      if (!(lexp > 0)) continue;
+      fillVariantEstNode(lnode, lexp, liveRate);
+    }
+    var liveSumNode = varHost.querySelector("[data-live-summary-expected]");
+    if (liveSumNode) {
+      var sumExp = parseFloat(liveSumNode.getAttribute("data-live-summary-expected") || "0");
+      if (sumExp > 0) fillReadOnlyInspectorSummary(liveSumNode, sumExp, liveRate);
     }
   }
 
@@ -4445,6 +4886,22 @@
       cntEl.textContent = formatNumber(totalHits);
       cntEl.classList.toggle("hidden", totalHits <= 0);
     }
+    var filterLabel = "";
+    var filterChildren = null;
+    if (selectedLiveTargetIdx >= 0) {
+      var liveGroups = buildLiveTargetGroups(v, st);
+      if (liveGroups[selectedLiveTargetIdx]) {
+        filterLabel = liveGroups[selectedLiveTargetIdx].label || "";
+        filterChildren = {};
+        if (filterLabel) filterChildren[filterLabel] = true;
+        var chs = liveGroups[selectedLiveTargetIdx].children || [];
+        for (var ci = 0; ci < chs.length; ci++) {
+          if (chs[ci] && chs[ci].label) filterChildren[chs[ci].label] = true;
+          if (chs[ci] && chs[ci].id) filterChildren[chs[ci].id] = true;
+        }
+      }
+    }
+
     var ctx = {
       checkpoint: (st && st.checkpoint) || "",
       jobDir: (st && st.job_dir) || (v && v.job_dir) || "",
@@ -4454,17 +4911,32 @@
       verify: !!(st && st.verify === true),
       specTargets: getDisplaySpecTargets(v && v.spec)
     };
-    var hitsSig = currentLang + "|" + ctx.form + "|" + ctx.mode + "|" + ctx.net + "|" + String(ctx.verify) + "|" + ctx.checkpoint + "|" + JSON.stringify(hits);
+    var hitsSig = currentLang + "|" + String(selectedLiveTargetIdx) + "|" + filterLabel + "|" + ctx.form + "|" + ctx.mode + "|" + ctx.net + "|" + String(ctx.verify) + "|" + ctx.checkpoint + "|" + JSON.stringify(hits);
     if (hitsSig === lastLiveHitsSig) return;
     lastLiveHitsSig = hitsSig;
 
+    var shownHits = [];
+    for (var hi = 0; hi < hits.length; hi++) {
+      var hit = hits[hi];
+      if (!filterChildren) {
+        shownHits.push(hit);
+      } else {
+        var hts = (hit && hit.targets) || [];
+        var matchedChip = false;
+        for (var ti = 0; ti < hts.length; ti++) {
+          if (filterChildren[hts[ti]]) { matchedChip = true; break; }
+        }
+        if (matchedChip) shownHits.push(hit);
+      }
+    }
+
     clearEl(box);
-    if (!hits.length) {
+    if (!shownHits.length) {
       box.appendChild(makeEmptyState("empty_hits_title", "empty_hits_sub"));
       return;
     }
-    for (var i = 0; i < hits.length; i++) {
-      box.appendChild(buildHitCard(hits[i], ctx));
+    for (var i = 0; i < shownHits.length; i++) {
+      box.appendChild(buildHitCard(shownHits[i], ctx));
     }
   }
 
@@ -4486,9 +4958,8 @@
   }
 
   function renderRunningConfigSpoiler(v, st) {
-    var sumEl = $("runningConfigSummary");
     var bodyEl = $("runningConfigBody");
-    if (!sumEl || !bodyEl) return;
+    if (!bodyEl) return;
     var mode = (st && st.mode) || (v && v.spec && v.spec.mode) || "tg-wallet";
     var form = formatFormLabel((st && st.form) || (v && v.spec && v.spec.form) || "uq");
     var pwr = (st && st.power) || (v && v.spec && v.spec.power) || 65;
@@ -4503,7 +4974,6 @@
     if (cfgSig === lastRunConfigSig) return;
     lastRunConfigSig = cfgSig;
 
-    sumEl.textContent = mode + ", " + form + ", " + gpuName;
     clearEl(bodyEl);
     var rows = [
       [tr("field_mode"), mode],
@@ -4519,6 +4989,316 @@
       r.appendChild(el("span", "row-sub", rows[i][0]));
       r.appendChild(el("span", "row-val bright tabular", rows[i][1]));
       bodyEl.appendChild(r);
+    }
+  }
+
+  /* ==================== LIVE TARGETS HOT-RELOAD MODAL (#14) ==================== */
+  function closeLiveTargetsModal() {
+    liveTargetsBusy = false;
+    liveTargetsDraft = [];
+    clearEl($("liveTargetsEditorList"));
+    if ($("liveTargetsModalBanner")) {
+      $("liveTargetsModalBanner").textContent = "";
+      $("liveTargetsModalBanner").className = "banner hidden";
+    }
+    closeModal("liveTargetsModal");
+  }
+
+  function renderLiveTargetsEditor() {
+    var list = $("liveTargetsEditorList");
+    if (!list) return;
+    clearEl(list);
+    for (var i = 0; i < liveTargetsDraft.length; i++) {
+      (function (idx) {
+        var dt = liveTargetsDraft[idx];
+        var card = el("div", "live-target-edit-card");
+
+        var topRow = el("div", "row-between");
+        var lblInp = el("input", "input");
+        lblInp.type = "text";
+        lblInp.maxLength = 63;
+        lblInp.value = dt.label || "";
+        lblInp.placeholder = autoLabelForTarget(dt, idx);
+        lblInp.setAttribute("aria-label", tr("target_label"));
+        lblInp.addEventListener("input", function () { dt.label = lblInp.value; });
+        topRow.appendChild(lblInp);
+
+        if (liveTargetsDraft.length > 1) {
+          var rmBtn = el("button", "icon-btn xs danger");
+          rmBtn.type = "button";
+          rmBtn.title = tr("btn_remove_target");
+          rmBtn.setAttribute("aria-label", tr("btn_remove_target"));
+          rmBtn.appendChild(svgIcon("ic-trash", "ic ic-xs"));
+          rmBtn.addEventListener("click", function () {
+            liveTargetsDraft.splice(idx, 1);
+            renderLiveTargetsEditor();
+          });
+          topRow.appendChild(rmBtn);
+        }
+        card.appendChild(topRow);
+
+        var grid = el("div", "live-target-edit-grid");
+        var pInp = el("input", "input mono");
+        pInp.type = "text";
+        pInp.value = dt.prefixes || "";
+        pInp.placeholder = tr("target_prefixes");
+        pInp.setAttribute("aria-label", tr("target_prefixes"));
+        var sInp = el("input", "input mono");
+        sInp.type = "text";
+        sInp.value = dt.suffixes || "";
+        sInp.placeholder = tr("target_suffixes");
+        sInp.setAttribute("aria-label", tr("target_suffixes"));
+        grid.appendChild(pInp);
+        grid.appendChild(sInp);
+        card.appendChild(grid);
+
+        var foot = el("div", "live-target-edit-foot");
+        var cntWrap = el("div", "target-ctrl-item");
+        cntWrap.appendChild(el("span", "row-sub", tr("target_count")));
+        var cntSt = makeStepper(dt.count || 1, 1, 10000, 1, "target_count", function (n) { dt.count = n; });
+        cntSt.classList.add("compact");
+        cntWrap.appendChild(cntSt);
+        foot.appendChild(cntWrap);
+
+        var icWrap = el("div", "target-ctrl-item");
+        icWrap.appendChild(el("span", "row-sub", tr("target_ignore_case")));
+        icWrap.appendChild(makeSwitch(!!dt.ignore_case, "target_ignore_case", function (on) { dt.ignore_case = !!on; }));
+        foot.appendChild(icWrap);
+
+        var mSeg = el("div", "seg-control");
+        var andLbl = tr("match_and");
+        var orLbl = tr("match_or");
+        var isAnd = (dt.match || "and") === "and";
+        var bAnd = el("button", "seg-opt" + (isAnd ? " active" : ""), andLbl);
+        bAnd.type = "button";
+        bAnd.setAttribute("data-label", andLbl);
+        bAnd.setAttribute("aria-pressed", String(isAnd));
+        var bOr = el("button", "seg-opt" + (!isAnd ? " active" : ""), orLbl);
+        bOr.type = "button";
+        bOr.setAttribute("data-label", orLbl);
+        bOr.setAttribute("aria-pressed", String(!isAnd));
+
+        function normPatCsv(s) {
+          return splitPatterns(s).join(",");
+        }
+
+        function draftKeepsExcludes(d) {
+          return !d.all_patterns &&
+            splitPatterns(d.prefixes).length > 0 && splitPatterns(d.suffixes).length > 0 &&
+            (d.match || "and") === "and" &&
+            Array.isArray(d.excludes) && d.excludes.length > 0 &&
+            normPatCsv(d.prefixes) === normPatCsv(d.origPrefixes) &&
+            normPatCsv(d.suffixes) === normPatCsv(d.origSuffixes) &&
+            (d.match || "and") === d.origMatch &&
+            !!d.ignore_case === !!d.origIgnoreCase;
+        }
+
+        var exclTag = el("span", "tag hidden");
+        function syncMatchState() {
+          var bothFilled = splitPatterns(dt.prefixes).length > 0 && splitPatterns(dt.suffixes).length > 0;
+          bAnd.disabled = !bothFilled;
+          bOr.disabled = !bothFilled;
+          mSeg.classList.toggle("is-disabled", !bothFilled);
+          if (draftKeepsExcludes(dt)) {
+            exclTag.textContent = tr("live_targets_excluded_badge", { n: dt.excludes.length });
+            exclTag.classList.remove("hidden");
+          } else {
+            exclTag.classList.add("hidden");
+          }
+        }
+        syncMatchState();
+
+        var icSw = icWrap.querySelector("input[type='checkbox']");
+        if (icSw) {
+          icSw.addEventListener("change", syncMatchState);
+        }
+
+        pInp.addEventListener("input", function () {
+          dt.prefixes = pInp.value;
+          lblInp.placeholder = autoLabelForTarget(dt, idx);
+          syncMatchState();
+        });
+        sInp.addEventListener("input", function () {
+          dt.suffixes = sInp.value;
+          lblInp.placeholder = autoLabelForTarget(dt, idx);
+          syncMatchState();
+        });
+        bAnd.addEventListener("click", function () {
+          dt.match = "and";
+          bAnd.classList.add("active"); bOr.classList.remove("active");
+          bAnd.setAttribute("aria-pressed", "true"); bOr.setAttribute("aria-pressed", "false");
+          syncMatchState();
+        });
+        bOr.addEventListener("click", function () {
+          dt.match = "or";
+          bOr.classList.add("active"); bAnd.classList.remove("active");
+          bOr.setAttribute("aria-pressed", "true"); bAnd.setAttribute("aria-pressed", "false");
+          syncMatchState();
+        });
+        mSeg.appendChild(bAnd);
+        mSeg.appendChild(bOr);
+        foot.appendChild(mSeg);
+        foot.appendChild(exclTag);
+
+        card.appendChild(foot);
+        list.appendChild(card);
+      })(i);
+    }
+  }
+
+  function openLiveTargetsModal() {
+    if (!(currentView && currentView.active && !currentView.read_only)) return;
+    var src = getDisplaySpecTargets(currentView.spec);
+    liveTargetsDraft = [];
+    if (src && src.length) {
+      for (var i = 0; i < src.length; i++) {
+        var st = src[i];
+        liveTargetsDraft.push({
+          label: st.label || "",
+          prefixes: (st.prefixes || []).join(", "),
+          suffixes: (st.suffixes || []).join(", "),
+          origPrefixes: (st.prefixes || []).join(", "),
+          origSuffixes: (st.suffixes || []).join(", "),
+          origMatch: st.match || "and",
+          origIgnoreCase: !!st.ignore_case,
+          excludes: Array.isArray(st.excludes) ? st.excludes.slice() : [],
+          count: (st.count && st.count > 0) ? st.count : 1,
+          match: st.match || "and",
+          ignore_case: !!st.ignore_case,
+          all_patterns: !!st.all_patterns
+        });
+      }
+    } else {
+      liveTargetsDraft.push({ label: "", prefixes: "", suffixes: "", count: 1, match: "and", ignore_case: false, all_patterns: false });
+    }
+    if ($("liveTargetsModalBanner")) {
+      $("liveTargetsModalBanner").textContent = "";
+      $("liveTargetsModalBanner").className = "banner hidden";
+    }
+    if ($("btnApplyLiveTargets")) $("btnApplyLiveTargets").disabled = false;
+    renderLiveTargetsEditor();
+    openModal("liveTargetsModal");
+  }
+
+  async function applyLiveTargets() {
+    if (liveTargetsBusy || !(currentView && currentView.active && !currentView.read_only)) return;
+    var banner = $("liveTargetsModalBanner");
+    var outTargets = [];
+    var outUITargets = [];
+    var used = {};
+    for (var i = 0; i < liveTargetsDraft.length; i++) {
+      var d = liveTargetsDraft[i];
+      var rawPrefsL = splitPatterns(d.prefixes);
+      var sufs = splitPatterns(d.suffixes);
+      if (!rawPrefsL.length && !sufs.length) continue;
+      var prefs = effectivePrefixesForTarget(d, rawPrefsL, sufs);
+
+      var exp = expandTargetVariants(d);
+      if (!exp.ok) {
+        if (banner) {
+          var ek = exp.reason === "too_long" ? "variants_too_long_error" : "variants_syntax_error";
+          banner.textContent = tr(ek, { max: MAX_PATTERN_LEN });
+          banner.className = "banner error";
+        }
+        return;
+      }
+
+      var baseLbl = autoLabelForTarget(d, i);
+      var baseCnt = (d.count && d.count > 0) ? d.count : 1;
+      var effAll = !!d.all_patterns && !exp.overflow && exp.variants.length > 1 && exp.variants.length <= MAX_PER_VARIANT_TARGETS;
+      var keepExcl = !effAll && prefs.length > 0 && sufs.length > 0 && (d.match || "and") === "and" &&
+        Array.isArray(d.excludes) && d.excludes.length > 0 &&
+        splitPatterns(d.prefixes).join(",") === splitPatterns(d.origPrefixes).join(",") &&
+        splitPatterns(d.suffixes).join(",") === splitPatterns(d.origSuffixes).join(",") &&
+        (d.match || "and") === d.origMatch && !!d.ignore_case === !!d.origIgnoreCase;
+      var uiIdx = outUITargets.length;
+      var uiRec = {
+        label: baseLbl,
+        prefixes: prefs,
+        suffixes: sufs,
+        match: d.match || "and",
+        count: baseCnt,
+        ignore_case: !!d.ignore_case,
+        all_patterns: effAll
+      };
+      if (keepExcl) uiRec.excludes = d.excludes.slice();
+      outUITargets.push(uiRec);
+
+      if (!effAll) {
+        var lbl = baseLbl;
+        if (used[lbl]) {
+          var k = 2;
+          while (used[lbl + "_" + k]) k++;
+          lbl = lbl + "_" + k;
+        }
+        used[lbl] = true;
+        var outRec = {
+          label: lbl,
+          prefixes: prefs,
+          suffixes: sufs,
+          match: d.match || "and",
+          count: baseCnt,
+          ignore_case: !!d.ignore_case,
+          all_patterns: false,
+          group: uiIdx
+        };
+        if (keepExcl) outRec.excludes = d.excludes.slice();
+        outTargets.push(outRec);
+      } else {
+        for (var vi = 0; vi < exp.variants.length; vi++) {
+          var ev = exp.variants[vi];
+          var elbl = makeVariantTargetLabel(ev, baseLbl, vi, used);
+          outTargets.push({
+            label: elbl,
+            prefixes: ev.prefix ? [ev.prefix] : [],
+            suffixes: ev.suffix ? [ev.suffix] : [],
+            match: ev.kind === "both" ? "and" : "or",
+            count: baseCnt,
+            ignore_case: !!d.ignore_case,
+            all_patterns: false,
+            group: uiIdx
+          });
+        }
+      }
+    }
+    if (!outTargets.length) {
+      if (banner) {
+        banner.textContent = tr("live_targets_empty_err");
+        banner.className = "banner error";
+      }
+      return;
+    }
+    liveTargetsBusy = true;
+    if ($("btnApplyLiveTargets")) $("btnApplyLiveTargets").disabled = true;
+    var beforeStatusGen = statusGen;
+    try {
+      var res = await api("POST", "/api/v1/search/targets", {
+        targets: outTargets,
+        ui_targets: outUITargets
+      });
+      var nextSeq = (res && res.seq) ? (Number(res.seq) || 0) : 0;
+      if (nextSeq > 0) pendingReloadSeq = nextSeq;
+      var curSt = currentView && currentView.status ? currentView.status : null;
+      var curGen = (curSt && typeof curSt.targets_gen === "number") ? curSt.targets_gen : 0;
+      var curErr = (curSt && curSt.reload_error) ? String(curSt.reload_error) : "";
+      if (pendingReloadSeq > 0 && curGen >= pendingReloadSeq && !curErr) {
+        pendingReloadSeq = 0;
+        showOk(tr("live_targets_applied_toast"));
+      } else if (res && res.view && statusGen === beforeStatusGen) {
+        renderView(res.view);
+      } else if (currentView) {
+        renderView(currentView);
+      }
+      closeLiveTargetsModal();
+    } catch (e) {
+      if (banner) {
+        banner.textContent = e.message || tr("live_targets_failed");
+        banner.className = "banner error";
+      }
+      showError(e.message || tr("live_targets_failed"));
+    } finally {
+      liveTargetsBusy = false;
+      if ($("btnApplyLiveTargets")) $("btnApplyLiveTargets").disabled = false;
     }
   }
 
@@ -4551,16 +5331,20 @@
     $("btnPowerToggle").disabled = powerToggleBusy || isReadOnly || isStopping;
     if ($("btnRunBench")) $("btnRunBench").disabled = isActive || isReadOnly;
 
-    // Live GPU power visibility (hidden if CPU-only)
+    // Live GPU power visibility (hidden if CPU-only) + 2A dock divider
     var liveCpuOnly = isLiveCpuOnly(v, st);
     if ($("livePowerBlock")) $("livePowerBlock").classList.toggle("hidden", liveCpuOnly);
+    if ($("liveDockDiv")) $("liveDockDiv").classList.toggle("hidden", liveCpuOnly);
+    if ($("btnEditLiveTargets")) $("btnEditLiveTargets").disabled = !isActive || isReadOnly || isStopping;
 
     if (!isActive || isStopping) {
       if (livePowerTimer) { clearTimeout(livePowerTimer); livePowerTimer = null; }
+      var ltModal = $("liveTargetsModal");
+      if (ltModal && ltModal.classList.contains("is-open")) closeLiveTargetsModal();
     }
+    var activeRunKey = (v && (v.launch_id || v.run)) || "";
     if ($("fPowerLive")) {
       $("fPowerLive").disabled = isReadOnly || isStopping;
-      var activeRunKey = (v && (v.launch_id || v.run)) || "";
       if (isActive && st && st.power >= 1 && st.power <= 100 && activeRunKey && activeRunKey !== lastSyncedPowerRun && !livePowerTimer) {
         lastSyncedPowerRun = activeRunKey;
         $("fPowerLive").value = String(st.power);
@@ -4569,6 +5353,49 @@
         updateAdvancedSummary();
       } else if (!isActive) {
         lastSyncedPowerRun = "";
+      }
+    }
+    if ($("fPriorityLive")) {
+      var prioBtns = document.querySelectorAll('[data-seg-for="fPriorityLive"] .seg-opt');
+      for (var pb = 0; pb < prioBtns.length; pb++) prioBtns[pb].disabled = !isActive || isReadOnly || isStopping;
+      var stPrio = (st && st.priority) || (v && v.spec && v.spec.priority) || "";
+      if (isActive && stPrio && activeRunKey) {
+        var shouldSyncPrio = (activeRunKey !== lastSyncedPriorityRun) ||
+          isReadOnly ||
+          (!livePriorityInFlight && stPrio !== lastObservedStatusPriority);
+        if (shouldSyncPrio) {
+          lastSyncedPriorityRun = activeRunKey;
+          lastObservedStatusPriority = stPrio;
+          $("fPriorityLive").value = stPrio;
+          syncSegControls("fPriorityLive");
+        }
+      } else if (!isActive) {
+        lastSyncedPriorityRun = "";
+        lastObservedStatusPriority = "";
+      }
+    }
+    // Live hot-reload status banner (#14): check in-flight pending retry BEFORE stale relErr
+    var rBanner = $("liveReloadBanner");
+    if (rBanner) {
+      var relErr = (st && st.reload_error) ? String(st.reload_error) : "";
+      var relGen = (st && typeof st.targets_gen === "number") ? st.targets_gen : 0;
+      var relSeq = (st && typeof st.reload_seq === "number") ? st.reload_seq : 0;
+      if (isActive && pendingReloadSeq > 0 && relGen >= pendingReloadSeq && !relErr) {
+        pendingReloadSeq = 0;
+        rBanner.textContent = "";
+        rBanner.className = "banner hidden";
+        showOk(tr("live_targets_applied_toast"));
+      } else if (isActive && pendingReloadSeq > 0 && relSeq < pendingReloadSeq && relGen < pendingReloadSeq) {
+        rBanner.textContent = tr("live_targets_syncing");
+        rBanner.className = "banner warn";
+      } else if (isActive && relErr) {
+        rBanner.textContent = tr("live_targets_reload_err", { err: relErr });
+        rBanner.className = "banner error";
+        if (pendingReloadSeq && relSeq >= pendingReloadSeq) pendingReloadSeq = 0;
+      } else {
+        if (pendingReloadSeq > 0 && relGen >= pendingReloadSeq) pendingReloadSeq = 0;
+        rBanner.textContent = "";
+        rBanner.className = "banner hidden";
       }
     }
     if (wasViewActive && !isActive) {
@@ -4826,10 +5653,9 @@
     if (top + popRect.height > window.innerHeight - 14) {
       top = Math.max(14, rect.top - popRect.height - 8);
     }
-    var left = rect.left;
-    if (left + popRect.width > window.innerWidth - 14) {
-      left = Math.max(14, window.innerWidth - popRect.width - 14);
-    }
+    var isRtl = document.documentElement.dir === "rtl";
+    var left = isRtl ? (rect.right - popRect.width) : rect.left;
+    left = Math.max(14, Math.min(left, window.innerWidth - popRect.width - 14));
     pop.style.top = String(Math.round(top)) + "px";
     pop.style.left = String(Math.round(left)) + "px";
     setOverlayOpen(pop, true);
@@ -5278,11 +6104,12 @@
       tries: triesVal > 0 ? triesVal : 0,
       resume_count: countVal > 0 ? countVal : 0,
       power: parseInt($("fPower").value, 10) || 65,
+      priority: ($("fPriority") && $("fPriority").value) || "normal",
       threads: flags.cpuOnly ? threadsVal : 0,
       device: primaryDev,
       backend: backendVal,
       verify: true,
-      lang: currentLang
+      lang: engineLang()
     };
     if (selIdxs.length > 1) {
       payload.devices = selIdxs;
@@ -5324,6 +6151,14 @@
       targetsState = [];
       for (var i = 0; i < srcTargets.length; i++) {
         var st = srcTargets[i];
+        var vOv = {};
+        if (Array.isArray(st.excludes) && st.excludes.length) {
+          var expandedEx = expandExcludePairKeys(st.excludes, !!st.ignore_case);
+          var exKeys = Object.keys(expandedEx);
+          for (var ei = 0; ei < exKeys.length; ei++) {
+            vOv[exKeys[ei]] = { muted: true, count: 0 };
+          }
+        }
         targetsState.push({
           label: st.label || ("t" + (i + 1)),
           prefixes: (st.prefixes || []).join(", "),
@@ -5332,7 +6167,7 @@
           count: (st.count && st.count > 0) ? st.count : 1,
           ignore_case: !!st.ignore_case,
           all_patterns: !!st.all_patterns,
-          variantOverrides: {}
+          variantOverrides: vOv
         });
       }
       selectedTargetIdx = 0;
@@ -5519,35 +6354,103 @@
           return;
         }
 
-        // Unified Variants Inspector in History (supports multi-target jobs via target selector pills if >1)
+        // Unified Variants Inspector in History (sleek target filter chips including "All" + Variant 3 2-col grid)
         var histGroups = buildLiveTargetGroups({ spec: spec }, j.status || null);
         var selT = specTargets[0];
         if (specTargets.length > 1) {
-          var tPickRow = el("div", "row-flex");
-          var chosenIdx = 0;
+          var tPickRow = el("div", "inspector-target-chips");
+          var chosenIdx = -1; // -1 = All targets
           var inspWrap = el("div", "");
           var renderPicked = function () {
-            var hg = histGroups[chosenIdx] || null;
-            renderVariantsInspector(inspWrap, {
-              scope: "history",
-              target: specTargets[chosenIdx],
-              editable: false,
-              form: formRaw,
-              rate: totalSelectedEstimatedRate(),
-              variantProgress: hg ? hg.variantProgress : null,
-              activeVariantKeys: hg ? hg.activeVariantKeys : null
-            });
+            if (chosenIdx === -1) {
+              var allItems = [];
+              for (var ai = 0; ai < specTargets.length; ai++) {
+                var ahg = histGroups[ai] || null;
+                allItems.push({
+                  label: (ahg && ahg.label) || specTargets[ai].label || autoLabelForTarget(specTargets[ai], ai),
+                  target: specTargets[ai],
+                  expected: ahg ? (ahg.expected || 0) : 0,
+                  variantProgress: ahg ? ahg.variantProgress : null,
+                  activeVariantKeys: ahg ? ahg.activeVariantKeys : null
+                });
+              }
+              renderVariantsInspector(inspWrap, {
+                scope: "history",
+                targets: allItems,
+                editable: false,
+                form: formRaw,
+                rate: totalSelectedEstimatedRate()
+              });
+            } else {
+              var hg = histGroups[chosenIdx] || null;
+              renderVariantsInspector(inspWrap, {
+                scope: "history",
+                target: specTargets[chosenIdx],
+                editable: false,
+                form: formRaw,
+                rate: totalSelectedEstimatedRate(),
+                variantProgress: hg ? hg.variantProgress : null,
+                activeVariantKeys: hg ? hg.activeVariantKeys : null
+              });
+            }
           };
+          var syncHistChips = function () {
+            var siblings = tPickRow.querySelectorAll("button");
+            for (var s = 0; s < siblings.length; s++) {
+              var isOn = siblings[s].getAttribute("data-hist-tidx") === String(chosenIdx);
+              siblings[s].classList.toggle("active", isOn);
+              siblings[s].setAttribute("aria-pressed", String(isOn));
+            }
+          };
+          var histAllHits = 0;
+          var histAllCount = 0;
+          var histAllUnlim = false;
+          var histHasAnyCnt = false;
+          for (var hc = 0; hc < histGroups.length; hc++) {
+            var hcg = histGroups[hc];
+            if (!hcg) continue;
+            histHasAnyCnt = true;
+            histAllHits += (hcg.hits || 0);
+            var htc = parseTargetCount(hcg.countStr);
+            if (htc > 0) histAllCount += htc;
+            else histAllUnlim = true;
+          }
+          var allBtn = el("button", "live-target-chip active");
+          allBtn.type = "button";
+          allBtn.setAttribute("data-hist-tidx", "-1");
+          allBtn.setAttribute("aria-pressed", "true");
+          allBtn.appendChild(el("span", "chip-lbl", tr("targets_all_chip")));
+          var allHistCntStr = histHasAnyCnt
+            ? (histAllUnlim ? String(histAllHits) : (String(histAllHits) + "/" + String(histAllCount)))
+            : String(specTargets.length);
+          allBtn.appendChild(el("span", "chip-cnt tabular", allHistCntStr));
+          allBtn.addEventListener("click", function () {
+            chosenIdx = -1;
+            inspectorState.history.query = "";
+            inspectorState.history.page = 1;
+            syncHistChips();
+            renderPicked();
+          });
+          tPickRow.appendChild(allBtn);
+
           for (var ti = 0; ti < specTargets.length; ti++) {
             (function (tIdx) {
-              var pb = el("button", "pill-btn sm" + (tIdx === 0 ? " accent-ghost" : ""), specTargets[tIdx].label || ("#" + (tIdx + 1)));
+              var hgT = histGroups[tIdx] || null;
+              var lblT = (hgT && hgT.label) || specTargets[tIdx].label || autoLabelForTarget(specTargets[tIdx], tIdx);
+              var pb = el("button", "live-target-chip");
               pb.type = "button";
+              pb.setAttribute("data-hist-tidx", String(tIdx));
+              pb.setAttribute("aria-pressed", "false");
+              pb.appendChild(el("span", "chip-lbl", lblT));
+              if (hgT && hgT.countStr) {
+                var tcH = parseTargetCount(hgT.countStr);
+                pb.appendChild(el("span", "chip-cnt tabular", tcH > 0 ? (String(hgT.hits || 0) + "/" + String(tcH)) : String(hgT.hits || 0)));
+              }
               pb.addEventListener("click", function () {
                 chosenIdx = tIdx;
                 inspectorState.history.query = "";
                 inspectorState.history.page = 1;
-                var siblings = tPickRow.querySelectorAll("button");
-                for (var s = 0; s < siblings.length; s++) siblings[s].classList.toggle("accent-ghost", s === tIdx);
+                syncHistChips();
                 renderPicked();
               });
               tPickRow.appendChild(pb);
@@ -5859,12 +6762,16 @@
   function formatAvgRunsCount(n) {
     var v = Math.max(0, Math.round(Number(n) || 0));
     var fmt = formatNumber(v);
-    if (currentLang === "ru") {
+    if (currentLang === "ru" || currentLang === "uk") {
       var m100 = v % 100;
       var m10 = v % 10;
       if (m100 > 10 && m100 < 20) return tr("device_avg_runs", { n: fmt });
       if (m10 === 1) return tr("device_avg_run_one", { n: fmt });
       if (m10 >= 2 && m10 <= 4) return tr("device_avg_run_few", { n: fmt });
+      return tr("device_avg_runs", { n: fmt });
+    }
+    if (currentLang === "ar") {
+      if (v === 1 || v >= 11) return tr("device_avg_run_one", { n: fmt });
       return tr("device_avg_runs", { n: fmt });
     }
     return v === 1 ? tr("device_avg_run_one", { n: fmt }) : tr("device_avg_runs", { n: fmt });
@@ -6016,21 +6923,9 @@
 
   function formatDoctorDetail(detail) {
     var s = String(detail || "");
-    var ru = currentLang === "ru";
     s = s.replace(/(\d+)\s*bytes/gi, function (_, numStr) {
       return formatBytes(parseInt(numStr, 10));
     });
-    if (ru) {
-      s = s.replace(/^found\b/i, "Найден");
-      s = s.replace(/^missing search binary:/i, "Не найден движок поиска:");
-      s = s.replace(/^w5addr verifier is not executable:/i, "Проверщик w5addr не исполняемый:");
-      s = s.replace(/^settings\.json invalid:/i, "Некорректный settings.json:");
-      s = s.replace(/^missing\b/i, "Не найден");
-      s = s.replace(/^no compute devices detected$/i, "Вычислительные устройства не обнаружены");
-      s = s.replace(/^could not query compute devices:/i, "Не удалось опросить вычислительные устройства:");
-      s = s.replace(/^probe-env unavailable, using list-devices fallback:/i, "probe-env недоступен, используется list-devices:");
-      s = s.replace(/(\d+)\s+(?:OpenCL|compute)\s+device\(s\)/i, "Найдено устройств: $1");
-    }
     return s;
   }
 
@@ -6349,13 +7244,12 @@
       $("sAnim").value = animLevel;
       syncSegControls("sAnim");
 
-      $("sLang").value = s.lang || "en";
+      $("sLang").value = normalizeUILang(s.lang);
       $("sTheme").value = "dark";
       $("sMode").value = s.default_mode || "tg-wallet";
       $("sForm").value = s.default_form || "uq";
       syncSegControls("sMode");
       syncSegControls("sForm");
-      syncSegControls("sLang");
 
       var initCpuThreads = s.default_cpu_threads || s.default_threads || 0;
       $("sPower").value = String(s.default_power || 65);
@@ -6384,6 +7278,11 @@
       $("sBackend").value = s.default_backend || "auto";
       syncSegControls("fBackend");
       syncSegControls("sBackend");
+
+      var defPrio = s.default_priority || "normal";
+      if ($("fPriority")) { $("fPriority").value = defPrio; syncSegControls("fPriority"); }
+      if ($("sPriority")) { $("sPriority").value = defPrio; syncSegControls("sPriority"); }
+      if ($("fPriorityLive")) { $("fPriorityLive").value = defPrio; syncSegControls("fPriorityLive"); }
 
       $("bMode").value = s.default_mode || "tg-wallet";
       syncSegControls("bMode");
@@ -6429,6 +7328,7 @@
       default_devices: defaultDeviceKeys.slice(),
       default_cpu_threads: threadsVal,
       default_backend: sBackendVal,
+      default_priority: ($("sPriority") && $("sPriority").value) || "normal",
       default_verify: true,
       notifications_enabled: !!$("sNotifications").checked,
       sound_enabled: !!$("sSound").checked,
@@ -6446,6 +7346,7 @@
         await loadLang(saved.lang);
       }
     } catch (e) {
+      if ($("sLang")) $("sLang").value = currentLang;
       showError(e.message);
     }
   }
@@ -6550,9 +7451,10 @@
         }
         if (cur < 0) return;
         ev.preventDefault();
+        var isRtlNav = document.documentElement.dir === "rtl";
         var next = cur;
-        if (ev.key === "ArrowRight") next = (cur + 1) % tabs.length;
-        else if (ev.key === "ArrowLeft") next = (cur - 1 + tabs.length) % tabs.length;
+        if (ev.key === "ArrowRight") next = (cur + (isRtlNav ? -1 : 1) + tabs.length) % tabs.length;
+        else if (ev.key === "ArrowLeft") next = (cur + (isRtlNav ? 1 : -1) + tabs.length) % tabs.length;
         else if (ev.key === "Home") next = 0;
         else if (ev.key === "End") next = tabs.length - 1;
         var nextTab = tabs[next];
@@ -6756,7 +7658,6 @@
       if (currentSettings) saveSettings();
     });
     $("sLang").addEventListener("change", function () {
-      syncSegControls("sLang");
       if (currentSettings) saveSettings();
       else loadLang($("sLang").value);
     });
@@ -6772,6 +7673,53 @@
       renderAllDevicePickers();
       if (currentSettings) saveSettings();
     });
+    if ($("sPriority")) {
+      $("sPriority").addEventListener("change", function () {
+        syncSegControls("sPriority");
+        if (currentSettings) saveSettings();
+      });
+    }
+    if ($("fPriority")) {
+      $("fPriority").addEventListener("change", function () {
+        syncSegControls("fPriority");
+        updateAdvancedSummary();
+      });
+    }
+    if ($("fPriorityLive")) {
+      $("fPriorityLive").addEventListener("change", function () {
+        syncSegControls("fPriorityLive");
+        var newPrio = $("fPriorityLive").value || "normal";
+        if ($("fPriority")) { $("fPriority").value = newPrio; syncSegControls("fPriority"); updateAdvancedSummary(); }
+        if (currentView && currentView.active && !currentView.read_only) {
+          var pSeq = ++livePrioritySeq;
+          livePriorityInFlight = true;
+          api("POST", "/api/v1/search/priority", { priority: newPrio }).then(function () {
+            if (pSeq === livePrioritySeq) livePriorityInFlight = false;
+          }).catch(function (e) {
+            if (pSeq !== livePrioritySeq) return;
+            livePriorityInFlight = false;
+            showError(e.message);
+            var confirmed = (currentView && currentView.status && currentView.status.priority) ||
+              (currentView && currentView.spec && currentView.spec.priority) || "normal";
+            $("fPriorityLive").value = confirmed;
+            syncSegControls("fPriorityLive");
+            if ($("fPriority")) { $("fPriority").value = confirmed; syncSegControls("fPriority"); updateAdvancedSummary(); }
+          });
+        }
+      });
+    }
+    if ($("btnLiveParamsToggle")) {
+      $("btnLiveParamsToggle").addEventListener("click", function () {
+        var dr = $("liveParamsDrawer");
+        if (!dr) return;
+        var isOpen = dr.classList.toggle("hidden") === false;
+        $("btnLiveParamsToggle").classList.toggle("is-open", isOpen);
+        $("btnLiveParamsToggle").setAttribute("aria-expanded", String(isOpen));
+      });
+    }
+    if ($("btnEditLiveTargets")) {
+      $("btnEditLiveTargets").addEventListener("click", openLiveTargetsModal);
+    }
     $("sNotifications").addEventListener("change", async function () {
       var enabled = !!$("sNotifications").checked;
       if (enabled && typeof Notification !== "undefined" && Notification.permission === "default") {
@@ -6989,7 +7937,7 @@
     });
     if ($("btnCloseDiag")) $("btnCloseDiag").addEventListener("click", clearDiagResults);
 
-    // Modals: Info (stacked), Reveal, QR, Activate
+    // Modals: Info (stacked), Reveal, Donate, Live Targets, Activate (+ QR Lightbox)
     $("btnCloseInfo").addEventListener("click", closeInfoModal);
     $("infoModal").addEventListener("click", function (ev) { if (ev.target === $("infoModal")) closeInfoModal(); });
 
@@ -6997,35 +7945,35 @@
     $("revealModal").addEventListener("click", function (ev) { if (ev.target === $("revealModal")) closeRevealModal(); });
     $("btnCopyPhrase").addEventListener("click", function () { copyText(currentRevealPhrase, $("btnCopyPhrase")); });
 
-    $("btnCloseQR").addEventListener("click", closeQRModal);
-    $("qrModal").addEventListener("click", function (ev) { if (ev.target === $("qrModal")) closeQRModal(); });
-    var qrModeBtns = $("qrModeSeg").querySelectorAll(".seg-opt");
-    for (var qm = 0; qm < qrModeBtns.length; qm++) {
-      (function (btn) {
-        btn.addEventListener("click", function () {
-          qrTransferMode = btn.getAttribute("data-qrmode") === "transfer";
-          updateQRDisplay();
+    if ($("btnDonate")) $("btnDonate").addEventListener("click", openDonateModal);
+    if ($("btnCloseDonate")) $("btnCloseDonate").addEventListener("click", closeDonateModal);
+    if ($("donateModal")) $("donateModal").addEventListener("click", function (ev) { if (ev.target === $("donateModal")) closeDonateModal(); });
+    if ($("btnCopyDonateAddr")) {
+      $("btnCopyDonateAddr").addEventListener("click", function () {
+        copyText(DONATE_ADDR_UQ).then(function (ok) {
+          if (ok) flashIconCopy($("btnCopyDonateAddr"));
         });
-      })(qrModeBtns[qm]);
-    }
-    var qrFormBtns = $("qrFormSeg").querySelectorAll(".seg-opt");
-    for (var qf = 0; qf < qrFormBtns.length; qf++) {
-      (function (btn) {
-        btn.addEventListener("click", function () {
-          qrSelectedForm = btn.getAttribute("data-qrform") || "uq";
-          updateQRDisplay();
-        });
-      })(qrFormBtns[qf]);
-    }
-    $("btnCopyQRText").addEventListener("click", function () {
-      copyText($("qrTextValue").textContent).then(function (ok) {
-        if (ok) flashIconCopy($("btnCopyQRText"));
       });
-    });
+    }
+
+    if ($("btnCloseLiveTargets")) $("btnCloseLiveTargets").addEventListener("click", closeLiveTargetsModal);
+    if ($("btnCancelLiveTargets")) $("btnCancelLiveTargets").addEventListener("click", closeLiveTargetsModal);
+    if ($("liveTargetsModal")) $("liveTargetsModal").addEventListener("click", function (ev) { if (ev.target === $("liveTargetsModal")) closeLiveTargetsModal(); });
+    if ($("btnLiveTargetsAdd")) {
+      $("btnLiveTargetsAdd").addEventListener("click", function () {
+        liveTargetsDraft.push({ label: "", prefixes: "", suffixes: "", count: 1, match: "and", ignore_case: false });
+        renderLiveTargetsEditor();
+      });
+    }
+    if ($("btnApplyLiveTargets")) $("btnApplyLiveTargets").addEventListener("click", applyLiveTargets);
 
     $("btnCloseActivate").addEventListener("click", closeActivateModal);
     $("activateModal").addEventListener("click", function (ev) { if (ev.target === $("activateModal")) closeActivateModal(); });
     $("btnCopyActivateAddr").addEventListener("click", function () { copyText($("activateAddrUQ").textContent, $("btnCopyActivateAddr")); });
+    if ($("btnActivateEnlargeQR")) $("btnActivateEnlargeQR").addEventListener("click", openActivateQrLightbox);
+    if ($("btnActivateEnlargeQRText")) $("btnActivateEnlargeQRText").addEventListener("click", openActivateQrLightbox);
+    if ($("btnCloseActivateQrLightbox")) $("btnCloseActivateQrLightbox").addEventListener("click", closeActivateQrLightbox);
+    if ($("activateQrLightbox")) $("activateQrLightbox").addEventListener("click", function (ev) { if (ev.target === $("activateQrLightbox")) closeActivateQrLightbox(); });
     $("btnActivateFundedCheck").addEventListener("click", function () { setActivateFunded(!$("chkActivateFunded").checked); });
     $("btnActivateCheck").addEventListener("click", function () { runActivate("check"); });
     $("btnActivateSend").addEventListener("click", function () { runActivate("send"); });
@@ -7067,7 +8015,10 @@
       closeTopModal();
     });
 
-    document.addEventListener("visibilitychange", function () { if (!document.hidden) document.title = baseTitle; });
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) document.title = baseTitle;
+      if (heroBlobCtrl && heroBlobCtrl.syncVisibility) heroBlobCtrl.syncVisibility();
+    });
     window.addEventListener("focus", function () { document.title = baseTitle; });
     window.addEventListener("pagehide", function () {
       closeRevealModal();
@@ -7083,6 +8034,7 @@
     });
 
     // Boot sequence
+    heroBlobCtrl = initHeroLiquidBlob();
     ensureCSRFToken().catch(function () {});
     loadSettings().then(function () {
       renderTargetsList();
@@ -7097,4 +8049,256 @@
       startStream();
     });
   });
+
+  /* ==================== HERO B2 VELVET OBSIDIAN & AMBER PRISM LIQUID GLASS ENGINE ==================== */
+  function initHeroLiquidBlob() {
+    var blobCanvas = $("orbBlobCanvas");
+    var auraCanvas = $("orbAuraCanvas");
+    var iconLayer = $("orbIconLayer");
+    var btnPower = $("btnPowerToggle");
+    if (!blobCanvas || !auraCanvas || !btnPower) return null;
+    var bCtx = blobCanvas.getContext("2d");
+    var aCtx = auraCanvas.getContext("2d");
+    if (!bCtx || !aCtx) return null;
+
+    var RES = 124;
+    var CANVAS_SCALE = 1.44;
+    blobCanvas.width = RES;
+    blobCanvas.height = RES;
+    var img = bCtx.createImageData(RES, RES);
+    auraCanvas.width = 72;
+    auraCanvas.height = 72;
+
+    var IDLE_AURA = [[164, 178, 212, 0.28], [132, 144, 184, 0.18], [198, 166, 172, 0.14]];
+    var LIVE_AURA = [[246, 136, 106, 0.78], [234, 178, 92, 0.58], [162, 58, 98, 0.52]];
+
+    var liveT = document.documentElement.getAttribute("data-state") === "running" ? 1 : 0;
+    var t = 7.4, hover = 0, press = 0;
+    var mx = 0, my = 0, mvx = 0, mvy = 0, inside = false;
+    var pullX = 0, pullY = 0, pullStr = 0;
+    var iconX = 0, iconY = 0;
+    var drops = [];
+    for (var di = 0; di < 4; di++) drops.push({ x: 0, y: 0, vx: 0, vy: 0, r: 0, targetR: 0, life: 0 });
+    var dropCursor = 0, spawnCooldown = 0;
+    var rafId = 0, lastTs = performance.now();
+
+    btnPower.addEventListener("pointerenter", function (e) {
+      var r = btnPower.getBoundingClientRect();
+      mx = ((e.clientX - r.left) / r.width) * 2 - 1;
+      my = ((e.clientY - r.top) / r.height) * 2 - 1;
+      mvx = 0; mvy = 0; inside = true;
+    });
+    btnPower.addEventListener("pointermove", function (e) {
+      var r = btnPower.getBoundingClientRect();
+      var nx = ((e.clientX - r.left) / r.width) * 2 - 1;
+      var ny = ((e.clientY - r.top) / r.height) * 2 - 1;
+      mvx = nx - mx; mvy = ny - my; mx = nx; my = ny; inside = true;
+    });
+    btnPower.addEventListener("pointerleave", function () { inside = false; });
+    btnPower.addEventListener("pointerdown", function () {
+      press = 1;
+      if (document.documentElement.getAttribute("data-anim") === "off") return;
+      for (var bi = 0; bi < 3; bi++) {
+        var ang = Math.random() * Math.PI * 2;
+        var d = drops[dropCursor++ % drops.length];
+        d.x = Math.cos(ang) * 0.45; d.y = Math.sin(ang) * 0.45;
+        d.vx = Math.cos(ang) * 1.1; d.vy = Math.sin(ang) * 1.1;
+        d.r = 0.055; d.targetR = 0.13; d.life = 1;
+      }
+    });
+    window.addEventListener("pointerup", function () { press = 0; });
+
+    function tick(now) {
+      rafId = 0;
+      var anim = document.documentElement.getAttribute("data-anim");
+      if (anim === "off" || document.hidden || activeTab !== "constructor") return;
+      if (btnPower.disabled) { inside = false; press = 0; }
+
+      var rawDt = Math.min((now - lastTs) / 1000, 0.04);
+      lastTs = now;
+
+      // Ambient breathing & aura tempo stay calm (1.0x) in both Full and Fast;
+      // Fast accelerates only interactive settling (color morph, hover, droplet snap-back).
+      var respMul = anim === "fast" ? 1.85 : 1.0;
+      var stAttr = document.documentElement.getAttribute("data-state");
+      var targetLive = (stAttr === "running" || stAttr === "stopping") ? 1 : 0;
+
+      t += rawDt * (0.72 + 0.50 * liveT);
+      liveT += (targetLive - liveT) * Math.min(1, rawDt * 6.0 * respMul);
+      hover += ((inside ? 1 : 0) - hover) * Math.min(1, rawDt * 8.5 * respMul);
+      spawnCooldown = Math.max(0, spawnCooldown - rawDt);
+
+      var dist = Math.hypot(mx, my), spd = Math.hypot(mvx, mvy);
+      var wantPull = inside && dist < 0.94 ? (0.85 + 0.25 * Math.min(1, dist)) : 0;
+      pullStr += (wantPull - pullStr) * Math.min(1, rawDt * 10.5 * respMul);
+      if (inside) {
+        var cd = Math.min(dist, 0.78), ang = Math.atan2(my, mx);
+        pullX += (Math.cos(ang) * cd - pullX) * Math.min(1, rawDt * 15 * respMul);
+        pullY += (Math.sin(ang) * cd - pullY) * Math.min(1, rawDt * 15 * respMul);
+      }
+      if (inside && dist > 0.22 && dist < 0.90 && spd > 0.018 && spawnCooldown <= 0) {
+        spawnCooldown = 0.085;
+        var sd = drops[dropCursor++ % drops.length];
+        sd.x = pullX; sd.y = pullY;
+        sd.vx = mvx * 7.8 + pullX * 0.52; sd.vy = mvy * 7.8 + pullY * 0.52;
+        sd.r = 0.055; sd.targetR = 0.13; sd.life = 1;
+      }
+      mvx *= 0.72; mvy *= 0.72;
+
+      var dtPhys = rawDt * respMul;
+      for (var k = 0; k < drops.length; k++) {
+        var dr = drops[k];
+        if (dr.life <= 0.001 && dr.r <= 0.002) continue;
+        var damp = Math.exp(-3.5 * dtPhys);
+        dr.vx = (dr.vx - dr.x * 8.2 * dtPhys) * damp;
+        dr.vy = (dr.vy - dr.y * 8.2 * dtPhys) * damp;
+        dr.x += dr.vx * dtPhys; dr.y += dr.vy * dtPhys;
+        var drDist = Math.hypot(dr.x, dr.y);
+        if (drDist > 1.06) {
+          var invDr = 1.06 / drDist;
+          dr.x *= invDr; dr.y *= invDr;
+          dr.vx *= 0.35; dr.vy *= 0.35;
+        }
+        dr.life = Math.max(0, dr.life - dtPhys * 0.65);
+        var wantR = Math.hypot(dr.x, dr.y) < 0.28 ? 0 : dr.targetR * Math.min(1, dr.life * 2.2);
+        dr.r += (wantR - dr.r) * Math.min(1, dtPhys * 12);
+      }
+
+      if (iconLayer) {
+        var wantIx = Math.cos(t * 0.67) * 1.4 + (inside ? mx * 2.6 : 0);
+        var wantIy = Math.sin(t * 0.83) * 1.4 + (inside ? my * 2.6 : 0);
+        iconX += (wantIx - iconX) * Math.min(1, rawDt * 7.5 * respMul);
+        iconY += (wantIy - iconY) * Math.min(1, rawDt * 7.5 * respMul);
+        iconLayer.style.transform = "translate3d(" + iconX.toFixed(2) + "px, " + iconY.toFixed(2) + "px, 0)";
+      }
+
+      // External Volumetric Aura (bounded inside aura box so zero pane edge clipping)
+      var inv = 1 - liveT;
+      var W = 72, cx = 36, cy = 36;
+      aCtx.clearRect(0, 0, W, W);
+      aCtx.globalCompositeOperation = "screen";
+      function mixC(idx, mul) {
+        var a = IDLE_AURA[idx], b = LIVE_AURA[idx];
+        var rr = Math.round(a[0] * inv + b[0] * liveT);
+        var gg = Math.round(a[1] * inv + b[1] * liveT);
+        var bb = Math.round(a[2] * inv + b[2] * liveT);
+        var al = Math.min(1, (a[3] * inv + b[3] * liveT) * mul * (1 + 0.14 * hover));
+        return "rgba(" + rr + "," + gg + "," + bb + "," + al.toFixed(3) + ")";
+      }
+      var clouds = [
+        { ox: Math.cos(t * 0.52) * 3.6 + pullX * 2.5, oy: Math.sin(t * 0.44) * 3.4 + pullY * 2.5, rx: 15.5, ry: 12.2, rot: t * 0.25, ci: 0 },
+        { ox: Math.cos(-t * 0.39 + 2.1) * 4.2, oy: Math.sin(t * 0.61 + 1.0) * 4.0, rx: 16.2, ry: 11.8, rot: -t * 0.2 + 1.2, ci: 1 },
+        { ox: Math.cos(t * 0.33 + 4.2) * 3.6, oy: Math.sin(-t * 0.48 + 3.1) * 3.6, rx: 13.5, ry: 14.8, rot: t * 0.18 + 2.4, ci: 2 }
+      ];
+      for (var ci = 0; ci < clouds.length; ci++) {
+        var cl = clouds[ci];
+        aCtx.save(); aCtx.translate(cx + cl.ox, cy + cl.oy); aCtx.rotate(cl.rot); aCtx.scale(1, cl.ry / cl.rx);
+        var cg = aCtx.createRadialGradient(0, 0, 2, 0, 0, cl.rx);
+        cg.addColorStop(0, mixC(cl.ci, 1)); cg.addColorStop(0.55, mixC(cl.ci, 0.35)); cg.addColorStop(1, "rgba(0,0,0,0)");
+        aCtx.fillStyle = cg; aCtx.beginPath(); aCtx.arc(0, 0, cl.rx, 0, Math.PI * 2); aCtx.fill(); aCtx.restore();
+      }
+      var rayA = 0.78 * (0.35 * inv + 1.0 * liveT);
+      for (var ri = 0; ri < 7; ri++) {
+        var rang = (ri / 7) * Math.PI * 2 + t * (0.16 + (ri % 2) * 0.08) + Math.sin(t * 0.4 + ri) * 0.35;
+        var rlen = 16.5 + 3.8 * Math.sin(t * 0.85 + ri * 1.7);
+        var rwid = 3.8 + 1.4 * Math.cos(t * 0.6 + ri);
+        aCtx.save(); aCtx.translate(cx, cy); aCtx.rotate(rang);
+        var rg = aCtx.createLinearGradient(4, 0, rlen, 0);
+        rg.addColorStop(0, mixC(ri % 3, rayA)); rg.addColorStop(0.65, mixC((ri + 1) % 3, rayA * 0.35)); rg.addColorStop(1, "rgba(0,0,0,0)");
+        aCtx.fillStyle = rg; aCtx.beginPath(); aCtx.ellipse(rlen * 0.5, 0, rlen * 0.5, rwid, 0, 0, Math.PI * 2); aCtx.fill(); aCtx.restore();
+      }
+      aCtx.globalCompositeOperation = "source-over";
+
+      // B2 Translucent Liquid Glass Droplet
+      var amp = 0.132 * (0.85 + 0.30 * liveT);
+      var pulse = 1 + (0.018 + 0.025 * liveT) * Math.sin(t * 1.9);
+      var baseR = 0.39 * (1 - press * 0.05) * pulse;
+      var lobes = [
+        [Math.cos(t * 0.67) * 0.03, Math.sin(t * 0.83) * 0.03, baseR * baseR],
+        [Math.cos(t * 1.07 + 0.5) * amp * 1.45, Math.sin(t * 0.81 + 1.1) * amp * 1.35, 0.068],
+        [Math.cos(-t * 0.89 + 2.2) * amp * 1.48, Math.sin(t * 1.19 + 0.3) * amp * 1.38, 0.062],
+        [Math.cos(t * 0.59 + 4.0) * amp * 1.52, Math.sin(-t * 1.03 + 2.6) * amp * 1.42, 0.058],
+        [Math.cos(-t * 1.24 + 5.1) * amp * 1.32, Math.sin(-t * 0.69 + 4.3) * amp * 1.46, 0.052]
+      ];
+      if (pullStr > 0.01) lobes.push([pullX, pullY, 0.06 * pullStr]);
+      for (var dl = 0; dl < drops.length; dl++) {
+        if (drops[dl].r > 0.01) lobes.push([drops[dl].x, drops[dl].y, drops[dl].r * drops[dl].r]);
+      }
+
+      var lx = -0.42 + mx * 0.16 * hover, ly = -0.60 + my * 0.16 * hover, lz = 0.68;
+      var ll = Math.hypot(lx, ly, lz); lx /= ll; ly /= ll; lz /= ll;
+      var hx = lx, hy = ly, hz = lz + 1;
+      var hl = Math.hypot(hx, hy, hz); hx /= hl; hy /= hl; hz /= hl;
+
+      var bodyR = 26 * inv + 212 * liveT, bodyG = 28 * inv + 106 * liveT, bodyB = 36 * inv + 92 * liveT;
+      var coreR = 148 * inv + 255 * liveT, coreG = 158 * inv + 224 * liveT, coreB = 182 * inv + 184 * liveT;
+      var rimR = 244 * inv + 255 * liveT, rimG = 246 * inv + 244 * liveT, rimB = 255 * inv + 226 * liveT;
+      var baseA = 0.46 * inv + 0.50 * liveT;
+      var data = img.data, invN = (2 * CANVAS_SCALE) / RES, nL = lobes.length;
+
+      var p = 0;
+      for (var py = 0; py < RES; py++) {
+        var y = (py + 0.5) * invN - CANVAS_SCALE;
+        for (var px = 0; px < RES; px++) {
+          var x = (px + 0.5) * invN - CANVAS_SCALE;
+          var F = 0, gx = 0, gy = 0;
+          for (var li = 0; li < nL; li++) {
+            var L = lobes[li], dx = x - L[0], dy = y - L[1], d2 = dx * dx + dy * dy + 0.008;
+            var cc = L[2] / d2; F += cc; var gf = -2 * cc / d2; gx += gf * dx; gy += gf * dy;
+          }
+          var edge = F - 1.02;
+          if (edge <= -0.072) { data[p] = data[p + 1] = data[p + 2] = data[p + 3] = 0; p += 4; continue; }
+          var mk = edge >= 0.072 ? 1 : (edge + 0.072) / 0.144;
+          var sm = mk * mk * (3 - 2 * mk);
+          var glen = Math.hypot(gx, gy) + 1e-4;
+          var depth = Math.min(1, Math.max(0, edge * 1.08));
+          var slope = Math.pow(1 - depth, 0.76);
+          var nx = (-gx / glen) * slope, ny = (-gy / glen) * slope;
+          var nz = Math.sqrt(Math.max(0.04, 1 - nx * nx - ny * ny));
+          var fres = Math.pow(1 - nz, 2.25);
+          var ndh = Math.max(0, nx * hx + ny * hy + nz * hz);
+          var sp = Math.pow(ndh, 28) * 0.76, spB = Math.pow(ndh, 5) * 0.20;
+          var bounce = Math.max(0, nx * 0.48 + ny * 0.64 + nz * 0.60) * fres * 0.48;
+          var rm = fres * 0.78 * (1 + 0.16 * hover);
+          var cr = bodyR * (0.62 + 0.34 * depth) + coreR * spB * 0.72 + rimR * rm + 255 * sp + coreR * bounce;
+          var cg2 = bodyG * (0.62 + 0.34 * depth) + coreG * spB * 0.72 + rimG * rm + 252 * sp + coreG * bounce;
+          var cb = bodyB * (0.62 + 0.34 * depth) + coreB * spB * 0.72 + rimB * rm + 250 * sp + coreB * bounce;
+          var ga = Math.min(0.98, baseA + fres * 0.42 + sp * 0.50);
+          data[p] = Math.min(255, cr); data[p + 1] = Math.min(255, cg2); data[p + 2] = Math.min(255, cb); data[p + 3] = Math.min(255, ga * sm * 255);
+          p += 4;
+        }
+      }
+      bCtx.putImageData(img, 0, 0);
+      rafId = requestAnimationFrame(tick);
+    }
+
+    function start() {
+      if (!rafId && !document.hidden && activeTab === "constructor" &&
+          document.documentElement.getAttribute("data-anim") !== "off") {
+        lastTs = performance.now();
+        rafId = requestAnimationFrame(tick);
+      }
+    }
+    start();
+
+    return {
+      onAnimChange: function (level) {
+        if (level === "off") {
+          if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+          if (iconLayer) iconLayer.style.transform = "";
+        } else {
+          start();
+        }
+      },
+      syncVisibility: function () {
+        if (document.hidden || activeTab !== "constructor") {
+          if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+          inside = false;
+          press = 0;
+        } else {
+          start();
+        }
+      }
+    };
+  }
 })();

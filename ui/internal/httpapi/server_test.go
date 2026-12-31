@@ -1287,6 +1287,65 @@ func TestDeleteProfileAndSetPowerEndpoints(t *testing.T) {
 		t.Fatalf("expected 409 for power while idle, got %d", respP.StatusCode)
 	}
 
+	// POST /api/v1/search/priority: invalid -> 400, valid while idle -> 409.
+	reqPrBad, _ := http.NewRequest(http.MethodPost, base+"api/v1/search/priority", bytes.NewReader([]byte(`{"priority":"realtime"}`)))
+	reqPrBad.Header.Set("Origin", origin)
+	reqPrBad.Header.Set(csrfHeaderName, csrf)
+	respPrBad, err := cli.Do(reqPrBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respPrBad.Body.Close()
+	if respPrBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid priority, got %d", respPrBad.StatusCode)
+	}
+	reqPrIdle, _ := http.NewRequest(http.MethodPost, base+"api/v1/search/priority", bytes.NewReader([]byte(`{"priority":"above"}`)))
+	reqPrIdle.Header.Set("Origin", origin)
+	reqPrIdle.Header.Set(csrfHeaderName, csrf)
+	respPrIdle, err := cli.Do(reqPrIdle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respPrIdle.Body.Close()
+	if respPrIdle.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for priority while idle, got %d", respPrIdle.StatusCode)
+	}
+
+	// POST /api/v1/search/targets: custom out_dir -> 400, empty -> 400, valid while idle -> 409.
+	reqTBadOut, _ := http.NewRequest(http.MethodPost, base+"api/v1/search/targets", bytes.NewReader([]byte(`{"targets":[{"label":"A","suffixes":["TON"],"out_dir":"D:/evil"}]}`)))
+	reqTBadOut.Header.Set("Origin", origin)
+	reqTBadOut.Header.Set(csrfHeaderName, csrf)
+	respTBadOut, err := cli.Do(reqTBadOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respTBadOut.Body.Close()
+	if respTBadOut.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for custom out_dir on live targets, got %d", respTBadOut.StatusCode)
+	}
+	reqTEmpty, _ := http.NewRequest(http.MethodPost, base+"api/v1/search/targets", bytes.NewReader([]byte(`{"targets":[]}`)))
+	reqTEmpty.Header.Set("Origin", origin)
+	reqTEmpty.Header.Set(csrfHeaderName, csrf)
+	respTEmpty, err := cli.Do(reqTEmpty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respTEmpty.Body.Close()
+	if respTEmpty.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty targets, got %d", respTEmpty.StatusCode)
+	}
+	reqTIdle, _ := http.NewRequest(http.MethodPost, base+"api/v1/search/targets", bytes.NewReader([]byte(`{"targets":[{"label":"A","suffixes":["TON"],"count":1}]}`)))
+	reqTIdle.Header.Set("Origin", origin)
+	reqTIdle.Header.Set(csrfHeaderName, csrf)
+	respTIdle, err := cli.Do(reqTIdle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respTIdle.Body.Close()
+	if respTIdle.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for live targets while idle, got %d", respTIdle.StatusCode)
+	}
+
 	// POST /api/v1/settings/profiles/delete removes the profile cleanly.
 	delBody, _ := json.Marshal(map[string]string{"key": prof.Key})
 	reqD, _ := http.NewRequest(http.MethodPost, base+"api/v1/settings/profiles/delete", bytes.NewReader(delBody))
@@ -1890,5 +1949,202 @@ func TestMintBootstrapURLSingleUseAndCap(t *testing.T) {
 	_ = rEvicted.Body.Close()
 	if rEvicted.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("evicted oldest bootstrap token: got %d, want 401", rEvicted.StatusCode)
+	}
+}
+
+func TestResumePriorityValidation(t *testing.T) {
+	root := t.TempDir()
+	jobDir := filepath.Join(root, "data", "jobs", "job-resume-prio")
+	if err := os.MkdirAll(jobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ckpt := filepath.Join(jobDir, "job.checkpoint")
+	if err := os.WriteFile(ckpt, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lid, _ := lock.GenerateLaunchID()
+	sup, err := search.NewSupervisor(root, "", lid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Config{
+		AppRoot:    root,
+		Supervisor: sup,
+		WebFS:      fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}},
+		Version:    "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve() }()
+	defer func() { _ = srv.Close() }()
+
+	cli, csrf := testBootstrapAuth(t, srv, nil)
+	base := srv.BaseURL()
+	origin := strings.TrimRight(base, "/")
+
+	body, _ := json.Marshal(map[string]any{"checkpoint": ckpt, "priority": "realtime"})
+	req, _ := http.NewRequest(http.MethodPost, base+"api/v1/jobs/resume", bytes.NewReader(body))
+	req.Header.Set("Origin", origin)
+	req.Header.Set(csrfHeaderName, csrf)
+	resp, err := cli.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("resume with priority=realtime: got %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestMultiLanguageSettingsAndEngineNormalization(t *testing.T) {
+	// 1. Unit check for normalizeEngineLang helper.
+	if got := normalizeEngineLang(""); got != "" {
+		t.Fatalf("normalizeEngineLang(\"\") = %q, want \"\"", got)
+	}
+	if got := normalizeEngineLang("ru"); got != "ru" {
+		t.Fatalf("normalizeEngineLang(\"ru\") = %q, want \"ru\"", got)
+	}
+	for _, code := range []string{"en", "uk", "zh-CN", "es", "tr", "pt-BR", "fa", "ar"} {
+		if got := normalizeEngineLang(code); got != "en" {
+			t.Fatalf("normalizeEngineLang(%q) = %q, want \"en\"", code, got)
+		}
+	}
+	if got := normalizeEngineLang("xx-YY"); got != "xx-YY" {
+		t.Fatalf("normalizeEngineLang(\"xx-YY\") = %q, want passthrough \"xx-YY\"", got)
+	}
+
+	// 2. HTTP tests: PUT /api/v1/settings accepts all 9 UI locales and rejects invalid ones;
+	// /api/v1/search/start & /api/v1/jobs/resume normalize valid UI locales (no "unsupported lang")
+	// while still rejecting unknown codes with 400.
+	root := t.TempDir()
+	jobDir := filepath.Join(root, "data", "jobs", "job-lang-resume")
+	if err := os.MkdirAll(jobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ckpt := filepath.Join(jobDir, "job.checkpoint")
+	if err := os.WriteFile(ckpt, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lid, _ := lock.GenerateLaunchID()
+	sup, err := search.NewSupervisor(root, "", lid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := config.NewStore(root)
+	srv, err := New(Config{
+		AppRoot:     root,
+		Supervisor:  sup,
+		ConfigStore: store,
+		WebFS:       fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}},
+		Version:     "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve() }()
+	defer func() { _ = srv.Close() }()
+
+	cli, csrf := testBootstrapAuth(t, srv, nil)
+	base := srv.BaseURL()
+	origin := strings.TrimRight(base, "/")
+
+	allLangs := []string{"en", "ru", "uk", "zh-CN", "es", "tr", "pt-BR", "fa", "ar"}
+	for _, code := range allLangs {
+		cfg := config.DefaultSettings()
+		cfg.Lang = code
+		raw, _ := json.Marshal(cfg)
+		req, _ := http.NewRequest(http.MethodPut, base+"api/v1/settings", bytes.NewReader(raw))
+		req.Header.Set("Origin", origin)
+		req.Header.Set(csrfHeaderName, csrf)
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved config.Settings
+		_ = json.NewDecoder(resp.Body).Decode(&saved)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || saved.Lang != code {
+			t.Fatalf("PUT settings lang=%q: status=%d saved.Lang=%q", code, resp.StatusCode, saved.Lang)
+		}
+	}
+	badCfg := config.DefaultSettings()
+	badCfg.Lang = "xx-YY"
+	rawBad, _ := json.Marshal(badCfg)
+	reqBad, _ := http.NewRequest(http.MethodPut, base+"api/v1/settings", bytes.NewReader(rawBad))
+	reqBad.Header.Set("Origin", origin)
+	reqBad.Header.Set(csrfHeaderName, csrf)
+	respBad, err := cli.Do(reqBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respBad.Body.Close()
+	if respBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("PUT settings lang=xx-YY: got %d, want 400", respBad.StatusCode)
+	}
+
+	// /api/v1/search/start: "fa" normalizes to "en" (does not fail with "unsupported lang");
+	// "xx-YY" fails with 400 "unsupported lang".
+	for _, tc := range []struct {
+		lang       string
+		wantUnsupp bool
+	}{
+		{lang: "fa", wantUnsupp: false},
+		{lang: "zh-CN", wantUnsupp: false},
+		{lang: "xx-YY", wantUnsupp: true},
+	} {
+		payload, _ := json.Marshal(map[string]any{
+			"mode":    "tg-wallet",
+			"form":    "uq",
+			"net":     "mainnet",
+			"power":   65,
+			"lang":    tc.lang,
+			"targets": []map[string]any{{"suffixes": []string{"TON"}, "count": 1}},
+		})
+		req, _ := http.NewRequest(http.MethodPost, base+"api/v1/search/start", bytes.NewReader(payload))
+		req.Header.Set("Origin", origin)
+		req.Header.Set(csrfHeaderName, csrf)
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var errBody map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&errBody)
+		_ = resp.Body.Close()
+		errStr, _ := errBody["error"].(string)
+		hasUnsupp := strings.Contains(errStr, "unsupported lang")
+		if hasUnsupp != tc.wantUnsupp {
+			t.Fatalf("start lang=%q: status=%d error=%q wantUnsupp=%v", tc.lang, resp.StatusCode, errStr, tc.wantUnsupp)
+		}
+	}
+
+	// /api/v1/jobs/resume: "uk" normalizes to "en"; "xx-YY" fails with "unsupported lang".
+	for _, tc := range []struct {
+		lang       string
+		wantUnsupp bool
+	}{
+		{lang: "uk", wantUnsupp: false},
+		{lang: "xx-YY", wantUnsupp: true},
+	} {
+		payload, _ := json.Marshal(map[string]any{
+			"checkpoint": ckpt,
+			"power":      65,
+			"lang":       tc.lang,
+		})
+		req, _ := http.NewRequest(http.MethodPost, base+"api/v1/jobs/resume", bytes.NewReader(payload))
+		req.Header.Set("Origin", origin)
+		req.Header.Set(csrfHeaderName, csrf)
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var errBody map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&errBody)
+		_ = resp.Body.Close()
+		errStr, _ := errBody["error"].(string)
+		hasUnsupp := strings.Contains(errStr, "unsupported lang")
+		if hasUnsupp != tc.wantUnsupp {
+			t.Fatalf("resume lang=%q: status=%d error=%q wantUnsupp=%v", tc.lang, resp.StatusCode, errStr, tc.wantUnsupp)
+		}
 	}
 }

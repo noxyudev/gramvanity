@@ -10,10 +10,24 @@ import (
 	"strings"
 	"time"
 
+	"gramvanity/ui/internal/config"
 	"gramvanity/ui/internal/jobs"
 	"gramvanity/ui/internal/lock"
 	"gramvanity/ui/internal/search"
 )
+
+// normalizeEngineLang maps any valid UI localization code to a language accepted by
+// opencl/gramvanity (--lang en|ru), while passing through unknown codes untouched so
+// BuildSearchArgs still rejects invalid values.
+func normalizeEngineLang(lang string) string {
+	if lang == "" || lang == "en" || lang == "ru" {
+		return lang
+	}
+	if config.IsValidUILang(lang) {
+		return "en"
+	}
+	return lang
+}
 
 // handleCheckpointInfo runs --checkpoint-info FILE --json for a checkpoint strictly inside data/jobs/ or results/.
 func (s *Server) handleCheckpointInfo(w http.ResponseWriter, r *http.Request) {
@@ -57,6 +71,7 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		StopAfter   uint64 `json:"stop_after"`
 		ResumeCount uint64 `json:"resume_count"`
 		Power       int    `json:"power"`
+		Priority    string `json:"priority,omitempty"`
 		Threads     int    `json:"threads"`
 		Device      int    `json:"device"`
 		Devices     []int  `json:"devices,omitempty"`
@@ -92,6 +107,11 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 	if req.Verify != nil {
 		verify = *req.Verify
 	}
+	priority := strings.TrimSpace(req.Priority)
+	if priority != "" && !search.IsValidPriority(priority) {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "priority must be below, normal, above, or high"})
+		return
+	}
 	spec := search.SearchSpec{
 		ResumeFile:  cleanCP,
 		OutDir:      filepath.Dir(cleanCP),
@@ -99,13 +119,14 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		StopAfter:   req.StopAfter,
 		ResumeCount: req.ResumeCount,
 		Power:       power,
+		Priority:    priority,
 		Threads:     req.Threads,
 		Device:      req.Device,
 		Devices:     req.Devices,
 		CPUThreads:  req.CPUThreads,
 		Backend:     req.Backend,
 		Verify:      verify,
-		Lang:        req.Lang,
+		Lang:        normalizeEngineLang(req.Lang),
 	}
 	if err := s.validateSelectedDevicesBackend(r, spec.Devices, spec.Device, spec.Backend); err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})

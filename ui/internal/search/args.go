@@ -17,6 +17,7 @@ type TargetSpec struct {
 	Label       string   `json:"label"`
 	Prefixes    []string `json:"prefixes"`
 	Suffixes    []string `json:"suffixes"`
+	Excludes    []string `json:"excludes,omitempty"` // excluded "prefix:suffix" pairs (AND targets only)
 	IgnoreCase  bool     `json:"ignore_case"`
 	Match       string   `json:"match"` // "and" | "or"
 	Count       uint64   `json:"count"` // 0 means default (1); positive values emit --count N
@@ -33,6 +34,7 @@ type SearchSpec struct {
 	Form               string       `json:"form"` // uq | eq | both
 	Net                string       `json:"net"`  // mainnet | testnet
 	Power              int          `json:"power"`
+	Priority           string       `json:"priority,omitempty"` // below | normal | above | high
 	Threads            int          `json:"threads"`
 	Device             int          `json:"device"`
 	Devices            []int        `json:"devices,omitempty"`
@@ -43,6 +45,7 @@ type SearchSpec struct {
 	StatusPath         string       `json:"status_path"`
 	StatusInterval     int          `json:"status_interval"`
 	ControlPath        string       `json:"control_path"`
+	TargetsFilePath    string       `json:"targets_file_path,omitempty"`
 	CheckpointPath     string       `json:"checkpoint_path,omitempty"`
 	CheckpointInterval int          `json:"checkpoint_interval,omitempty"`
 	Tries              uint64       `json:"tries,omitempty"`
@@ -103,6 +106,79 @@ func IsValidForm(f string) bool {
 	return f == "uq" || f == "eq" || f == "both"
 }
 
+// IsValidPriority reports whether p is a supported OS process priority selector.
+func IsValidPriority(p string) bool {
+	return p == "below" || p == "normal" || p == "above" || p == "high"
+}
+
+// FormatLiveTargets validates and serializes targets into the strict "gramvanity-targets" v1
+// text format read by opencl/gramvanity --targets-file during live hot-reload.
+func FormatLiveTargets(targets []TargetSpec) ([]byte, error) {
+	if len(targets) == 0 {
+		return nil, errors.New("at least one target is required")
+	}
+	var b strings.Builder
+	b.WriteString("format = gramvanity-targets\nversion = 1\n")
+	for i, t := range targets {
+		if err := validateTarget(t, true); err != nil {
+			return nil, fmt.Errorf("target %d: %w", i+1, err)
+		}
+		b.WriteString("\n[target]\n")
+		if t.Label != "" {
+			b.WriteString("label = ")
+			b.WriteString(t.Label)
+			b.WriteByte('\n')
+		}
+		for _, p := range t.Prefixes {
+			b.WriteString("prefix = ")
+			b.WriteString(p)
+			b.WriteByte('\n')
+		}
+		for _, s := range t.Suffixes {
+			b.WriteString("suffix = ")
+			b.WriteString(s)
+			b.WriteByte('\n')
+		}
+		for _, ex := range t.Excludes {
+			b.WriteString("exclude = ")
+			b.WriteString(ex)
+			b.WriteByte('\n')
+		}
+		if t.IgnoreCase {
+			b.WriteString("ignore_case = 1\n")
+		} else {
+			b.WriteString("ignore_case = 0\n")
+		}
+		if t.Match == "or" {
+			b.WriteString("match = or\n")
+		} else {
+			b.WriteString("match = and\n")
+		}
+		if t.AllPatterns {
+			b.WriteString("all_patterns = 1\n")
+		} else {
+			b.WriteString("all_patterns = 0\n")
+		}
+		if t.Unlimited {
+			b.WriteString("count = 0\n")
+		} else {
+			c := t.Count
+			if c == 0 {
+				c = 1
+			}
+			b.WriteString("count = ")
+			b.WriteString(strconv.FormatUint(c, 10))
+			b.WriteByte('\n')
+		}
+		if t.OutDir != "" {
+			b.WriteString("out = ")
+			b.WriteString(t.OutDir)
+			b.WriteByte('\n')
+		}
+	}
+	return []byte(b.String()), nil
+}
+
 func validateTarget(t TargetSpec, allowUnlimited bool) error {
 	if t.Label != "" {
 		if !lock.IsASCII(t.Label) {
@@ -127,6 +203,23 @@ func validateTarget(t TargetSpec, allowUnlimited bool) error {
 	if err := validatePatternList(t.Suffixes, "suffix"); err != nil {
 		return err
 	}
+	if len(t.Excludes) > 0 {
+		if len(t.Prefixes) == 0 || len(t.Suffixes) == 0 || t.Match == "or" || t.AllPatterns {
+			return errors.New("excludes require both prefixes and suffixes with match=and and all_patterns=false")
+		}
+		for _, ex := range t.Excludes {
+			parts := strings.Split(ex, ":")
+			if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+				return fmt.Errorf("invalid exclude pair (expected prefix:suffix): %q", ex)
+			}
+			if err := validatePatternList([]string{parts[0]}, "exclude prefix"); err != nil {
+				return err
+			}
+			if err := validatePatternList([]string{parts[1]}, "exclude suffix"); err != nil {
+				return err
+			}
+		}
+	}
 	if t.Match != "" && t.Match != "and" && t.Match != "or" {
 		return fmt.Errorf("invalid target match mode: %q", t.Match)
 	}
@@ -147,6 +240,9 @@ func BuildSearchArgs(spec SearchSpec) ([]string, error) {
 	}
 	if spec.Power < 1 || spec.Power > 100 {
 		return nil, fmt.Errorf("power must be 1..100, got %d", spec.Power)
+	}
+	if spec.Priority != "" && !IsValidPriority(spec.Priority) {
+		return nil, fmt.Errorf("invalid priority: %q", spec.Priority)
 	}
 	if spec.Threads < 0 {
 		return nil, fmt.Errorf("threads must be >= 0, got %d", spec.Threads)
@@ -191,6 +287,12 @@ func BuildSearchArgs(spec SearchSpec) ([]string, error) {
 	}
 	if err := validateASCIIPath(spec.ControlPath, "control_path"); err != nil {
 		return nil, err
+	}
+	if err := validateASCIIPath(spec.TargetsFilePath, "targets_file_path"); err != nil {
+		return nil, err
+	}
+	if spec.TargetsFilePath != "" && spec.ControlPath == "" {
+		return nil, errors.New("targets_file_path requires control_path")
 	}
 	if err := validateASCIIPath(spec.OutDir, "out_dir"); err != nil {
 		return nil, err
@@ -279,6 +381,9 @@ func BuildSearchArgs(spec SearchSpec) ([]string, error) {
 
 	// Common runtime flags.
 	args = append(args, "--power", strconv.Itoa(spec.Power))
+	if spec.Priority != "" && spec.Priority != "normal" {
+		args = append(args, "--priority", spec.Priority)
+	}
 	if spec.Threads > 0 {
 		args = append(args, "--threads", strconv.Itoa(spec.Threads))
 	}
@@ -320,6 +425,9 @@ func BuildSearchArgs(spec SearchSpec) ([]string, error) {
 	if spec.ControlPath != "" {
 		args = append(args, "--control", spec.ControlPath)
 	}
+	if spec.TargetsFilePath != "" {
+		args = append(args, "--targets-file", spec.TargetsFilePath)
+	}
 
 	// Target blocks come AFTER global --out so target-level --out never replaces job_dir.
 	if spec.ResumeFile == "" {
@@ -333,6 +441,9 @@ func BuildSearchArgs(spec SearchSpec) ([]string, error) {
 			}
 			for _, s := range t.Suffixes {
 				args = append(args, "--suffix", s)
+			}
+			for _, ex := range t.Excludes {
+				args = append(args, "--exclude", ex)
 			}
 			if t.IgnoreCase {
 				args = append(args, "--ignore-case")
@@ -403,6 +514,9 @@ func BuildPatternInfoArgs(spec SearchSpec) ([]string, error) {
 		}
 		for _, s := range t.Suffixes {
 			args = append(args, "--suffix", s)
+		}
+		for _, ex := range t.Excludes {
+			args = append(args, "--exclude", ex)
 		}
 		if t.IgnoreCase {
 			args = append(args, "--ignore-case")

@@ -277,15 +277,26 @@ func MatchBenchProfile(profiles []BenchProfile, q BenchQuery) (*BenchProfile, st
 	return nil, "unknown"
 }
 
+// IsValidUILang reports whether lang is a supported Web UI localization code.
+func IsValidUILang(lang string) bool {
+	switch lang {
+	case "en", "ru", "uk", "zh-CN", "es", "tr", "pt-BR", "fa", "ar":
+		return true
+	default:
+		return false
+	}
+}
+
 // Settings holds persisted user preferences (never secrets).
 type Settings struct {
 	V                    int            `json:"v"`
-	Lang                 string         `json:"lang"`   // "en" | "ru"
+	Lang                 string         `json:"lang"`   // "en" | "ru" | "uk" | "zh-CN" | "es" | "tr" | "pt-BR" | "fa" | "ar"
 	Theme                string         `json:"theme"`  // "auto" | "dark" | "light"
 	DefaultMode          string         `json:"default_mode"`
 	DefaultForm          string         `json:"default_form"`
 	DefaultNet           string         `json:"default_net"`
 	DefaultPower         int            `json:"default_power"`
+	DefaultPriority      string         `json:"default_priority,omitempty"` // "below" | "normal" | "above" | "high"
 	DefaultThreads       int            `json:"default_threads"`
 	DefaultDevice        int            `json:"default_device"`
 	DefaultDevices       []string       `json:"default_devices,omitempty"` // stable device_key list for multi-device
@@ -310,6 +321,7 @@ func DefaultSettings() Settings {
 		DefaultForm:          "uq",
 		DefaultNet:           "mainnet",
 		DefaultPower:         65,
+		DefaultPriority:      "normal",
 		DefaultThreads:       0,
 		DefaultDevice:        0,
 		DefaultBackend:       "auto",
@@ -331,7 +343,7 @@ func (s *Settings) Validate() error {
 	if s.Lang == "" {
 		s.Lang = "en"
 	}
-	if s.Lang != "en" && s.Lang != "ru" {
+	if !IsValidUILang(s.Lang) {
 		return fmt.Errorf("unsupported lang: %q", s.Lang)
 	}
 	if s.Theme == "" {
@@ -365,6 +377,14 @@ func (s *Settings) Validate() error {
 	}
 	if s.DefaultPower < 1 || s.DefaultPower > 100 {
 		return fmt.Errorf("default_power must be 1..100, got %d", s.DefaultPower)
+	}
+	if s.DefaultPriority == "" {
+		s.DefaultPriority = "normal"
+	}
+	switch s.DefaultPriority {
+	case "below", "normal", "above", "high":
+	default:
+		return fmt.Errorf("unsupported default_priority: %q", s.DefaultPriority)
 	}
 	if s.DefaultThreads < 0 || s.DefaultThreads > 1024 {
 		return fmt.Errorf("default_threads out of range: %d", s.DefaultThreads)
