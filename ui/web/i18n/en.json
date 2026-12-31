@@ -272,12 +272,12 @@
   "qr_alt": "TON address QR code",
   "qr_error": "Could not render QR code.",
   "activate_modal_title": "Activate Telegram Wallet",
-  "activate_step1": "Fund this address (0.02–0.1 GRAM)",
+  "activate_step1": "Fund this address (0.05 GRAM)",
   "activate_step2": "Check balance and send activation",
-  "activate_qr_hint": "Scan from your current wallet, top up by 0.02–0.1 GRAM",
+  "activate_qr_hint": "Scan from your current wallet, top up by 0.05 GRAM",
   "activate_fund_warn": "Your seed phrase stays on this computer and is never sent to the browser.",
   "activate_details_toggle": "Check details",
-  "activate_confirm_funded": "I confirm this address is funded (0.02–0.1 GRAM)",
+  "activate_confirm_funded": "I confirm this address is funded (0.05 GRAM)",
   "activate_btn_check": "Check balance",
   "activate_btn_send": "Activate",
   "activate_running": "Checking TON network…",
@@ -337,5 +337,5 @@
   "info_defaults_title": "Defaults",
   "info_defaults_body": "Pre-selected automatically whenever you open the app. Changing defaults never affects a search that is already running.",
   "info_activate_tg_title": "Telegram Wallet Activation",
-  "info_activate_tg_body": "New Telegram Wallet addresses must be activated once on-chain before importing.\n\n• Step 1 — send 0.02–0.1 GRAM to the UQ address (scan QR or copy)\n• Step 2 — click Check balance to confirm the deposit arrived\n• Step 3 — tick the confirmation box and click Activate\n\n> Your seed phrase stays strictly on this computer and is never sent to the browser."
+  "info_activate_tg_body": "New Telegram Wallet addresses must be activated once on-chain before importing.\n\n• Step 1 — send 0.05 GRAM to the UQ address (scan QR or copy)\n• Step 2 — click Check balance to confirm the deposit arrived\n• Step 3 — tick the confirmation box and click Activate\n\n> Your seed phrase stays strictly on this computer and is never sent to the browser."
 }

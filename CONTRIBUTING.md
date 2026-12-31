@@ -55,3 +55,4 @@ make -C opencl embed
 - Keep changes minimal and focused on one task.
 - Never commit `results/`, `data/`, `logs/`, `config/`, binaries, or real seed phrases.
 - Describe what changed, how it was tested, and whether GPU-specific checks were run.
+- By submitting a contribution, you agree that it is licensed under the project's **PolyForm Noncommercial License 1.0.0** ([LICENSE](LICENSE)).

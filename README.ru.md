@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/noxyudev/gramvanity/actions/workflows/ci.yml/badge.svg)](https://github.com/noxyudev/gramvanity/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/noxyudev/gramvanity)](https://github.com/noxyudev/gramvanity/releases/latest)
-[![License](https://img.shields.io/github/license/noxyudev/gramvanity)](LICENSE)
+[![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE)
 
 **Красивый адрес кошелька TON с вашим словом, ником или цифрами в конце.**
 
@@ -74,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/noxyudev/gramvanity/main/tools/inst
 4. **Сохраните фразу.**
    - Когда адрес найдётся, нажмите **«Показать фразу»** и перепишите слова на бумагу.
    - Для **Keeper / My Wallet** просто введите эти слова в приложении кошелька (формат W5).
-   - Для **Telegram Wallet** нужен один дополнительный шаг — **активация адреса** (пополнить найденный адрес на ~0.05 TON и нажать кнопку **«Активировать»** прямо в программе). Подробная инструкция: [docs/tg-wallet.ru.md](docs/tg-wallet.ru.md).
+   - Для **Telegram Wallet** нужен один дополнительный шаг — **активация адреса** (пополнить найденный адрес на 0.05 GRAM и нажать кнопку **«Активировать»** прямо в программе). Подробная инструкция: [docs/tg-wallet.ru.md](docs/tg-wallet.ru.md).
 
 ![gramvanity — монитор и найденный адрес](docs/assets/ui-monitor.png)
 
@@ -152,4 +152,4 @@ sh tools/uninstall.sh
 - **Этот форк:** поддерживается **[нокси](https://t.me/pauper)**.
 - **Канал проекта:** [t.me/gramvanity](https://t.me/gramvanity).
 
-Программа распространяется по лицензии **MIT** ([LICENSE](LICENSE), [NOTICE](NOTICE)) «как есть», без гарантий. Вы самостоятельно несёте ответственность за проверку каждого адреса перед его использованием.
+Программа распространяется по лицензии **PolyForm Noncommercial License 1.0.0** ([LICENSE](LICENSE), [NOTICE](NOTICE)) — бесплатно для личного, учебного и некоммерческого использования; коммерческое использование запрещено. Предоставляется «как есть», без гарантий; вы самостоятельно несёте ответственность за проверку каждого адреса перед его использованием.

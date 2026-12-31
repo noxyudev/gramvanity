@@ -3577,7 +3577,7 @@
     $("btnActivateCheck").disabled = false;
     clearEl($("activateQRStage"));
     if (addrUQ) {
-      renderQRInto($("activateQRStage"), "ton://transfer/" + addrUQ + "?amount=100000000", 104);
+      renderQRInto($("activateQRStage"), "ton://transfer/" + addrUQ + "?amount=50000000", 104);
     }
     $("activateStatusBanner").textContent = "";
     $("activateStatusBanner").className = "banner hidden";

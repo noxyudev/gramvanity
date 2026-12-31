@@ -114,7 +114,7 @@ control heights, spacing, and icon optical sizes through `:root` CSS custom prop
 - **Thoughtful `(i)` placement**: place `(i)` only where domain or non-obvious behavior genuinely
   needs explanation — do not clutter every self-explanatory control.
 - **Uniform modals & domain accuracy**: keep modal layouts homogeneous (especially the 2-step
-  `tg-wallet` Activation modal). Activation funding text uses **`0.02–0.1 GRAM`** (not TON), keeps
+  `tg-wallet` Activation modal). Activation funding text uses **`0.05 GRAM`** (not TON), keeps
   the local-only trust note and collapsible check details. Seed phrase modal uses a 3-column
   numbered word grid with clipboard warning, danger copy button, and immediate DOM wipe on close.
 - **Unified mask/variants inspector**: available in Search setup, active Search, and History — with

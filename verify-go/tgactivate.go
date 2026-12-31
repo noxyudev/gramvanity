@@ -24,10 +24,10 @@
 //	w5addr activate --hit results/hit-....txt [--net mainnet|testnet] [--check] [--send]
 //
 // EN: Without --send the signed external message (base64 BoC) is only printed/saved: fund the address
-// EN: first (0.1 GRAM recommended, 0.02 is the minimum it accepts), then run again with --send,
+// EN: first (0.05 GRAM recommended, 0.03 is the technical minimum it accepts), then run again with --send,
 // EN: or POST the BoC to <toncenter>/sendBoc yourself.
 // RU: Без --send подписанное внешнее сообщение (base64 BoC) только печатается/сохраняется: сначала
-// RU: пополните адрес (рекомендуется 0.1 GRAM, минимум 0.02), затем запустите снова с --send или
+// RU: пополните адрес (рекомендуется 0.05 GRAM, технический минимум 0.03), затем запустите снова с --send или
 // RU: сами отправьте BoC POST-запросом на <toncenter>/sendBoc.
 //
 // Options:
@@ -39,7 +39,7 @@
 //	--net mainnet|testnet network (default mainnet; testnet addresses start with 0Q, spend only
 //	                      testnet GRAM from a faucet)
 //	--check               only report address state/balance/on-chain key, do not build anything
-//	--send                send the message via toncenter (needs >= 0.02 GRAM on the address)
+//	--send                send the message via toncenter (needs >= 0.03 GRAM; send 0.05 GRAM)
 //	--api-key KEY         toncenter API key (or env TONCENTER_API_KEY); optional but raises rate limits
 //	--out FILE            save the BoC to FILE (default: print only)
 //	--valid-for SEC       message validity window in seconds, 1..604800 (default 300)
@@ -77,13 +77,13 @@ import (
 const (
 	tgChangeKeyOpcode = 0xFBBA99C8 // EN: ChangePublicKeyRequestE opcode | RU: опкод ChangePublicKeyRequestE
 
-	// EN: 0.02 GRAM: enough for deploy + rotation + the event.
-	// RU: 0.02 GRAM: хватает на деплой + смену ключа + событие.
-	tgMinBalance = 20_000_000
+	// EN: 0.03 GRAM: technical minimum floor (deploy + rotation + event, with margin when sending 0.05 GRAM).
+	// RU: 0.03 GRAM: технический минимум (деплой + смена ключа + событие, с запасом при переводе 0.05 GRAM).
+	tgMinBalance = 30_000_000
 
-	// EN: 0.1 GRAM
-	// RU: 0.1 GRAM
-	tgRecommendedBal = 100_000_000
+	// EN: 0.05 GRAM
+	// RU: 0.05 GRAM
+	tgRecommendedBal = 50_000_000
 
 	// EN: --valid-for cap (7 days): bounds validUntil inside uint32.
 	// RU: предел --valid-for (7 суток): держит validUntil внутри uint32.
@@ -94,8 +94,8 @@ const (
 
 Activates a gramvanity tg-wallet: deploys the WalletTg trampoline and switches the contract
 key from the anchor (words 1-12) to the signing key (words 13-24) in one external message,
-like Telegram Wallet does when it creates a wallet. Fund the address first: 0.02 GRAM is the
-minimum it accepts, 0.1 GRAM is recommended.
+like Telegram Wallet does when it creates a wallet. Fund the address with 0.05 GRAM first
+(0.03 GRAM is the technical minimum accepted).
 
 options:
   --phrase "24 words"    phrase from a gramvanity hit (words 1-12 + words 13-24)
@@ -105,7 +105,7 @@ options:
                          gramvanity --reveal CHECKPOINT IDX)
   --net mainnet|testnet  network (default mainnet; testnet needs a faucet)
   --check                only report address, state, balance and on-chain key
-  --send                 send the message via toncenter (needs >= 0.02 GRAM)
+  --send                 send the message via toncenter (send 0.05 GRAM; >= 0.03 GRAM minimum)
   --api-key KEY          toncenter API key (or env TONCENTER_API_KEY)
   --out FILE             save the signed BoC to FILE (default: print only)
   --valid-for SEC        message validity window in seconds, 1..604800 (default 300)
@@ -348,13 +348,10 @@ func runActivate(args []string) int {
 	if check {
 		return 0
 	}
-	if send && balance.Cmp(big.NewInt(tgMinBalance)) < 0 {
-		extra := ""
-		if network.testnet {
-			extra = " (testnet faucet: https://t.me/testgiver_ton_bot)"
+	if send {
+		if msg := tgBalanceError(balance, addrStr, network.testnet); msg != "" {
+			return tgFail("%s", msg)
 		}
-		return tgFail("balance is %s nanoTON, need at least %d (0.02 GRAM; %d recommended). "+
-			"Send GRAM to %s first%s, then re-run.", balance.String(), tgMinBalance, tgRecommendedBal, addrStr, extra)
 	}
 
 	seqno := uint32(0)
@@ -455,6 +452,26 @@ func tgParseBalance(raw string) (*big.Int, error) {
 		return nil, fmt.Errorf("toncenter returned an unreadable balance %q (API or rate-limit problem; retry, or use --api-key)", raw)
 	}
 	return balance, nil
+}
+
+// EN: tgBalanceError returns an actionable error message when balance is below tgMinBalance
+// EN: (0.03 GRAM technical floor; 0.05 GRAM recommended), or "" when sufficient.
+// RU: tgBalanceError возвращает текст ошибки, если баланс ниже tgMinBalance (технический
+// RU: минимум 0.03 GRAM; рекомендуется 0.05 GRAM), или "", если средств достаточно.
+func tgBalanceError(balance *big.Int, addrStr string, testnet bool) string {
+	if balance != nil && balance.Cmp(big.NewInt(tgMinBalance)) >= 0 {
+		return ""
+	}
+	balStr := "0"
+	if balance != nil {
+		balStr = balance.String()
+	}
+	extra := ""
+	if testnet {
+		extra = " (testnet faucet: https://t.me/testgiver_ton_bot)"
+	}
+	return fmt.Sprintf("balance is %s nanoTON, need at least %d (0.03 GRAM minimum; %d / 0.05 GRAM recommended). "+
+		"Send 0.05 GRAM to %s first%s, then re-run.", balStr, tgMinBalance, tgRecommendedBal, addrStr, extra)
 }
 
 // EN: formatTgCoins prints nanoGRAM as GRAM with four decimals, like the JavaScript tool.

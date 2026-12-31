@@ -480,3 +480,26 @@ func TestTonClientRetriesBodyLimitAndTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestTgActivateBalanceThreshold(t *testing.T) {
+	if tgMinBalance != 30_000_000 {
+		t.Fatalf("tgMinBalance = %d, want 30000000 (0.03 GRAM)", tgMinBalance)
+	}
+	if tgRecommendedBal != 50_000_000 {
+		t.Fatalf("tgRecommendedBal = %d, want 50000000 (0.05 GRAM)", tgRecommendedBal)
+	}
+	for _, low := range []*big.Int{nil, big.NewInt(-1), big.NewInt(0), big.NewInt(20_000_000), big.NewInt(29_999_999)} {
+		msg := tgBalanceError(low, tgTestMainnetUQ, false)
+		if msg == "" || !strings.Contains(msg, "0.03 GRAM") || !strings.Contains(msg, "0.05 GRAM") {
+			t.Fatalf("low balance %v: got %q, want error mentioning 0.03 GRAM and 0.05 GRAM", low, msg)
+		}
+	}
+	if msg := tgBalanceError(big.NewInt(0), tgTestTestnetUQ, true); !strings.Contains(msg, "testgiver_ton_bot") {
+		t.Fatalf("testnet low balance error should mention faucet, got %q", msg)
+	}
+	for _, okBal := range []*big.Int{big.NewInt(30_000_000), big.NewInt(49_999_999), big.NewInt(50_000_000)} {
+		if msg := tgBalanceError(okBal, tgTestMainnetUQ, false); msg != "" {
+			t.Fatalf("sufficient balance %v: unexpected error %q", okBal, msg)
+		}
+	}
+}

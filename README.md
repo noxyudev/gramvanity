@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/noxyudev/gramvanity/actions/workflows/ci.yml/badge.svg)](https://github.com/noxyudev/gramvanity/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/noxyudev/gramvanity)](https://github.com/noxyudev/gramvanity/releases/latest)
-[![License](https://img.shields.io/github/license/noxyudev/gramvanity)](LICENSE)
+[![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE)
 
 **A custom TON wallet address ending with your word, handle, or lucky numbers.**
 
@@ -74,7 +74,7 @@ Download the archive for your OS from **[Releases](https://github.com/noxyudev/g
 4. **Save your secret phrase.**
    - Once a hit appears, click **Phrase** and write the words down on paper.
    - For **Keeper / My Wallet**, simply import those words in the wallet app (W5 format).
-   - For **Telegram Wallet**, there is one extra step — **activating the address** (send ~0.05 TON to the new address and click **Activate** right inside the app). Full guide: [docs/tg-wallet.md](docs/tg-wallet.md).
+   - For **Telegram Wallet**, there is one extra step — **activating the address** (send 0.05 GRAM to the new address and click **Activate** right inside the app). Full guide: [docs/tg-wallet.md](docs/tg-wallet.md).
 
 ![gramvanity — Monitor and verified hit](docs/assets/ui-monitor.png)
 
@@ -152,4 +152,4 @@ If you want to run searches from the command line, write advanced patterns, merg
 - **This fork:** maintained by **[noxy](https://t.me/pauper)**.
 - **Project channel:** [t.me/gramvanity](https://t.me/gramvanity).
 
-Released under the **MIT** license ([LICENSE](LICENSE), [NOTICE](NOTICE)), provided as-is without warranty. You are responsible for verifying every address before using it.
+Released under the **PolyForm Noncommercial License 1.0.0** ([LICENSE](LICENSE), [NOTICE](NOTICE)) — free for personal, educational, and non-commercial use; commercial use is not permitted. Provided as-is without warranty; you are responsible for verifying every address before using it.

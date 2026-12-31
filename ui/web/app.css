@@ -933,6 +933,7 @@ html[data-state="stopping"] .brand-cursor {
 
 /* Collapsible Capsule Accordion */
 .capsule-acc {
+  flex-shrink: 0;
   border-radius: var(--radius-row);
   background: var(--surface);
   border: 1px solid var(--border);

@@ -20,11 +20,11 @@ takes two clicks — no terminal commands required.
 4. Wait for a hit to appear on the **Monitor** tab (make sure its status is **`verified`**).
 
 ### Step 2. Fund the new address
-A newly found address exists only on paper: to deploy it on chain, it needs a small amount of TON to
+A newly found address exists only on paper: to deploy it on chain, it needs a small amount of GRAM to
 cover the network fee.
 
 1. On the hit card, click **Copy** or the **QR** icon (you can scan it directly from your phone).
-2. Send **0.05–0.1 TON** to that address from any wallet (the minimum accepted is **0.02 TON**).
+2. Send **0.05 GRAM** to that address from any wallet (technical minimum accepted is **0.03 GRAM**).
 
 > **Tip:** to practice for free first, select `testnet` and get free test coins from
 > [t.me/testgiver_ton_bot](https://t.me/testgiver_ton_bot). Telegram Wallet itself only uses
@@ -138,7 +138,7 @@ If you use the CLI without the UI, run these commands from `opencl/` (on Linux, 
 # 2. Check balance and on-chain status (pipes the phrase via stdin without shell history exposure)
 .\\gramvanity.exe --reveal ../results/job-<timestamp>/job.checkpoint <index> | ..\\verify-go\\w5addr.exe activate --phrase - --check
 
-# 3. After funding (>= 0.02 TON, 0.05–0.1 TON recommended) — activate
+# 3. After funding (send 0.05 GRAM; >= 0.03 GRAM minimum) — activate
 .\\gramvanity.exe --reveal ../results/job-<timestamp>/job.checkpoint <index> | ..\\verify-go\\w5addr.exe activate --phrase - --send
 ```
 
