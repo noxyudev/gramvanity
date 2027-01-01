@@ -260,6 +260,9 @@ func TestWebStrictCSPGuards(t *testing.T) {
 		regexp.MustCompile(`\bdocument\.write(?:ln)?\s*\(`),
 		regexp.MustCompile(`\beval\s*\(`),
 		regexp.MustCompile(`\bnew\s+Function\b`),
+		regexp.MustCompile(`\.setAttribute\s*\(\s*["']style["']`),
+		regexp.MustCompile(`\bnew\s+DOMParser\b`),
+		regexp.MustCompile(`\bcreateContextualFragment\b`),
 	}
 	for _, name := range []string{"app.js", "theme.js"} {
 		raw, err := fs.ReadFile(sub, name)

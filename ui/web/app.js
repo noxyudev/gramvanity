@@ -62,6 +62,11 @@
   var activateSeq = 0;
   var activateBusy = false;
   var revealSeq = 0;
+  var revealBusy = false;
+  var mergeBusy = false;
+  var deleteBusy = false;
+  var settingsInFlight = false;
+  var settingsDirty = false;
   var logsSeq = 0;
   var jobsSeq = 0;
   var devicesSeq = 0;
@@ -82,6 +87,7 @@
 
   var livePowerTimer = null;
   var lastSyncedPowerRun = "";
+  var lastObservedStatusPower = 0;
   var wasViewActive = false;
 
   var notifInit = false;
@@ -99,6 +105,9 @@
   var lastLiveVariantsSig = "";
   var lastLiveHitsSig = "";
   var lastRunConfigSig = "";
+  var lastOrbSubSig = "";
+  var lastDevStripSig = "";
+  var lastPosRowSig = "";
 
   var historyJobs = [];
   var historyFilterText = "";
@@ -130,6 +139,7 @@
   var lastSyncedPriorityRun = "";
   var lastObservedStatusPriority = "";
   var livePriorityInFlight = false;
+  var livePowerInFlight = false;
   var pendingReloadSeq = 0;
   var liveTargetsDraft = [];
   var liveTargetsBusy = false;
@@ -141,7 +151,6 @@
     } catch (e) {}
     return "auto";
   })();
-  var settingsSeq = 0;
 
   var modalStack = [];
   var activeTermBtn = null;
@@ -355,6 +364,7 @@
     modalStack.push({ id: id, prevFocus: prevFocus });
     setOverlayOpen(modal, true);
     syncModalInert();
+    if (heroBlobCtrl && heroBlobCtrl.syncVisibility) heroBlobCtrl.syncVisibility();
     var focusables = getModalFocusables(modal);
     if (focusables.length) {
       try { focusables[0].focus(); } catch (e) {}
@@ -373,6 +383,7 @@
       }
     }
     syncModalInert();
+    if (heroBlobCtrl && heroBlobCtrl.syncVisibility) heroBlobCtrl.syncVisibility();
     if (restored && restored.isConnected && !restored.closest("[inert]")) {
       try { restored.focus(); } catch (e) {}
     }
@@ -415,14 +426,15 @@
     return csrfFetchPromise;
   }
 
-  async function api(method, path, body) {
+  async function api(method, path, body, _retried) {
     var m = String(method || "GET").toUpperCase();
+    var isMutating = (m !== "GET" && m !== "HEAD" && m !== "OPTIONS");
     var opts = {
       method: m,
       credentials: "same-origin",
       headers: {}
     };
-    if (m !== "GET" && m !== "HEAD" && m !== "OPTIONS") {
+    if (isMutating) {
       var csrf = await ensureCSRFToken();
       if (csrf) opts.headers["X-CSRF"] = csrf;
     }
@@ -431,10 +443,19 @@
       opts.body = JSON.stringify(body);
     }
     var res = await fetch(path, opts);
+    var rawText = "";
+    try { rawText = await res.text(); } catch (e) {}
+    if (res.status === 403 && isMutating && !_retried && /csrf/i.test(rawText)) {
+      cachedCSRFToken = "";
+      return api(method, path, body, true);
+    }
     var data = {};
-    try { data = await res.json(); } catch (e) {}
+    if (rawText) {
+      try { data = JSON.parse(rawText); } catch (e) { data = {}; }
+    }
     if (!res.ok) {
-      throw new Error(data.error || ("HTTP " + res.status));
+      var fallbackText = rawText ? rawText.replace(/\s+/g, " ").trim().slice(0, 240) : "";
+      throw new Error((data && data.error) || fallbackText || ("HTTP " + res.status));
     }
     return data;
   }
@@ -693,10 +714,6 @@
   function syncSoundControlsUI(enabled, volume) {
     var on = !!enabled;
     var vol = Math.max(0, Math.min(100, isNaN(volume) ? 65 : volume));
-    if (currentSettings) {
-      currentSettings.sound_enabled = on;
-      currentSettings.sound_volume = vol;
-    }
     if ($("sSound")) $("sSound").checked = on;
     if ($("popSoundEnabled")) $("popSoundEnabled").checked = on;
     if ($("sSoundVol")) { $("sSoundVol").value = String(vol); syncSliderFill($("sSoundVol")); }
@@ -986,7 +1003,10 @@
     } catch (e) {
       if (seq !== langSeq) return;
     }
-    if (!nextDict) return;
+    if (!nextDict) {
+      if ($("sLang")) $("sLang").value = currentLang;
+      return;
+    }
 
     currentLang = targetLang;
     document.documentElement.lang = currentLang;
@@ -999,6 +1019,9 @@
     lastLiveVariantsSig = "";
     lastLiveHitsSig = "";
     lastRunConfigSig = "";
+    lastOrbSubSig = "";
+    lastDevStripSig = "";
+    lastPosRowSig = "";
     renderAllDevicePickers();
     renderDevicesTab();
     renderTargetsList();
@@ -1101,6 +1124,7 @@
       prevNonSettingsTab = activeTab;
     }
     activeTab = name;
+    closeRevealModal();
     closeTermPopover(false);
     setSoundPopoverOpen(false, false);
     var btns = document.querySelectorAll(".tab");
@@ -1851,13 +1875,15 @@
     return { ok: true, slots: slots, rawTokens: rawTokens, total: total };
   }
 
-  function compactCharClass(chars) {
+  function compactCharClass(chars, ignoreCase) {
     var seen = {};
     var uniq = [];
     for (var i = 0; i < chars.length; i++) {
-      if (!seen[chars[i]]) {
-        seen[chars[i]] = true;
-        uniq.push(chars[i]);
+      var ch = chars[i];
+      var key = ignoreCase ? ch.toLowerCase() : ch;
+      if (!seen[key]) {
+        seen[key] = true;
+        uniq.push(ignoreCase && /^[a-z]$/.test(ch) ? ch.toUpperCase() : ch);
       }
     }
     uniq.sort(function (a, b) { return a.charCodeAt(0) - b.charCodeAt(0); });
@@ -1934,7 +1960,7 @@
     }
     var merged = "";
     for (var outPos = 0; outPos < len; outPos++) {
-      merged += (outPos === diffPos) ? compactCharClass(allChars) : parsed[0].rawTokens[outPos];
+      merged += (outPos === diffPos) ? compactCharClass(allChars, ignoreCase) : parsed[0].rawTokens[outPos];
     }
     return merged;
   }
@@ -1963,14 +1989,6 @@
       else if (ch === "D") mask |= 8;
     }
     return mask === 15;
-  }
-
-  function allPrefixesRedundantAD(prefs, ignoreCase) {
-    if (!prefs || !prefs.length) return false;
-    for (var i = 0; i < prefs.length; i++) {
-      if (!isRedundantAllFirstPrefix(prefs[i], ignoreCase)) return false;
-    }
-    return true;
   }
 
   function hasAnyRedundantADPrefix(prefs, ignoreCase) {
@@ -2413,6 +2431,14 @@
   }
 
   function renderVariantsInspector(container, opts) {
+    var prevListEl = container ? container.querySelector(".inspector-list") : null;
+    var savedScrollTop = prevListEl ? prevListEl.scrollTop : 0;
+    var savedFocusKey = "";
+    var savedFocusRole = "";
+    if (container && document.activeElement && container.contains(document.activeElement)) {
+      savedFocusKey = document.activeElement.getAttribute("data-vkey") || "";
+      savedFocusRole = document.activeElement.getAttribute("data-vrole") || "";
+    }
     clearEl(container);
     var scope = opts.scope || "search";
     var multiTargets = (!opts.editable && Array.isArray(opts.targets) && opts.targets.length > 0) ? opts.targets : null;
@@ -2589,6 +2615,9 @@
         }
       }
       renderMultiPage();
+      if (savedScrollTop > 0 && mListHost) {
+        mListHost.scrollTop = savedScrollTop;
+      }
       return;
     }
 
@@ -2794,6 +2823,11 @@
             });
             st.classList.add("compact");
             if (isCustomCount) st.classList.add("is-custom");
+            var stBtns = st.querySelectorAll("button, input");
+            for (var sb = 0; sb < stBtns.length; sb++) {
+              stBtns[sb].setAttribute("data-vkey", v.key);
+              stBtns[sb].setAttribute("data-vrole", stBtns[sb].tagName === "INPUT" ? "inp" : (sb === 0 ? "dec" : "inc"));
+            }
             right.appendChild(st);
           }
 
@@ -2813,6 +2847,8 @@
             }
             var muteBtn = el("button", "icon-btn xs");
             muteBtn.type = "button";
+            muteBtn.setAttribute("data-vkey", v.key);
+            muteBtn.setAttribute("data-vrole", "mute");
             if (subsumesActive) {
               muteBtn.disabled = true;
               muteBtn.setAttribute("aria-pressed", "false");
@@ -2876,6 +2912,20 @@
     }
 
     renderVariantPage();
+    if (savedScrollTop > 0 && listHost) {
+      listHost.scrollTop = savedScrollTop;
+    }
+    if (savedFocusKey && savedFocusRole && container) {
+      var candNodes = container.querySelectorAll("[data-vkey][data-vrole]");
+      for (var fi = 0; fi < candNodes.length; fi++) {
+        if (candNodes[fi].getAttribute("data-vkey") === savedFocusKey &&
+            candNodes[fi].getAttribute("data-vrole") === savedFocusRole &&
+            !candNodes[fi].disabled) {
+          try { candNodes[fi].focus({ preventScroll: true }); } catch (e) {}
+          break;
+        }
+      }
+    }
   }
 
   function approxErf(x) {
@@ -3869,6 +3919,7 @@
     if (!btn) return;
     var hint = btn.querySelector("span:last-child");
     var prev = hint ? hint.textContent : btn.textContent;
+    var i18nKey = (hint && hint.getAttribute("data-i18n")) || btn.getAttribute("data-i18n") || "";
     if (btn.getAttribute("data-copy-busy") === "1") return;
     btn.setAttribute("data-copy-busy", "1");
     btn.classList.add("copied-flash");
@@ -3877,8 +3928,9 @@
     setTimeout(function () {
       btn.removeAttribute("data-copy-busy");
       btn.classList.remove("copied-flash");
-      if (hint) hint.textContent = prev;
-      else btn.textContent = prev;
+      var restored = i18nKey ? tr(i18nKey) : prev;
+      if (hint) hint.textContent = restored;
+      else btn.textContent = restored;
     }, 1500);
   }
 
@@ -3906,12 +3958,14 @@
       }
     } catch (e) {}
     var ta = null;
+    var prevActive = document.activeElement;
     try {
       ta = document.createElement("textarea");
       ta.className = "sr-only";
       ta.value = text;
       ta.setAttribute("readonly", "readonly");
       document.body.appendChild(ta);
+      try { ta.focus({ preventScroll: true }); } catch (e) { ta.focus(); }
       ta.select();
       var ok = document.execCommand("copy");
       if (ok && triggerBtn) flashCopyButton(triggerBtn);
@@ -3922,6 +3976,9 @@
       if (ta) {
         ta.value = "";
         if (ta.parentNode) ta.parentNode.removeChild(ta);
+      }
+      if (prevActive && prevActive.isConnected && typeof prevActive.focus === "function") {
+        try { prevActive.focus({ preventScroll: true }); } catch (e) {}
       }
     }
   }
@@ -3935,7 +3992,6 @@
         var n = new Notification(title, { body: body, icon: "/icon-192.png" });
         n.onclick = function () {
           try { window.focus(); } catch (e) {}
-          closeRevealModal();
           switchTab("constructor");
         };
       } catch (e) {}
@@ -4093,8 +4149,9 @@
     var outBox = $("activateOutput");
     var stBanner = $("activateStatusBanner");
     var det = $("activateDetails");
-    setBannerState(stBanner, "warn", tr("activate_running"));
-    outBox.textContent = tr("activate_running");
+    var runMsg = (action === "send" && dict.activate_sending) ? tr("activate_sending") : tr("activate_running");
+    setBannerState(stBanner, "warn", runMsg);
+    outBox.textContent = runMsg;
     det.classList.remove("hidden");
     $("btnActivateCheck").disabled = true;
     $("btnActivateSend").disabled = true;
@@ -4135,15 +4192,28 @@
   }
 
   function closeRevealModal() {
-    revealSeq++;
-    currentRevealPhrase = "";
-    clearEl($("revealPhraseGrid"));
-    clearEl($("revealTags"));
-    if ($("revealMeta")) $("revealMeta").textContent = "";
-    closeModal("revealModal");
+    var modal = $("revealModal");
+    var isOpen = !!(modal && modal.classList.contains("is-open"));
+    var inStack = false;
+    for (var i = 0; i < modalStack.length; i++) {
+      if (modalStack[i].id === "revealModal") { inStack = true; break; }
+    }
+    if (revealBusy || isOpen || inStack || currentRevealPhrase) {
+      revealSeq++;
+      revealBusy = false;
+      currentRevealPhrase = "";
+      clearEl($("revealPhraseGrid"));
+      clearEl($("revealTags"));
+      if ($("revealMeta")) $("revealMeta").textContent = "";
+    }
+    if (isOpen || inStack) {
+      closeModal("revealModal");
+    }
   }
 
   async function openRevealModal(checkpointPath, indexStr, formVal) {
+    if (revealBusy) return;
+    revealBusy = true;
     var seq = ++revealSeq;
     try {
       var data = await api("POST", "/api/v1/reveal", {
@@ -4186,6 +4256,8 @@
     } catch (e) {
       if (seq !== revealSeq) return;
       showError(e.message);
+    } finally {
+      if (seq === revealSeq) revealBusy = false;
     }
   }
 
@@ -4560,13 +4632,25 @@
     return isFinite(f) ? f : null;
   }
 
+  function syncPowerToggleDisabled() {
+    var btn = $("btnPowerToggle");
+    if (!btn) return;
+    var st = currentView && currentView.status ? currentView.status : null;
+    var isActive = !!(currentView && currentView.active);
+    var isReadOnly = isActive && !!(currentView && currentView.read_only);
+    var rawState = (currentView && currentView.overlay_state) || (st && st.state) || (currentView && currentView.phase) || "idle";
+    var isStopping = rawState === "stopping";
+    var hasPat = hasActiveSearchPattern();
+    btn.disabled = powerToggleBusy || isReadOnly || isStopping || (!isActive && !hasPat);
+  }
+
   function updateOrbSummary() {
     var st = currentView && currentView.status ? currentView.status : null;
     var isActive = !!(currentView && currentView.active);
     var rawState = (currentView && currentView.overlay_state) || (st && st.state) || (currentView && currentView.phase) || "idle";
     var hasPat = hasActiveSearchPattern();
     var state = rawState;
-    if (!isActive && (!hasPat || idleStatusCleared)) {
+    if (!isActive && idleStatusCleared) {
       state = "idle";
     }
     var isStopping = state === "stopping";
@@ -4595,7 +4679,9 @@
       var multiDevLabel = (st && st.devices && st.devices.length > 1)
         ? (String(st.devices.length) + " " + tr("unit_devices_short"))
         : null;
-      if (subEl) {
+      var activeSubSig = "A|" + (multiDevLabel || "") + "|" + mode + "|" + form;
+      if (subEl && activeSubSig !== lastOrbSubSig) {
+        lastOrbSubSig = activeSubSig;
         clearEl(subEl);
         appendMetaSpans(subEl, [multiDevLabel, mode, form]);
       }
@@ -4608,13 +4694,17 @@
         headEl.classList.toggle("is-empty", !hasPat);
         headEl.textContent = hasPat ? tr("hero_idle_hint") : tr("hero_idle_empty");
       }
-      if (subEl) {
+      var rateTxt = estRate > 0 ? ("~" + formatCompactRate(estRate)) : "";
+      var idleSubSig = "I|" + rateTxt;
+      if (subEl && idleSubSig !== lastOrbSubSig) {
+        lastOrbSubSig = idleSubSig;
         clearEl(subEl);
-        if (estRate > 0) {
-          appendMetaSpans(subEl, ["~" + formatCompactRate(estRate)]);
+        if (rateTxt) {
+          appendMetaSpans(subEl, [rateTxt]);
         }
       }
     }
+    syncPowerToggleDisabled();
   }
 
   function findSpecTarget(v, t, idx) {
@@ -4654,6 +4744,33 @@
     if (!s) return 0;
     var n = Number(s);
     return (isFinite(n) && n > 0) ? Math.floor(n) : 0;
+  }
+
+  function addDecStr(aStr, bStr) {
+    var a = normalizeTargetCountStr(aStr) || "0";
+    var b = normalizeTargetCountStr(bStr) || "0";
+    var ab = parseUintBig(a);
+    var bb = parseUintBig(b);
+    if (typeof BigInt !== "undefined" && typeof ab === "bigint" && typeof bb === "bigint") {
+      return (ab + bb).toString();
+    }
+    return String(Math.floor((Number(a) || 0) + (Number(b) || 0)));
+  }
+
+  function mulDecStrInt(aStr, mult) {
+    var a = normalizeTargetCountStr(aStr);
+    if (!a || !(mult > 0)) return "";
+    var ab = parseUintBig(a);
+    if (typeof BigInt !== "undefined" && typeof ab === "bigint") {
+      return (ab * BigInt(Math.floor(mult))).toString();
+    }
+    return String(Math.floor((Number(a) || 0) * Math.floor(mult)));
+  }
+
+  function formatCountPair(hits, countStr) {
+    var hStr = formatIntString(String(Math.max(0, Math.floor(Number(hits) || 0))));
+    var cNorm = normalizeTargetCountStr(countStr);
+    return cNorm ? (hStr + "/" + formatIntString(cNorm)) : hStr;
   }
 
   function decStringGte(aStr, bStr) {
@@ -4777,7 +4894,7 @@
     return false;
   }
 
-  function buildLiveTargetGroups(v, st) {
+  function buildLiveTargetGroups(v, st, fallbackHits) {
     var tlist = (st && st.targets) ? st.targets : [];
     var rawSpecTargets = (v && v.spec && v.spec.targets) ? v.spec.targets : [];
     var uiSpecTargets = (v && v.spec && v.spec.ui_targets && v.spec.ui_targets.length) ? v.spec.ui_targets : null;
@@ -4814,12 +4931,14 @@
       }
     }
 
-    var hitsList = (st && st.recent_hits) ? st.recent_hits : [];
+    var hitsList = (st && st.recent_hits && st.recent_hits.length)
+      ? st.recent_hits
+      : (Array.isArray(fallbackHits) ? fallbackHits : []);
     for (var k = 0; k < groups.length; k++) {
       var g = groups[k];
       var exp = g.spec ? expandTargetVariants(g.spec) : null;
       var totalHits = 0;
-      var totalCountNum = 0;
+      var totalCountStr = "0";
       var anyUnlimited = false;
       var allDone = g.children.length > 0;
       var variantProgress = {};
@@ -4829,30 +4948,52 @@
       if (g.children.length > 1 || (g.childSpecs.length > 1)) {
         activeVariantKeys = {};
         var childLimit = Math.max(g.children.length, g.childSpecs.length);
+        allDone = childLimit > 0;
         for (var c = 0; c < childLimit; c++) {
           var ch = g.children[c] || null;
           var csp = g.childSpecs[c] || null;
           var chHits = ch ? Math.max(0, Math.floor(Number(ch.hits) || 0)) : 0;
-          var chCountStr = ch ? normalizeTargetCountStr(ch.count) : (csp && csp.unlimited ? "" : String((csp && csp.count > 0) ? csp.count : 1));
+          var chCountStr = ch ? normalizeTargetCountStr(ch.count) : (csp && csp.unlimited ? "" : normalizeTargetCountStr((csp && csp.count > 0) ? csp.count : 1));
           var chCount = parseTargetCount(chCountStr);
+          if (!ch && csp && hitsList.length) {
+            var cspExp = expandTargetVariants(csp);
+            if (cspExp && cspExp.ok && !cspExp.overflow) {
+              for (var fhi = 0; fhi < hitsList.length; fhi++) {
+                var fh = hitsList[fhi];
+                for (var fvi = 0; fvi < cspExp.variants.length; fvi++) {
+                  if ((formVal !== "eq" && variantMatchesAddr(cspExp.variants[fvi], fh.uq, icGroup)) ||
+                      (formVal !== "uq" && variantMatchesAddr(cspExp.variants[fvi], fh.eq, icGroup))) {
+                    chHits++;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          var chDone = !!(ch ? ch.done : (chCountStr && decStringGte(String(chHits), chCountStr)));
           totalHits += chHits;
           if (!chCountStr) anyUnlimited = true;
-          else totalCountNum += chCount;
-          if (!ch || !ch.done) allDone = false;
+          else totalCountStr = addDecStr(totalCountStr, chCountStr);
+          if (!chDone) allDone = false;
           if (csp) {
             var cPref = (csp.prefixes && csp.prefixes[0]) || "";
             var cSuf = (csp.suffixes && csp.suffixes[0]) || "";
             var cKind = (cPref && cSuf) ? "both" : (cPref ? "prefix" : "suffix");
             var vpKey = variantKey(cKind, cPref, cSuf, icGroup);
             activeVariantKeys[vpKey] = true;
-            if (ch) {
-              variantProgress[vpKey] = { hits: chHits, count: chCount, countStr: chCountStr, done: !!ch.done };
+            if (ch || csp) {
+              variantProgress[vpKey] = {
+                hits: chHits,
+                count: chCount,
+                countStr: chCountStr,
+                done: chDone
+              };
             }
           }
         }
         g.hits = totalHits;
-        g.countStr = anyUnlimited ? "" : (totalCountNum > 0 ? String(totalCountNum) : "");
-        g.done = allDone && g.children.length >= g.childSpecs.length;
+        g.countStr = anyUnlimited ? "" : (totalCountStr !== "0" ? totalCountStr : "");
+        g.done = allDone && (g.children.length === 0 || g.children.length >= g.childSpecs.length);
       } else if (g.children.length === 1) {
         var single = g.children[0];
         var sHits = Math.max(0, Math.floor(Number(single.hits) || 0));
@@ -4860,8 +5001,8 @@
         var sCount = parseTargetCount(sCountStr);
         var isAllPat = !!(g.spec && g.spec.all_patterns);
         var varCount = (exp && exp.ok && !exp.overflow && exp.variants.length > 1) ? exp.variants.length : 1;
-        if (isAllPat && varCount > 1 && sCount > 0) {
-          g.countStr = String(sCount * varCount);
+        if (isAllPat && varCount > 1 && sCountStr) {
+          g.countStr = mulDecStrInt(sCountStr, varCount);
         } else {
           g.countStr = sCountStr;
         }
@@ -4882,14 +5023,61 @@
               hits: matched,
               count: sCount || 1,
               countStr: sCountStr || "1",
-              done: !!(single.done || (sCount > 0 && matched >= sCount))
+              done: !!(single.done || (sCountStr && decStringGte(String(matched), sCountStr)))
             };
           }
         }
       } else {
-        g.hits = 0;
-        g.countStr = "";
-        g.done = false;
+        var dHits = 0;
+        var dBaseCountStr = (g.spec && !g.spec.unlimited) ? normalizeTargetCountStr(g.spec.count > 0 ? g.spec.count : 1) : "";
+        var dIsAllPat = !!(g.spec && g.spec.all_patterns);
+        var dExclSet = g.spec ? buildExcludedKeySet(g.spec) : null;
+        var dVarCount = (exp && exp.ok && !exp.overflow && exp.variants.length > 1) ? exp.variants.length : 1;
+        var dCountStr = (dIsAllPat && dVarCount > 1 && dBaseCountStr) ? mulDecStrInt(dBaseCountStr, dVarCount) : dBaseCountStr;
+        var dAllDone = dIsAllPat && dVarCount > 1 && !!dBaseCountStr;
+        if (exp && exp.ok && !exp.overflow) {
+          if (dIsAllPat) {
+            var dBaseNum = parseTargetCount(dBaseCountStr);
+            for (var dvi0 = 0; dvi0 < exp.variants.length; dvi0++) {
+              var dvv = exp.variants[dvi0];
+              if (dExclSet && dExclSet[dvv.key]) continue;
+              var dMatched = 0;
+              for (var dhi0 = 0; dhi0 < hitsList.length; dhi0++) {
+                var dh0 = hitsList[dhi0];
+                if ((formVal !== "eq" && variantMatchesAddr(dvv, dh0.uq, icGroup)) ||
+                    (formVal !== "uq" && variantMatchesAddr(dvv, dh0.eq, icGroup))) {
+                  dMatched++;
+                }
+              }
+              var dvDone = !!(dBaseCountStr && decStringGte(String(dMatched), dBaseCountStr));
+              if (!dvDone) dAllDone = false;
+              dHits += dMatched;
+              variantProgress[dvv.key] = {
+                hits: dMatched,
+                count: dBaseNum || 1,
+                countStr: dBaseCountStr || "1",
+                done: dvDone
+              };
+            }
+          } else if (hitsList.length) {
+            for (var dhi = 0; dhi < hitsList.length; dhi++) {
+              var dh = hitsList[dhi];
+              for (var dvi = 0; dvi < exp.variants.length; dvi++) {
+                if (dExclSet && dExclSet[exp.variants[dvi].key]) continue;
+                if ((formVal !== "eq" && variantMatchesAddr(exp.variants[dvi], dh.uq, icGroup)) ||
+                    (formVal !== "uq" && variantMatchesAddr(exp.variants[dvi], dh.eq, icGroup))) {
+                  dHits++;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        g.hits = dHits;
+        g.countStr = dCountStr;
+        g.done = dIsAllPat && dVarCount > 1
+          ? dAllDone
+          : !!(dCountStr && decStringGte(String(dHits), dCountStr));
       }
 
       g.variantProgress = variantProgress;
@@ -4932,15 +5120,15 @@
     var formVal = (v && v.spec && v.spec.form) || (st && st.form) || "uq";
 
     var totalHitsAll = 0;
-    var totalCountAll = 0;
+    var totalCountAllStr = "0";
     var allUnlimited = false;
     var runSig = (v && (v.launch_id || v.run || v.job_id)) || "";
     var structParts = [runSig, currentLang, formVal, String(selectedLiveTargetIdx), String(!!(st && st.targets_truncated))];
     for (var si = 0; si < countLen; si++) {
       var gg = groups[si];
       totalHitsAll += (gg.hits || 0);
-      var tc0 = parseTargetCount(gg.countStr);
-      if (tc0 > 0) totalCountAll += tc0;
+      var tcStr = normalizeTargetCountStr(gg.countStr);
+      if (tcStr) totalCountAllStr = addDecStr(totalCountAllStr, tcStr);
       else allUnlimited = true;
       var patSig = gg.spec ? ((gg.spec.prefixes || []).join(",") + "/" + (gg.spec.suffixes || []).join(",")) : "";
       structParts.push(gg.label + ":" + patSig + ":" + String(gg.hits || 0) + ":" + gg.countStr + ":" + String(!!gg.done));
@@ -4968,7 +5156,7 @@
         allChip.type = "button";
         allChip.setAttribute("aria-pressed", String(selectedLiveTargetIdx === -1));
         allChip.appendChild(el("span", "chip-lbl", tr("targets_all_chip")));
-        var allCntStr = allUnlimited ? String(totalHitsAll) : (String(totalHitsAll) + "/" + String(totalCountAll));
+        var allCntStr = allUnlimited ? formatCountPair(totalHitsAll, "") : formatCountPair(totalHitsAll, totalCountAllStr);
         allChip.appendChild(el("span", "chip-cnt tabular", allCntStr));
         allChip.addEventListener("click", function () { selectLiveChip(-1); });
         box.appendChild(allChip);
@@ -4985,8 +5173,7 @@
             chip.appendChild(el("span", "hit-verified-dot"));
           }
           chip.appendChild(el("span", "chip-lbl", g.label));
-          var tc = parseTargetCount(g.countStr);
-          var cStr = tc > 0 ? (String(g.hits || 0) + "/" + String(tc)) : String(g.hits || 0);
+          var cStr = formatCountPair(g.hits || 0, g.countStr);
           chip.appendChild(el("span", "chip-cnt tabular", cStr));
           chip.addEventListener("click", function () { selectLiveChip(idx); });
           box.appendChild(chip);
@@ -5300,7 +5487,7 @@
           var bothFilled = splitPatterns(dt.prefixes).length > 0 && splitPatterns(dt.suffixes).length > 0;
           bAnd.disabled = !bothFilled;
           bOr.disabled = !bothFilled;
-          mSeg.classList.toggle("is-disabled", !bothFilled);
+          mSeg.classList.toggle("disabled-seg", !bothFilled);
           if (draftKeepsExcludes(dt)) {
             exclTag.textContent = tr("live_targets_excluded_badge", { n: dt.excludes.length });
             exclTag.classList.remove("hidden");
@@ -5348,13 +5535,72 @@
     }
   }
 
+  function reconstructVariantOverrides(uiTarget, uiIdx, specTargets, totalUiTargets) {
+    var vOv = {};
+    if (!uiTarget) return vOv;
+    var ic = !!uiTarget.ignore_case;
+    if (Array.isArray(uiTarget.excludes) && uiTarget.excludes.length) {
+      var expandedEx = expandExcludePairKeys(uiTarget.excludes, ic);
+      var exKeys = Object.keys(expandedEx);
+      for (var ei = 0; ei < exKeys.length; ei++) {
+        vOv[exKeys[ei]] = { muted: true, count: 0 };
+      }
+    }
+    if (uiTarget.all_patterns && Array.isArray(specTargets) && specTargets.length) {
+      var children = [];
+      for (var ci = 0; ci < specTargets.length; ci++) {
+        var csp = specTargets[ci];
+        if (typeof csp.group === "number") {
+          if (csp.group === uiIdx) children.push(csp);
+        } else if (totalUiTargets === 1) {
+          children.push(csp);
+        }
+      }
+      if (children.length > 0) {
+        var allLiteralChildren = true;
+        var childByKey = {};
+        for (var j = 0; j < children.length; j++) {
+          var c = children[j];
+          if (c === uiTarget || c.all_patterns) { allLiteralChildren = false; break; }
+          var cPrefs = Array.isArray(c.prefixes) ? c.prefixes : [];
+          var cSufs = Array.isArray(c.suffixes) ? c.suffixes : [];
+          if (cPrefs.length > 1 || cSufs.length > 1) { allLiteralChildren = false; break; }
+          var cp = cPrefs[0] || "";
+          var cs = cSufs[0] || "";
+          if (cp.indexOf("[") >= 0 || cs.indexOf("[") >= 0) { allLiteralChildren = false; break; }
+          var ck = (cp && cs) ? "both" : (cp ? "prefix" : "suffix");
+          var k = variantKey(ck, cp, cs, ic);
+          childByKey[k] = (c.count && c.count > 0) ? c.count : 1;
+        }
+        if (allLiteralChildren) {
+          var exp = expandTargetVariants(uiTarget);
+          if (exp.ok && !exp.overflow && exp.variants.length > 1) {
+            var baseCnt = (uiTarget.count && uiTarget.count > 0) ? uiTarget.count : 1;
+            for (var vi = 0; vi < exp.variants.length; vi++) {
+              var v = exp.variants[vi];
+              if (!Object.prototype.hasOwnProperty.call(childByKey, v.key)) {
+                vOv[v.key] = { muted: true, count: 0 };
+              } else if (childByKey[v.key] !== baseCnt) {
+                vOv[v.key] = { muted: false, count: childByKey[v.key] };
+              }
+            }
+          }
+        }
+      }
+    }
+    return vOv;
+  }
+
   function openLiveTargetsModal() {
     if (!(currentView && currentView.active && !currentView.read_only)) return;
-    var src = getDisplaySpecTargets(currentView.spec);
+    var spec = currentView.spec || null;
+    var src = getDisplaySpecTargets(spec);
+    var rawSpecTargets = (spec && Array.isArray(spec.targets)) ? spec.targets : [];
     liveTargetsDraft = [];
     if (src && src.length) {
       for (var i = 0; i < src.length; i++) {
         var st = src[i];
+        var cnt = (st.count && st.count > 0) ? st.count : 1;
         liveTargetsDraft.push({
           label: st.label || "",
           prefixes: (st.prefixes || []).join(", "),
@@ -5363,15 +5609,18 @@
           origSuffixes: (st.suffixes || []).join(", "),
           origMatch: st.match || "and",
           origIgnoreCase: !!st.ignore_case,
+          origAllPatterns: !!st.all_patterns,
+          origCount: cnt,
           excludes: Array.isArray(st.excludes) ? st.excludes.slice() : [],
-          count: (st.count && st.count > 0) ? st.count : 1,
+          variantOverrides: reconstructVariantOverrides(st, i, rawSpecTargets, src.length),
+          count: cnt,
           match: st.match || "and",
           ignore_case: !!st.ignore_case,
           all_patterns: !!st.all_patterns
         });
       }
     } else {
-      liveTargetsDraft.push({ label: "", prefixes: "", suffixes: "", count: 1, match: "and", ignore_case: false, all_patterns: false });
+      liveTargetsDraft.push({ label: "", prefixes: "", suffixes: "", count: 1, match: "and", ignore_case: false, all_patterns: false, variantOverrides: {} });
     }
     if ($("liveTargetsModalBanner")) {
       setBannerState($("liveTargetsModalBanner"), "", "");
@@ -5406,11 +5655,13 @@
       var baseLbl = autoLabelForTarget(d, i);
       var baseCnt = (d.count && d.count > 0) ? d.count : 1;
       var effAll = !!d.all_patterns && !exp.overflow && exp.variants.length > 1 && exp.variants.length <= MAX_PER_VARIANT_TARGETS;
-      var keepExcl = !effAll && prefs.length > 0 && sufs.length > 0 && (d.match || "and") === "and" &&
-        Array.isArray(d.excludes) && d.excludes.length > 0 &&
-        splitPatterns(d.prefixes).join(",") === splitPatterns(d.origPrefixes).join(",") &&
+      var sameBaseSpec = splitPatterns(d.prefixes).join(",") === splitPatterns(d.origPrefixes).join(",") &&
         splitPatterns(d.suffixes).join(",") === splitPatterns(d.origSuffixes).join(",") &&
         (d.match || "and") === d.origMatch && !!d.ignore_case === !!d.origIgnoreCase;
+      var keepExcl = !effAll && prefs.length > 0 && sufs.length > 0 && (d.match || "and") === "and" &&
+        Array.isArray(d.excludes) && d.excludes.length > 0 && sameBaseSpec;
+      var keepPerVarOverrides = effAll && !!d.origAllPatterns && sameBaseSpec &&
+        d.variantOverrides && typeof d.variantOverrides === "object";
       var uiIdx = outUITargets.length;
       var uiRec = {
         label: baseLbl,
@@ -5445,19 +5696,27 @@
         if (keepExcl) outRec.excludes = d.excludes.slice();
         outTargets.push(outRec);
       } else {
+        var addedForGroup = 0;
         for (var vi = 0; vi < exp.variants.length; vi++) {
           var ev = exp.variants[vi];
+          var ov = keepPerVarOverrides ? d.variantOverrides[ev.key] : null;
+          if (ov && (ov.muted || ov.count === 0)) continue;
+          var varCnt = (ov && ov.count != null && ov.count > 0 && baseCnt === d.origCount) ? ov.count : baseCnt;
           var elbl = makeVariantTargetLabel(ev, baseLbl, vi, used);
           outTargets.push({
             label: elbl,
             prefixes: ev.prefix ? [ev.prefix] : [],
             suffixes: ev.suffix ? [ev.suffix] : [],
             match: ev.kind === "both" ? "and" : "or",
-            count: baseCnt,
+            count: varCnt,
             ignore_case: !!d.ignore_case,
             all_patterns: false,
             group: uiIdx
           });
+          addedForGroup++;
+        }
+        if (addedForGroup === 0) {
+          outUITargets.pop();
         }
       }
     }
@@ -5526,13 +5785,15 @@
     $("searchLiveRight").classList.toggle("hidden", !isActive);
 
     $("roBadge").classList.toggle("hidden", !isReadOnly);
-    $("btnPowerToggle").disabled = powerToggleBusy || isReadOnly || isStopping;
+    syncPowerToggleDisabled();
     if ($("btnRunBench")) $("btnRunBench").disabled = isActive || isReadOnly;
 
     // Live GPU power visibility (hidden if CPU-only) + 2A dock divider
     var liveCpuOnly = isLiveCpuOnly(v, st);
     if ($("livePowerBlock")) $("livePowerBlock").classList.toggle("hidden", liveCpuOnly);
     if ($("liveDockDiv")) $("liveDockDiv").classList.toggle("hidden", liveCpuOnly);
+    var liveDockBar = document.querySelector(".live-dock-bar");
+    if (liveDockBar) liveDockBar.classList.toggle("is-cpu-only", liveCpuOnly);
     if ($("btnEditLiveTargets")) $("btnEditLiveTargets").disabled = !isActive || isReadOnly || isStopping;
 
     if (!isActive || isStopping) {
@@ -5543,15 +5804,21 @@
     var activeRunKey = (v && (v.launch_id || v.run)) || "";
     if ($("fPowerLive")) {
       $("fPowerLive").disabled = isReadOnly || isStopping;
-      if (isActive && st && st.power >= 1 && st.power <= 100 && activeRunKey && activeRunKey !== lastSyncedPowerRun && !livePowerTimer) {
-        lastSyncedPowerRun = activeRunKey;
-        $("fPowerLive").value = String(st.power);
-        syncSliderFill($("fPowerLive"));
-        $("livePowerVal").textContent = String(st.power) + "%";
-        $("fPower").value = String(st.power);
-        updateAdvancedSummary();
+      if (isActive && st && st.power >= 1 && st.power <= 100 && activeRunKey && !livePowerTimer) {
+        var shouldSyncPower = (activeRunKey !== lastSyncedPowerRun) ||
+          (!livePowerInFlight && st.power !== lastObservedStatusPower);
+        if (shouldSyncPower) {
+          lastSyncedPowerRun = activeRunKey;
+          lastObservedStatusPower = st.power;
+          $("fPowerLive").value = String(st.power);
+          syncSliderFill($("fPowerLive"));
+          $("livePowerVal").textContent = String(st.power) + "%";
+          $("fPower").value = String(st.power);
+          updateAdvancedSummary();
+        }
       } else if (!isActive) {
         lastSyncedPowerRun = "";
+        lastObservedStatusPower = 0;
       }
     }
     if ($("fPriorityLive")) {
@@ -5593,10 +5860,12 @@
         setBannerState(rBanner, "", "");
       }
     }
-    if (wasViewActive && !isActive) {
-      refreshBenchProfiles();
+    if (wasViewActive !== isActive) {
+      if (!isActive) {
+        refreshBenchProfiles();
+        if (activeTab === "logs") refreshLogs(selectedLogFile);
+      }
       if (activeTab === "history") loadJobs();
-      if (activeTab === "logs") refreshLogs(selectedLogFile);
     }
     wasViewActive = isActive;
 
@@ -5680,18 +5949,31 @@
         }
         if (metaRow) metaRow.classList.toggle("hidden", (!unverChip || unverChip.classList.contains("hidden")) && skipChip.classList.contains("hidden"));
 
-        clearEl(devStrip);
         if (st.devices && st.devices.length > 1) {
           var rateUnit = tr("unit_per_sec_short");
-          for (var di = 0; di < st.devices.length; di++) {
-            var sd = st.devices[di];
-            var chip = el("span", "mon-dev-chip");
-            chip.appendChild(el("span", "", "#" + String(sd.index) + " " + formatBackendName(sd.backend || "")));
-            chip.appendChild(el("strong", "", (sd.rate ? formatNumber(sd.rate) : "0") + rateUnit));
-            devStrip.appendChild(chip);
+          var devSigParts = [currentLang];
+          for (var dsi = 0; dsi < st.devices.length; dsi++) {
+            var sd0 = st.devices[dsi];
+            devSigParts.push(String(sd0.index) + ":" + String(sd0.backend || "") + ":" + String(sd0.rate ? Math.round(sd0.rate) : 0));
+          }
+          var devSig = devSigParts.join("|");
+          if (devSig !== lastDevStripSig) {
+            lastDevStripSig = devSig;
+            clearEl(devStrip);
+            for (var di = 0; di < st.devices.length; di++) {
+              var sd = st.devices[di];
+              var chip = el("span", "mon-dev-chip");
+              chip.appendChild(el("span", "", "#" + String(sd.index) + " " + formatBackendName(sd.backend || "")));
+              chip.appendChild(el("strong", "", (sd.rate ? formatNumber(sd.rate) : "0") + rateUnit));
+              devStrip.appendChild(chip);
+            }
           }
           devStrip.classList.remove("hidden");
         } else {
+          if (lastDevStripSig !== "") {
+            lastDevStripSig = "";
+            clearEl(devStrip);
+          }
           devStrip.classList.add("hidden");
         }
 
@@ -5699,13 +5981,21 @@
         var confStr = String(st.confirmed || "0");
         var phrStr = String(st.phrases || "0");
         if (idxStr !== phrStr || idxStr !== confStr) {
-          clearEl(posRow);
-          appendMetaSpans(posRow, [
-            tr("metric_position") + " #" + formatIntString(idxStr),
-            idxStr !== confStr ? (tr("metric_confirmed_short") + " #" + formatIntString(confStr)) : null
-          ]);
+          var posSig = currentLang + "|" + idxStr + "|" + confStr;
+          if (posSig !== lastPosRowSig) {
+            lastPosRowSig = posSig;
+            clearEl(posRow);
+            appendMetaSpans(posRow, [
+              tr("metric_position") + " #" + formatIntString(idxStr),
+              idxStr !== confStr ? (tr("metric_confirmed_short") + " #" + formatIntString(confStr)) : null
+            ]);
+          }
           posRow.classList.remove("hidden");
         } else {
+          if (lastPosRowSig !== "") {
+            lastPosRowSig = "";
+            clearEl(posRow);
+          }
           posRow.classList.add("hidden");
         }
 
@@ -5848,9 +6138,7 @@
     if (top + popRect.height > window.innerHeight - 14) {
       top = Math.max(14, rect.top - popRect.height - 8);
     }
-    var isRtl = document.documentElement.dir === "rtl";
-    var left = isRtl ? (rect.right - popRect.width) : rect.left;
-    left = Math.max(14, Math.min(left, window.innerWidth - popRect.width - 14));
+    var left = Math.max(14, Math.min(rect.left, window.innerWidth - popRect.width - 14));
     pop.style.top = String(Math.round(top)) + "px";
     pop.style.left = String(Math.round(left)) + "px";
     setOverlayOpen(pop, true);
@@ -6173,8 +6461,11 @@
   }
 
   async function executeConfirmedMerge() {
+    if (mergeBusy) return;
     var inputs = Object.keys(selectedMergePaths);
     if (inputs.length < 2) return;
+    mergeBusy = true;
+    if ($("btnConfirmMerge")) $("btnConfirmMerge").disabled = true;
     try {
       var res = await api("POST", "/api/v1/jobs/merge", { inputs: inputs });
       closeMergeModal();
@@ -6184,6 +6475,9 @@
     } catch (e) {
       closeMergeModal();
       showError(e.message);
+    } finally {
+      mergeBusy = false;
+      if ($("btnConfirmMerge")) $("btnConfirmMerge").disabled = false;
     }
   }
 
@@ -6201,7 +6495,9 @@
   }
 
   async function confirmDeleteJob() {
-    if (!pendingDeleteJob || !pendingDeleteJob.dir) return;
+    if (deleteBusy || !pendingDeleteJob || !pendingDeleteJob.dir) return;
+    deleteBusy = true;
+    if ($("btnConfirmDelete")) $("btnConfirmDelete").disabled = true;
     var dir = pendingDeleteJob.dir;
     var cp = pendingDeleteJob.checkpoint_path || "";
     var delId = pendingDeleteJob.id;
@@ -6216,6 +6512,9 @@
     } catch (e) {
       closeDeleteModal();
       showError(e.message);
+    } finally {
+      deleteBusy = false;
+      if ($("btnConfirmDelete")) $("btnConfirmDelete").disabled = false;
     }
   }
 
@@ -6319,7 +6618,7 @@
       resetLiveUIState();
       renderView(v);
       switchTab("constructor");
-      setTimeout(function () { refreshLogs(""); }, 800);
+      setTimeout(function () { if (activeTab === "logs") refreshLogs(""); }, 800);
     } catch (e) {
       suppressFirstResumeHit = false;
       showError(e.message);
@@ -6332,6 +6631,7 @@
   }
 
   function loadJobIntoSearch(j) {
+    if (currentView && currentView.active) return;
     if (!j || !j.ui_job || !j.ui_job.spec) return;
     var sp = j.ui_job.spec;
     if (sp.mode) { $("fMode").value = sp.mode; syncSegControls("fMode"); }
@@ -6342,18 +6642,12 @@
     syncZeroChip("fStopAfter");
 
     var srcTargets = getDisplaySpecTargets(sp);
+    var rawSpecTargets = Array.isArray(sp.targets) ? sp.targets : [];
     if (srcTargets && srcTargets.length) {
       targetsState = [];
       for (var i = 0; i < srcTargets.length; i++) {
         var st = srcTargets[i];
-        var vOv = {};
-        if (Array.isArray(st.excludes) && st.excludes.length) {
-          var expandedEx = expandExcludePairKeys(st.excludes, !!st.ignore_case);
-          var exKeys = Object.keys(expandedEx);
-          for (var ei = 0; ei < exKeys.length; ei++) {
-            vOv[exKeys[ei]] = { muted: true, count: 0 };
-          }
-        }
+        var vOv = reconstructVariantOverrides(st, i, rawSpecTargets, srcTargets.length);
         targetsState.push({
           label: st.label || ("t" + (i + 1)),
           prefixes: (st.prefixes || []).join(", "),
@@ -6456,7 +6750,7 @@
     if (specTargets) {
       var repBtn = el("button", "pill-btn sm");
       repBtn.type = "button";
-      repBtn.disabled = !!j.live || busy;
+      repBtn.disabled = !!j.live || !!(currentView && currentView.active);
       repBtn.appendChild(svgIcon("ic-refresh", "ic ic-xs"));
       repBtn.appendChild(el("span", "", tr("btn_repeat")));
       repBtn.addEventListener("click", function () { loadJobIntoSearch(j); });
@@ -6552,7 +6846,7 @@
         }
 
         // Unified Variants Inspector in History (sleek target filter chips including "All" + Variant 3 2-col grid)
-        var histGroups = buildLiveTargetGroups({ spec: spec }, j.status || null);
+        var histGroups = buildLiveTargetGroups({ spec: spec }, j.status || null, recentHits);
         var selT = specTargets[0];
         if (specTargets.length > 1) {
           var tPickRow = el("div", "inspector-target-chips");
@@ -6600,7 +6894,7 @@
             }
           };
           var histAllHits = 0;
-          var histAllCount = 0;
+          var histAllCountStr = "0";
           var histAllUnlim = false;
           var histHasAnyCnt = false;
           for (var hc = 0; hc < histGroups.length; hc++) {
@@ -6608,8 +6902,8 @@
             if (!hcg) continue;
             histHasAnyCnt = true;
             histAllHits += (hcg.hits || 0);
-            var htc = parseTargetCount(hcg.countStr);
-            if (htc > 0) histAllCount += htc;
+            var htcStr = normalizeTargetCountStr(hcg.countStr);
+            if (htcStr) histAllCountStr = addDecStr(histAllCountStr, htcStr);
             else histAllUnlim = true;
           }
           var allBtn = el("button", "live-target-chip active");
@@ -6618,8 +6912,8 @@
           allBtn.setAttribute("aria-pressed", "true");
           allBtn.appendChild(el("span", "chip-lbl", tr("targets_all_chip")));
           var allHistCntStr = histHasAnyCnt
-            ? (histAllUnlim ? String(histAllHits) : (String(histAllHits) + "/" + String(histAllCount)))
-            : String(specTargets.length);
+            ? (histAllUnlim ? formatCountPair(histAllHits, "") : formatCountPair(histAllHits, histAllCountStr))
+            : formatIntString(String(specTargets.length));
           allBtn.appendChild(el("span", "chip-cnt tabular", allHistCntStr));
           allBtn.addEventListener("click", function () {
             chosenIdx = -1;
@@ -6639,9 +6933,8 @@
               pb.setAttribute("data-hist-tidx", String(tIdx));
               pb.setAttribute("aria-pressed", "false");
               pb.appendChild(el("span", "chip-lbl", lblT));
-              if (hgT && hgT.countStr) {
-                var tcH = parseTargetCount(hgT.countStr);
-                pb.appendChild(el("span", "chip-cnt tabular", tcH > 0 ? (String(hgT.hits || 0) + "/" + String(tcH)) : String(hgT.hits || 0)));
+              if (hgT && (hgT.countStr || (hgT.hits || 0) > 0)) {
+                pb.appendChild(el("span", "chip-cnt tabular", formatCountPair(hgT.hits || 0, hgT.countStr)));
               }
               pb.addEventListener("click", function () {
                 chosenIdx = tIdx;
@@ -7183,6 +7476,7 @@
           cmdRow.appendChild(el("code", "env-cmd-code", cmdText));
           var cBtn = el("button", "pill-btn sm", tr("env_copy_cmd"));
           cBtn.type = "button";
+          cBtn.setAttribute("data-i18n", "env_copy_cmd");
           (function (txt, b) {
             b.addEventListener("click", function () { copyText(txt, b); });
           })(cmdText, cBtn);
@@ -7425,7 +7719,35 @@
   function scheduleSettingsSave() {
     if (!currentSettings) return;
     if (settingsSaveTimer) clearTimeout(settingsSaveTimer);
-    settingsSaveTimer = setTimeout(function () { saveSettings(); }, 250);
+    settingsSaveTimer = setTimeout(function () {
+      settingsSaveTimer = null;
+      saveSettings();
+    }, 250);
+  }
+
+  function restoreSettingsControlsUI(s) {
+    if (!s) return;
+    var animLevel = (s.animation_level === "fast" || s.animation_level === "off") ? s.animation_level : "full";
+    applyAnimationLevel(animLevel);
+    if ($("sAnim")) { $("sAnim").value = animLevel; syncSegControls("sAnim"); }
+    var themePref = normalizeThemePref(s.theme);
+    applyTheme(themePref);
+    if ($("sTheme")) { $("sTheme").value = themePref; syncSegControls("sTheme"); }
+    if ($("sLang")) $("sLang").value = normalizeUILang(s.lang || currentLang);
+    if ($("sMode")) { $("sMode").value = s.default_mode || "tg-wallet"; syncSegControls("sMode"); }
+    if ($("sForm")) { $("sForm").value = s.default_form || "uq"; syncSegControls("sForm"); }
+    if ($("sPower")) $("sPower").value = String(s.default_power || 65);
+    var tVal = s.default_cpu_threads || s.default_threads || 0;
+    if ($("sThreads")) { $("sThreads").value = String(tVal); syncZeroChip("sThreads"); }
+    if ($("sDevice")) $("sDevice").value = String(s.default_device || 0);
+    defaultDeviceKeys = Array.isArray(s.default_devices) ? s.default_devices.slice() : [];
+    if ($("sBackend")) { $("sBackend").value = s.default_backend || "auto"; syncSegControls("sBackend"); }
+    if ($("sPriority")) { $("sPriority").value = s.default_priority || "normal"; syncSegControls("sPriority"); }
+    if ($("sNotifications")) $("sNotifications").checked = !!s.notifications_enabled;
+    if ($("sTray")) $("sTray").checked = !!s.tray_enabled;
+    var vol = (typeof s.sound_volume === "number" && s.sound_volume >= 0 && s.sound_volume <= 100) ? s.sound_volume : 65;
+    syncSoundControlsUI(!!s.sound_enabled, vol);
+    renderAllDevicePickers();
   }
 
   async function loadSettings() {
@@ -7511,58 +7833,64 @@
       clearTimeout(settingsSaveTimer);
       settingsSaveTimer = null;
     }
-    var seq = ++settingsSeq;
-    var rawPower = parseInt($("sPower").value, 10);
-    var powerVal = isNaN(rawPower) ? 65 : Math.max(1, Math.min(100, rawPower));
-    var rawThreads = parseInt($("sThreads").value, 10);
-    var threadsVal = isNaN(rawThreads) ? 0 : Math.max(0, Math.min(1024, rawThreads));
-    var volVal = currentSoundVolume();
-    var animVal = $("sAnim") ? $("sAnim").value : "full";
-    var themeVal = normalizeThemePref($("sTheme") ? $("sTheme").value : currentThemePref);
-    var sBackendVal = $("sBackend") ? $("sBackend").value : "auto";
-    var sFlags = selectionDeviceFlags(resolveDeviceIndicesFromKeys(defaultDeviceKeys, "sDevice"), sBackendVal);
-    var payload = {
-      v: 1,
-      lang: $("sLang").value,
-      theme: themeVal,
-      default_mode: $("sMode").value,
-      default_form: $("sForm").value,
-      default_net: "mainnet",
-      default_power: powerVal,
-      default_threads: sFlags.cpuOnly ? threadsVal : 0,
-      default_device: parseInt($("sDevice").value, 10) || 0,
-      default_devices: defaultDeviceKeys.slice(),
-      default_cpu_threads: threadsVal,
-      default_backend: sBackendVal,
-      default_priority: ($("sPriority") && $("sPriority").value) || "normal",
-      default_verify: true,
-      notifications_enabled: !!$("sNotifications").checked,
-      sound_enabled: !!$("sSound").checked,
-      sound_volume: volVal,
-      animation_level: animVal,
-      tray_enabled: !!$("sTray").checked
-    };
+    settingsDirty = true;
+    if (settingsInFlight) return;
+    settingsInFlight = true;
     try {
-      var saved = await api("PUT", "/api/v1/settings", payload);
-      if (seq !== settingsSeq) return;
-      currentSettings = saved;
-      applyTheme(saved.theme);
-      applyAnimationLevel(saved.animation_level);
-      syncSoundControlsUI(!!saved.sound_enabled, saved.sound_volume);
-      // NEVER call loadLang unless language actually changed!
-      if (saved.lang && saved.lang !== currentLang) {
-        await loadLang(saved.lang);
+      while (settingsDirty) {
+        settingsDirty = false;
+        var rawPower = parseInt($("sPower").value, 10);
+        var powerVal = isNaN(rawPower) ? 65 : Math.max(1, Math.min(100, rawPower));
+        var rawThreads = parseInt($("sThreads").value, 10);
+        var threadsVal = isNaN(rawThreads) ? 0 : Math.max(0, Math.min(1024, rawThreads));
+        var volVal = currentSoundVolume();
+        var animVal = $("sAnim") ? $("sAnim").value : "full";
+        var themeVal = normalizeThemePref($("sTheme") ? $("sTheme").value : currentThemePref);
+        var sBackendVal = $("sBackend") ? $("sBackend").value : "auto";
+        var sFlags = selectionDeviceFlags(resolveDeviceIndicesFromKeys(defaultDeviceKeys, "sDevice"), sBackendVal);
+        var payload = {
+          v: 1,
+          lang: $("sLang").value,
+          theme: themeVal,
+          default_mode: $("sMode").value,
+          default_form: $("sForm").value,
+          default_net: "mainnet",
+          default_power: powerVal,
+          default_threads: sFlags.cpuOnly ? threadsVal : 0,
+          default_device: parseInt($("sDevice").value, 10) || 0,
+          default_devices: defaultDeviceKeys.slice(),
+          default_cpu_threads: threadsVal,
+          default_backend: sBackendVal,
+          default_priority: ($("sPriority") && $("sPriority").value) || "normal",
+          default_verify: true,
+          notifications_enabled: !!$("sNotifications").checked,
+          sound_enabled: !!$("sSound").checked,
+          sound_volume: volVal,
+          animation_level: animVal,
+          tray_enabled: !!$("sTray").checked
+        };
+        var saved = await api("PUT", "/api/v1/settings", payload);
+        currentSettings = saved;
+        // Never overwrite active DOM controls (e.g. an ongoing slider drag) while newer edits are pending.
+        if (!settingsDirty && !settingsSaveTimer) {
+          applyTheme(saved.theme);
+          applyAnimationLevel(saved.animation_level);
+          syncSoundControlsUI(!!saved.sound_enabled, saved.sound_volume);
+          if (saved.lang && saved.lang !== currentLang) {
+            await loadLang(saved.lang);
+          }
+        }
       }
     } catch (e) {
-      if (seq !== settingsSeq) return;
-      if ($("sLang")) $("sLang").value = currentLang;
-      if ($("sTheme") && currentSettings) {
-        var prevTheme = normalizeThemePref(currentSettings.theme);
-        $("sTheme").value = prevTheme;
-        syncSegControls("sTheme");
-        applyTheme(prevTheme);
+      settingsDirty = false;
+      if (settingsSaveTimer) {
+        clearTimeout(settingsSaveTimer);
+        settingsSaveTimer = null;
       }
+      restoreSettingsControlsUI(currentSettings);
       showError(e.message);
+    } finally {
+      settingsInFlight = false;
     }
   }
 
@@ -7666,10 +7994,9 @@
         }
         if (cur < 0) return;
         ev.preventDefault();
-        var isRtlNav = document.documentElement.dir === "rtl";
         var next = cur;
-        if (ev.key === "ArrowRight") next = (cur + (isRtlNav ? -1 : 1) + tabs.length) % tabs.length;
-        else if (ev.key === "ArrowLeft") next = (cur + (isRtlNav ? 1 : -1) + tabs.length) % tabs.length;
+        if (ev.key === "ArrowRight") next = (cur + 1) % tabs.length;
+        else if (ev.key === "ArrowLeft") next = (cur - 1 + tabs.length) % tabs.length;
         else if (ev.key === "Home") next = 0;
         else if (ev.key === "End") next = tabs.length - 1;
         var nextTab = tabs[next];
@@ -8031,8 +8358,12 @@
         livePowerTimer = setTimeout(function () {
           livePowerTimer = null;
           if (!(currentView && currentView.active && !currentView.read_only)) return;
-          api("POST", "/api/v1/search/power", { power: newPow }).catch(function (e) {
+          livePowerInFlight = true;
+          api("POST", "/api/v1/search/power", { power: newPow }).then(function () {
+            if (pSeq === livePowerSeq) livePowerInFlight = false;
+          }).catch(function (e) {
             if (pSeq !== livePowerSeq) return;
+            livePowerInFlight = false;
             showError(e.message);
             var confirmed = (currentView && currentView.status && currentView.status.power >= 1 && currentView.status.power <= 100)
               ? currentView.status.power
@@ -8086,23 +8417,20 @@
           if (livePowerTimer) { clearTimeout(livePowerTimer); livePowerTimer = null; }
           var vStop = await api("POST", "/api/v1/search/stop");
           renderView(vStop);
-          setTimeout(function () { refreshLogs(""); }, 800);
+          setTimeout(function () { if (activeTab === "logs") refreshLogs(""); }, 800);
         } else {
           suppressFirstResumeHit = false;
           lastShownErrorKey = "";
           var vStart = await api("POST", "/api/v1/search/start", buildSpec());
           resetLiveUIState();
           renderView(vStart);
-          setTimeout(function () { refreshLogs(""); }, 800);
+          setTimeout(function () { if (activeTab === "logs") refreshLogs(""); }, 800);
         }
       } catch (e) {
         showError(e.message);
       } finally {
         powerToggleBusy = false;
-        var stNow = currentView && currentView.status ? currentView.status : null;
-        var stateNow = (currentView && currentView.overlay_state) || (stNow && stNow.state) || (currentView && currentView.phase) || "idle";
-        var isRoNow = !!(currentView && currentView.active && currentView.read_only);
-        $("btnPowerToggle").disabled = isRoNow || stateNow === "stopping";
+        syncPowerToggleDisabled();
       }
     });
 
@@ -8137,6 +8465,18 @@
 
     // Logs controls
     $("btnCloseTermPop").addEventListener("click", function () { closeTermPopover(true); });
+    if ($("termPopover")) {
+      $("termPopover").addEventListener("focusout", function () {
+        requestAnimationFrame(function () {
+          var tp = $("termPopover");
+          if (tp && tp.classList.contains("is-open") &&
+              !tp.contains(document.activeElement) &&
+              document.activeElement !== activeTermBtn) {
+            closeTermPopover(false);
+          }
+        });
+      });
+    }
     document.addEventListener("scroll", function () {
       var tp = $("termPopover");
       if (tp && tp.classList.contains("is-open")) closeTermPopover(false);
@@ -8256,13 +8596,23 @@
       if (heroBlobCtrl && heroBlobCtrl.syncVisibility) heroBlobCtrl.syncVisibility();
     });
     window.addEventListener("focus", function () { document.title = baseTitle; });
-    window.addEventListener("pagehide", function () {
+    window.addEventListener("pagehide", function (ev) {
       closeRevealModal();
+      if (heroBlobCtrl) {
+        if (ev && ev.persisted && heroBlobCtrl.syncVisibility) heroBlobCtrl.syncVisibility();
+        else if (heroBlobCtrl.destroy) heroBlobCtrl.destroy();
+      }
       if (sseRetryTimer) { clearTimeout(sseRetryTimer); sseRetryTimer = null; }
       stopPolling();
       if (activeEventSource) {
         try { activeEventSource.close(); } catch (e) {}
         activeEventSource = null;
+      }
+    });
+    window.addEventListener("pageshow", function (ev) {
+      if (ev && ev.persisted) {
+        if (heroBlobCtrl && heroBlobCtrl.syncVisibility) heroBlobCtrl.syncVisibility();
+        startStream();
       }
     });
     window.addEventListener("beforeunload", function () {
@@ -8322,7 +8672,7 @@
     var drops = [];
     for (var di = 0; di < 4; di++) drops.push({ x: 0, y: 0, vx: 0, vy: 0, r: 0, targetR: 0, life: 0 });
     var dropCursor = 0, spawnCooldown = 0;
-    var rafId = 0, lastTs = performance.now();
+    var rafId = 0, lastTs = performance.now(), lastRenderTs = 0;
 
     btnPower.addEventListener("pointerenter", function (e) {
       var r = btnPower.getBoundingClientRect();
@@ -8348,22 +8698,37 @@
         d.r = 0.055; d.targetR = 0.13; d.life = 1;
       }
     });
-    window.addEventListener("pointerup", function () { press = 0; });
+    function releasePointer() { press = 0; }
+    function cancelPointer() { press = 0; inside = false; }
+    window.addEventListener("pointerup", releasePointer);
+    window.addEventListener("pointercancel", cancelPointer);
 
     function tick(now) {
       rafId = 0;
       var anim = document.documentElement.getAttribute("data-anim");
-      if (anim === "off" || document.hidden || activeTab !== "constructor") return;
+      if (anim === "off" || document.hidden || activeTab !== "constructor" || modalStack.length > 0) return;
       if (btnPower.disabled) { inside = false; press = 0; }
 
-      var rawDt = Math.min((now - lastTs) / 1000, 0.04);
+      var stAttr = document.documentElement.getAttribute("data-state");
+      var targetLive = (stAttr === "running" || stAttr === "stopping") ? 1 : 0;
+      var hasActiveDrops = false;
+      for (var hd = 0; hd < drops.length; hd++) {
+        if (drops[hd].life > 0.001 || drops[hd].r > 0.002) { hasActiveDrops = true; break; }
+      }
+      var interactive = inside || press > 0 || hover > 0.01 || pullStr > 0.01 || Math.abs(targetLive - liveT) > 0.01 || hasActiveDrops;
+      var minFrameMs = interactive ? 14 : 30;
+      if (lastRenderTs > 0 && (now - lastRenderTs) < minFrameMs) {
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+      lastRenderTs = now;
+
+      var rawDt = Math.min((now - lastTs) / 1000, 0.05);
       lastTs = now;
 
       // Ambient breathing & aura tempo stay calm (1.0x) in both Full and Fast;
       // Fast accelerates only interactive settling (color morph, hover, droplet snap-back).
       var respMul = anim === "fast" ? 1.85 : 1.0;
-      var stAttr = document.documentElement.getAttribute("data-state");
-      var targetLive = (stAttr === "running" || stAttr === "stopping") ? 1 : 0;
 
       t += rawDt * (0.72 + 0.50 * liveT);
       liveT += (targetLive - liveT) * Math.min(1, rawDt * 6.0 * respMul);
@@ -8543,9 +8908,10 @@
     }
 
     function start() {
-      if (!rafId && !document.hidden && activeTab === "constructor" &&
+      if (!rafId && !document.hidden && activeTab === "constructor" && modalStack.length === 0 &&
           document.documentElement.getAttribute("data-anim") !== "off") {
         lastTs = performance.now();
+        lastRenderTs = 0;
         rafId = requestAnimationFrame(tick);
       }
     }
@@ -8566,13 +8932,18 @@
         }
       },
       syncVisibility: function () {
-        if (document.hidden || activeTab !== "constructor") {
+        if (document.hidden || activeTab !== "constructor" || modalStack.length > 0) {
           if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
           inside = false;
           press = 0;
         } else {
           start();
         }
+      },
+      destroy: function () {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        window.removeEventListener("pointerup", releasePointer);
+        window.removeEventListener("pointercancel", cancelPointer);
       }
     };
   }

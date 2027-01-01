@@ -21,12 +21,21 @@
   }
   root.setAttribute("data-theme", effectiveTheme);
   var anim = "full";
+  var hasSavedAnim = false;
   try {
     var saved = window.localStorage.getItem("gv_anim");
     if (saved === "full" || saved === "fast" || saved === "off") {
       anim = saved;
+      hasSavedAnim = true;
     }
   } catch (e) {}
+  if (!hasSavedAnim) {
+    try {
+      if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        anim = "off";
+      }
+    } catch (e) {}
+  }
   root.setAttribute("data-anim", anim);
   var allowedLangs = {
     "en": "ltr",
