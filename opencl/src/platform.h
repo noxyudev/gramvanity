@@ -16,6 +16,7 @@
 #include <signal.h> // sig_atomic_t
 #include <stddef.h> // size_t
 #include <stdint.h> // uint8_t, uint64_t
+#include <stdio.h>  // FILE
 
 #include "lockdbg.h"
 
@@ -95,6 +96,23 @@ void mkdir_p(const char *dir);
 // RU: Создаёт новый файл с правами только для владельца и пишет в него текст (сырой I/O без буферов
 // RU: stdio, поэтому безопасно из обработчика консоли Windows).
 int write_new_secret(const char *path, const uint8_t *data, size_t len);
+// EN: Opens a file for writing secrets (e.g. --dump) with owner-only permissions from creation,
+// EN: non-inheritable handle/O_CLOEXEC and O_NOFOLLOW on POSIX.
+// RU: Открывает файл для записи секретов (например --dump) с правами только для владельца с
+// RU: момента создания, без наследования дескриптора/O_CLOEXEC и с O_NOFOLLOW на POSIX.
+FILE *fopen_new_secret(const char *path);
+// EN: Returns 1 if path resolves to a safe local filesystem path (not UNC/network/non-ASCII on
+// EN: Windows, ASCII on POSIX); 0 otherwise.
+// RU: Возвращает 1, если path разрешается в безопасный локальный путь ФС (не UNC/сетевой/не-ASCII
+// RU: на Windows, ASCII на POSIX); иначе 0.
+int platform_path_is_local(const char *path);
+// EN: Reads a regular file up to max_bytes without blocking on FIFOs/devices and with
+// EN: non-inheritable handle / O_CLOEXEC. Returns 0 on success, -1 on open error, -2 if not a
+// EN: regular file or larger than max_bytes, -3 on read/allocation error.
+// RU: Читает обычный файл размером до max_bytes без блокировки на FIFO/устройствах и с
+// RU: ненаследуемым дескриптором / O_CLOEXEC. Возвращает 0 при успехе, -1 при ошибке открытия,
+// RU: -2 если файл не обычный или больше max_bytes, -3 при ошибке чтения/памяти.
+int read_regular_file(const char *path, size_t max_bytes, uint8_t **out_data, size_t *out_len);
 // EN: Atomic write via a per-process temporary file: writes <path>.tmp.<pid>, then replaces <path>.
 // EN: durable=1 additionally flushes to disk (fflush level: _commit/fsync) before the replace, for
 // EN: checkpoints, hit and stop reports; durable=0 skips the flush for the frequent best-effort
@@ -116,8 +134,10 @@ int write_file_replace(const char *path, const uint8_t *data, size_t len, int du
 // RU: Ctrl+C посреди сохранения не оставили недописанный файл состояния.
 int write_file_atomic(const char *path, const uint8_t *data, size_t len);
 // EN: dir/name, made unique with a -2, -3 ... suffix if the file already exists.
+// EN: Returns 0 on success, -1 on truncation or exhaustion (never calls die()).
 // RU: dir/name, уникализируется суффиксом -2, -3 ... если файл уже существует.
-void unique_path(char *out, size_t n, const char *dir, const char *name);
+// RU: Возвращает 0 при успехе, -1 при усечении или исчерпании попыток (никогда не вызывает die()).
+int unique_path(char *out, size_t n, const char *dir, const char *name);
 int parse_u64(const char *s, uint64_t *out);
 int add_ovf_u64(uint64_t a, uint64_t b, uint64_t *r);
 

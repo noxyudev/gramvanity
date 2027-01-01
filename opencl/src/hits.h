@@ -58,6 +58,7 @@ void finish(const int *idx, int nw, const uint8_t priv[32], const uint8_t pub_gp
 // RU: Предвыделяет буфер stop-отчёта до регистрации обработчиков сигналов/консоли,
 // RU: чтобы win_ctrl_handler никогда не вызывал realloc() и die().
 void hits_preallocate_stop_buffer(void);
+void hits_preallocate_stop_buffer_for_snapshot(const TargetSnapshot *snap);
 
 void save_all_and_report_status(const char *reason, StatusState final_state,
                                 const char *status_reason, int in_handler);

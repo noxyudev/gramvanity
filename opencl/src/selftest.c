@@ -60,6 +60,36 @@ static void tcheck(int ok, const char *what) {
     if (!ok) fails++;
 }
 
+static void selftest_temp_dir(char *out, size_t cap) {
+    char base[3800] = "";
+#ifdef _WIN32
+    DWORD n = GetTempPathA((DWORD)sizeof base, base);
+    if (n == 0 || n >= sizeof base) base[0] = 0;
+#else
+    const char *env = getenv("TMPDIR");
+    if (!env || !env[0]) env = "/tmp";
+    snprintf(base, sizeof base, "%s", env);
+#endif
+    size_t blen = strlen(base);
+    for (size_t i = 0; i < blen; i++)
+        if (base[i] == '\\') base[i] = '/';
+    while (blen > 1 && base[blen - 1] == '/') base[--blen] = 0;
+    if (blen > 0 && gpulock_path_ascii(base)) {
+        int w = snprintf(out, cap, "%s%cgramvanity-selftest-%d", base, PATH_SEP, process_id());
+        if (w > 0 && (size_t)w < cap) return;
+    }
+    snprintf(out, cap, "%s%cresults%cjob-selftest-%d", root_dir, PATH_SEP, PATH_SEP, process_id());
+}
+
+static void selftest_rmdir_best_effort(const char *dir) {
+    if (!dir || !dir[0]) return;
+#ifdef _WIN32
+    (void)RemoveDirectoryA(dir);
+#else
+    (void)rmdir(dir);
+#endif
+}
+
 static int checkpoint_merge(const char *const *inputs, int n_inputs, const char *out_path,
                             struct Checkpoint *out, int *dropped, int *renamed,
                             char *err, size_t errn) {
@@ -1286,7 +1316,9 @@ static void det_unit_tests(void) {
     total_done = 123456;
     hits_found = 4;
     verified = 3;
-    snprintf(job_dir, sizeof job_dir, "%s%cresults%cjob-selftest", root_dir, PATH_SEP, PATH_SEP);
+    char selftest_dir[4096];
+    selftest_temp_dir(selftest_dir, sizeof selftest_dir);
+    snprintf(job_dir, sizeof job_dir, "%s", selftest_dir);
     char path[4096];
     mkdir_p(job_dir);
     snprintf(path, sizeof path, "%s%cselftest.checkpoint", job_dir, PATH_SEP);
@@ -1295,8 +1327,10 @@ static void det_unit_tests(void) {
     tcheck(checkpoint_save() == 0, "checkpoint: saved");
     struct Checkpoint in;
     char err[256];
-    tcheck(checkpoint_load(path, &in, err, sizeof err) == 0, "checkpoint: loaded");
-    int same = in.mode == TG && (in.flags & 1) && (in.flags & 2) && in.n_targets == 2 &&
+    int cp_ok = (checkpoint_load(path, &in, err, sizeof err) == 0);
+    tcheck(cp_ok, "checkpoint: loaded");
+    int same = cp_ok && in.mode == TG && (in.flags & 1) && (in.flags & 2) && in.n_targets == 2 &&
+               in.targets != NULL &&
                !strcmp(in.targets[0].name, "A") && !strcmp(in.targets[0].label, ta->label) &&
                in.targets[0].n_suffix == 1 &&
                !strcmp(in.targets[0].suffix[0], "[a-z_]OK") && (in.targets[0].flags & 2) &&
@@ -1341,7 +1375,10 @@ static void det_unit_tests(void) {
     size_t len = f ? fread(buf, 1, sizeof buf, f) : 0;
     if (f) fclose(f);
     f = fopen(path, "wb");
-    if (f) { fwrite(buf, 1, len - 10, f); fclose(f); }
+    if (f) {
+        if (len > 10) fwrite(buf, 1, len - 10, f);
+        fclose(f);
+    }
     tcheck(checkpoint_load(path, &in, err, sizeof err) == -1, "checkpoint: truncated file rejected");
     // EN: missing checksum line completely -> rejected by load, repairable by --checkpoint-fix
     // RU: полное отсутствие строки checksum -> отвергается при загрузке, чинится --checkpoint-fix
@@ -1555,12 +1592,14 @@ static void det_unit_tests(void) {
         hexs(k1, 32, keyhex1);
         hexs(k2, 32, keyhex2);
         char body[4096];
-        char pa[4096], pb[4096], pc[4096], pd[4096], pe[4096], outp[4096], out2[4096], out3[4096];
+        char pa[4096], pb[4096], pb2[4096], pc[4096], pd[4096], pe[4096], pf[4096], outp[4096], out2[4096], out3[4096];
         snprintf(pa, sizeof pa, "%s%cmerge-a.checkpoint", job_dir, PATH_SEP);
         snprintf(pb, sizeof pb, "%s%cmerge-b.checkpoint", job_dir, PATH_SEP);
+        snprintf(pb2, sizeof pb2, "%s%cmerge-b2.checkpoint", job_dir, PATH_SEP);
         snprintf(pc, sizeof pc, "%s%cmerge-c.checkpoint", job_dir, PATH_SEP);
         snprintf(pd, sizeof pd, "%s%cmerge-d.checkpoint", job_dir, PATH_SEP);
         snprintf(pe, sizeof pe, "%s%cmerge-e.checkpoint", job_dir, PATH_SEP);
+        snprintf(pf, sizeof pf, "%s%cmerge-f.checkpoint", job_dir, PATH_SEP);
         snprintf(outp, sizeof outp, "%s%cmerge-out.checkpoint", job_dir, PATH_SEP);
         snprintf(out2, sizeof out2, "%s%cmerge-out2.checkpoint", job_dir, PATH_SEP);
         snprintf(out3, sizeof out3, "%s%cmerge-out3.checkpoint", job_dir, PATH_SEP);
@@ -1606,9 +1645,10 @@ static void det_unit_tests(void) {
                                      "suffix_hits = 1\n",
                                      keyhex1);
         test_write_cp(pa, body, bl);
-        // EN: B: the same t2 (combines by max), the same t3 (combines), a second t2 with other
-        // EN: patterns (renamed) | RU: B: та же t2 (склеится по максимуму), тот же t3 (склеится),
-        // EN: вторая t2 с другими шаблонами (получит новое имя)
+        // EN: B: the same t2 (combines by max) and the same t3 (combines); B2: another t2 with
+        // EN: different patterns (renamed on cross-file merge)
+        // RU: B: та же t2 (склеится по максимуму) и тот же t3 (склеится); B2: другая t2 с иными
+        // RU: шаблонами (получит новое имя при межфайловом слиянии)
         bl = (size_t)snprintf(body, sizeof body,
                               "format = gramvanity-checkpoint\n"
                               "version = 1\n"
@@ -1620,13 +1660,21 @@ static void det_unit_tests(void) {
                               "count = 3\n"
                               "suffix = BBB\n"
                               "[target]\n"
-                              "name = t2\n"
-                              "suffix = CCC\n"
-                              "[target]\n"
                               "name = t3\n"
                               "prefix = MOON\n",
                               keyhex2);
         test_write_cp(pb, body, bl);
+        bl = (size_t)snprintf(body, sizeof body,
+                              "format = gramvanity-checkpoint\n"
+                              "version = 1\n"
+                              "mode = bip39-12\n"
+                              "next = 10\n"
+                              "key = %s\n"
+                              "[target]\n"
+                              "name = t2\n"
+                              "suffix = CCC\n",
+                              keyhex2);
+        test_write_cp(pb2, body, bl);
         // EN: C: a mode mismatch must fail the merge | RU: C: несовпадение режима ломает слияние
         bl = (size_t)snprintf(body, sizeof body,
                               "format = gramvanity-checkpoint\n"
@@ -1655,40 +1703,42 @@ static void det_unit_tests(void) {
                               keyhex2);
         test_write_cp(pd, body, bl);
 
-        struct Checkpoint mo;
+        struct Checkpoint mo = {0};
         int dropped = 0, renamed = 0;
-        const char *ins2[2] = {pa, pb};
-        tcheck(checkpoint_merge(ins2, 2, outp, &mo, &dropped, &renamed, err, sizeof err) == 0,
-               "checkpoint-merge: two checkpoints merged");
+        const char *ins3[3] = {pa, pb, pb2};
+        tcheck(checkpoint_merge(ins3, 3, outp, &mo, &dropped, &renamed, err, sizeof err) == 0,
+               "checkpoint-merge: checkpoints merged");
         tcheck(mo.n_targets == 4 && dropped == 2 && renamed == 1,
                "checkpoint-merge: done dropped, duplicate combined, collision renamed");
         checkpoint_free(&mo);
-        struct Checkpoint rl;
-        tcheck(checkpoint_load(outp, &rl, err, sizeof err) == 0 && rl.n_targets == 4 && rl.mode == BIP12,
-               "checkpoint-merge: output reloads with a valid checksum");
-        tcheck(!strcmp(rl.targets[0].name, "t2") && (rl.targets[0].flags & 2) &&
-               rl.targets[0].count == 5 && rl.targets[0].hits == 2 &&
-               rl.targets[0].n_suffix == 1 && !strcmp(rl.targets[0].suffix[0], "BBB") &&
-               rl.targets[0].suf_hits && rl.targets[0].suf_hits[0] == 2,
-               "checkpoint-merge: the same target combines by max (unlimited would win)");
-        tcheck(!strcmp(rl.targets[1].name, "t3") && !(rl.targets[1].flags & 2) &&
-               rl.targets[1].n_prefix == 1 && !strcmp(rl.targets[1].prefix[0], "MOON"),
-               "checkpoint-merge: an unlimited target is kept");
-        tcheck(!strcmp(rl.targets[2].name, "t4") && (rl.targets[2].flags & 8) &&
-               rl.targets[2].count == 2 && rl.targets[2].n_suffix == 2 &&
-               rl.targets[2].suf_hits[0] == 2 && rl.targets[2].suf_hits[1] == 1,
-               "checkpoint-merge: a partial --all-patterns target keeps its per-pattern hits");
-        tcheck(!strcmp(rl.targets[3].name, "t2-2") && rl.targets[3].n_suffix == 1 &&
-               !strcmp(rl.targets[3].suffix[0], "CCC"),
-               "checkpoint-merge: a reused name with other patterns is renamed");
-        tcheck(rl.start == 0 && rl.next == 0 && rl.s1_next == 0 && rl.end == 0 && rl.done == 0 &&
-               rl.unique_hits == 0 && rl.verified == 0,
-               "checkpoint-merge: position and job counters restart from zero");
-        tcheck(memcmp(rl.key, k1, 32) != 0 && memcmp(rl.key, k2, 32) != 0,
-               "checkpoint-merge: the output gets a fresh search key");
-        int clean = rl.job_dir[0] == 0;
-        for (uint32_t k = 0; k < rl.n_targets; k++) clean = clean && rl.targets[k].out[0] == 0;
-        tcheck(clean, "checkpoint-merge: job_dir and per-target out lines are omitted");
+        struct Checkpoint rl = {0};
+        int rl_ok = (checkpoint_load(outp, &rl, err, sizeof err) == 0 && rl.n_targets == 4 && rl.targets != NULL && rl.mode == BIP12);
+        tcheck(rl_ok, "checkpoint-merge: output reloads with a valid checksum");
+        if (rl_ok) {
+            tcheck(!strcmp(rl.targets[0].name, "t2") && (rl.targets[0].flags & 2) &&
+                   rl.targets[0].count == 5 && rl.targets[0].hits == 2 &&
+                   rl.targets[0].n_suffix == 1 && !strcmp(rl.targets[0].suffix[0], "BBB") &&
+                   rl.targets[0].suf_hits && rl.targets[0].suf_hits[0] == 2,
+                   "checkpoint-merge: the same target combines by max (unlimited would win)");
+            tcheck(!strcmp(rl.targets[1].name, "t3") && !(rl.targets[1].flags & 2) &&
+                   rl.targets[1].n_prefix == 1 && !strcmp(rl.targets[1].prefix[0], "MOON"),
+                   "checkpoint-merge: an unlimited target is kept");
+            tcheck(!strcmp(rl.targets[2].name, "t4") && (rl.targets[2].flags & 8) &&
+                   rl.targets[2].count == 2 && rl.targets[2].n_suffix == 2 &&
+                   rl.targets[2].suf_hits && rl.targets[2].suf_hits[0] == 2 && rl.targets[2].suf_hits[1] == 1,
+                   "checkpoint-merge: a partial --all-patterns target keeps its per-pattern hits");
+            tcheck(!strcmp(rl.targets[3].name, "t2-2") && rl.targets[3].n_suffix == 1 &&
+                   !strcmp(rl.targets[3].suffix[0], "CCC"),
+                   "checkpoint-merge: a reused name with other patterns is renamed");
+            tcheck(rl.start == 0 && rl.next == 0 && rl.s1_next == 0 && rl.end == 0 && rl.done == 0 &&
+                   rl.unique_hits == 0 && rl.verified == 0,
+                   "checkpoint-merge: position and job counters restart from zero");
+            tcheck(memcmp(rl.key, k1, 32) != 0 && memcmp(rl.key, k2, 32) != 0,
+                   "checkpoint-merge: the output gets a fresh search key");
+            int clean = rl.job_dir[0] == 0;
+            for (uint32_t k = 0; k < rl.n_targets; k++) clean = clean && rl.targets[k].out[0] == 0;
+            tcheck(clean, "checkpoint-merge: job_dir and per-target out lines are omitted");
+        }
         checkpoint_free(&rl);
         const char *badmode[2] = {pa, pc};
         tcheck(checkpoint_merge(badmode, 2, out2, &mo, &dropped, &renamed, err, sizeof err) == -1,
@@ -1701,7 +1751,7 @@ static void det_unit_tests(void) {
                "checkpoint-merge: an all-done input is refused");
         const char *single[1] = {pb};
         tcheck(checkpoint_merge(single, 1, out2, &mo, &dropped, &renamed, err, sizeof err) == 0 &&
-               mo.n_targets == 3 && !strcmp(mo.targets[2].name, "t3"),
+               mo.n_targets == 2 && mo.targets != NULL && !strcmp(mo.targets[1].name, "t3"),
                "checkpoint-merge: a single input merges too");
         checkpoint_free(&mo);
         // EN: regression: a name of 62+ characters used to make the -2, -3... renaming truncate the
@@ -1721,30 +1771,40 @@ static void det_unit_tests(void) {
                               "key = %s\n"
                               "[target]\n"
                               "name = %s\n"
-                              "suffix = QQQ\n"
+                              "suffix = QQQ\n",
+                              keyhex1, longname);
+        test_write_cp(pe, body, bl);
+        bl = (size_t)snprintf(body, sizeof body,
+                              "format = gramvanity-checkpoint\n"
+                              "version = 1\n"
+                              "mode = bip39-12\n"
+                              "next = 5\n"
+                              "key = %s\n"
                               "[target]\n"
                               "name = %s\n"
                               "suffix = RRR\n",
-                              keyhex1, longname, longname);
-        test_write_cp(pe, body, bl);
+                              keyhex2, longname);
+        test_write_cp(pf, body, bl);
         char expect[MAX_TARGET_NAME];
         memset(expect, 'a', MAX_TARGET_NAME - 12);
         snprintf(expect + MAX_TARGET_NAME - 12, sizeof expect - (MAX_TARGET_NAME - 12), "-2");
-        const char *longone[1] = {pe};
-        tcheck(checkpoint_merge(longone, 1, out3, &mo, &dropped, &renamed, err, sizeof err) == 0 &&
+        const char *longpair[2] = {pe, pf};
+        tcheck(checkpoint_merge(longpair, 2, out3, &mo, &dropped, &renamed, err, sizeof err) == 0 &&
                mo.n_targets == 2 && renamed == 1,
                "checkpoint-merge: a 63-character name is renamed without looping");
         checkpoint_free(&mo);
-        tcheck(checkpoint_load(out3, &rl, err, sizeof err) == 0 && rl.n_targets == 2 &&
+        tcheck(checkpoint_load(out3, &rl, err, sizeof err) == 0 && rl.n_targets == 2 && rl.targets != NULL &&
                !strcmp(rl.targets[0].name, longname) && !strcmp(rl.targets[1].name, expect) &&
-               !strcmp(rl.targets[1].suffix[0], "RRR"),
+               rl.targets[1].n_suffix == 1 && !strcmp(rl.targets[1].suffix[0], "RRR"),
                "checkpoint-merge: the long name is renamed by truncating the base");
         checkpoint_free(&rl);
         remove(pa);
         remove(pb);
+        remove(pb2);
         remove(pc);
         remove(pd);
         remove(pe);
+        remove(pf);
         remove(outp);
         remove(out2);
         remove(out3);
@@ -5054,9 +5114,9 @@ int selftest_det(void) {
                "priority: setting normal process priority succeeds");
 
         // 2. Extended control_poll_ex: priority and reload commands
-        char cdir[4096], cfile[4096], tfile[4096], ckfile[4096];
-        snprintf(cdir, sizeof cdir, "%s%cresults%cjob-selftest%cp3-test-%d",
-                 root_dir, PATH_SEP, PATH_SEP, PATH_SEP, process_id());
+        char p3_base[4096], cdir[4096], cfile[4096], tfile[4096], ckfile[4096];
+        selftest_temp_dir(p3_base, sizeof p3_base);
+        snprintf(cdir, sizeof cdir, "%s%cp3-test-%d", p3_base, PATH_SEP, process_id());
         mkdir_p(cdir);
         snprintf(cfile, sizeof cfile, "%s%ccontrol.txt", cdir, PATH_SEP);
         snprintf(tfile, sizeof tfile, "%s%clive_targets.txt", cdir, PATH_SEP);
@@ -5384,12 +5444,144 @@ int selftest_det(void) {
                        "exclude: deduplicates identical excludes and ignores out-of-domain exclude in probability");
                 target_snap_release(es_ood);
             }
+
+            // 6. Wave 1 security & parser regression tests (B-H1, B-H2, B-H3, B-M1, B-M2, B-M6, B-L3)
+            {
+                // B-M1: overlapping --exclude must NOT falsely reject valid remaining addresses
+                const char *ov_ok_txt =
+                    "format = gramvanity-targets\nversion = 1\n[target]\n"
+                    "prefix = A\nsuffix = [a-d]\nmatch = and\nexclude = A:[a-b],A:[a-c]\n";
+                TargetSnapshot *ov_ok = NULL;
+                tcheck(targets_parse_live_text(ov_ok_txt, strlen(ov_ok_txt), cdir, &ov_ok, rerr, sizeof rerr) == 0 &&
+                       ov_ok != NULL,
+                       "exclude: overlapping excludes leaving A...d are accepted (no false zero)");
+                if (ov_ok) {
+                    double p_ov = target_probability_ex(&ov_ok->targets[0], 0);
+                    double p_want_ov = (1.0 / 4.0) * (1.0 / 64.0);
+                    tcheck(fabs(p_ov - p_want_ov) < 1e-12,
+                           "exclude: overlapping excludes compute exact remaining probability 1/256");
+                    target_snap_release(ov_ok);
+                }
+                // Full coverage via overlapping excludes MUST still be rejected
+                const char *ov_full_txt =
+                    "format = gramvanity-targets\nversion = 1\n[target]\n"
+                    "prefix = A\nsuffix = [a-d]\nmatch = and\nexclude = A:[a-c],A:[b-d]\n";
+                TargetSnapshot *ov_full = NULL;
+                tcheck(targets_parse_live_text(ov_full_txt, strlen(ov_full_txt), cdir, &ov_full, rerr, sizeof rerr) != 0 &&
+                       ov_full == NULL,
+                       "exclude: overlapping excludes covering entire target are rejected");
+
+                // B-M2: mixed-slash UNC and embedded NUL byte in live targets
+                const char *bad_unc1 =
+                    "format = gramvanity-targets\nversion = 1\n[target]\nsuffix = gram\nout = /\\server\\share\n";
+                const char *bad_unc2 =
+                    "format = gramvanity-targets\nversion = 1\n[target]\nsuffix = gram\nout = \\/server/share\n";
+                const char bad_nul[] = "format = gramvanity-targets\nversion = 1\n[target]\nsuffix = \0gram\n";
+                TargetSnapshot *bu1 = NULL, *bu2 = NULL, *bnul = NULL;
+                tcheck(targets_parse_live_text(bad_unc1, strlen(bad_unc1), cdir, &bu1, rerr, sizeof rerr) != 0 && !bu1,
+                       "live_targets: rejects mixed-slash UNC /\\server\\share");
+                tcheck(targets_parse_live_text(bad_unc2, strlen(bad_unc2), cdir, &bu2, rerr, sizeof rerr) != 0 && !bu2,
+                       "live_targets: rejects mixed-slash UNC \\/server/share");
+                tcheck(targets_parse_live_text(bad_nul, sizeof(bad_nul) - 1, cdir, &bnul, rerr, sizeof rerr) != 0 && !bnul,
+                       "live_targets: rejects embedded NUL byte");
+
+                // B-H1 & B-M2 & B-M6: checkpoint unsafe target name, \x00 escape, > INT_MAX hits, directory
+                char badcp[4096], cpbody[2048];
+                snprintf(badcp, sizeof badcp, "%s%cbad-sec.checkpoint", cdir, PATH_SEP);
+                struct Checkpoint badin = {0};
+                const char *bad_names[] = {"../escape", "a/b", "a\\b", "a+b", "\xD0\x9F\xD0\xB0\xD1\x88\xD0\xB0"};
+                int all_names_rejected = 1;
+                for (size_t ni = 0; ni < sizeof bad_names / sizeof bad_names[0]; ni++) {
+                    size_t bl = (size_t)snprintf(cpbody, sizeof cpbody,
+                        "format = gramvanity-checkpoint\nversion = 1\nmode = tg-wallet\nnext = 1\n"
+                        "key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+                        "[target]\nname = \"%s\"\nsuffix = gram\n", bad_names[ni]);
+                    test_write_cp(badcp, cpbody, bl);
+                    if (checkpoint_load(badcp, &badin, rerr, sizeof rerr) == 0) {
+                        all_names_rejected = 0;
+                        checkpoint_free(&badin);
+                    }
+                }
+                tcheck(all_names_rejected, "checkpoint: rejects path traversal, '+', and non-ASCII target names");
+
+                // duplicate target names in one checkpoint rejected
+                size_t bl_dup = (size_t)snprintf(cpbody, sizeof cpbody,
+                    "format = gramvanity-checkpoint\nversion = 1\nmode = tg-wallet\nnext = 1\n"
+                    "key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+                    "[target]\nname = dup1\nsuffix = gram\n"
+                    "[target]\nname = dup1\nsuffix = Money\n");
+                test_write_cp(badcp, cpbody, bl_dup);
+                tcheck(checkpoint_load(badcp, &badin, rerr, sizeof rerr) == -1,
+                       "checkpoint: rejects duplicate target names in a single checkpoint");
+
+                // \x00 in quoted value rejected
+                size_t bl_nul = (size_t)snprintf(cpbody, sizeof cpbody,
+                    "format = gramvanity-checkpoint\nversion = 1\nmode = tg-wallet\nnext = 1\n"
+                    "key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+                    "[target]\nname = ok1\nlabel = \"ab\\x00cd\"\nsuffix = gram\n");
+                test_write_cp(badcp, cpbody, bl_nul);
+                tcheck(checkpoint_load(badcp, &badin, rerr, sizeof rerr) == -1,
+                       "checkpoint: rejects \\x00 escape in quoted value");
+
+                // hits > INT_MAX rejected
+                size_t bl_ovf = (size_t)snprintf(cpbody, sizeof cpbody,
+                    "format = gramvanity-checkpoint\nversion = 1\nmode = tg-wallet\nnext = 1\n"
+                    "key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+                    "[target]\nname = ok1\nhits = 2147483648\nsuffix = gram\n");
+                test_write_cp(badcp, cpbody, bl_ovf);
+                tcheck(checkpoint_load(badcp, &badin, rerr, sizeof rerr) == -1,
+                       "checkpoint: rejects target hits > INT_MAX");
+
+                // unique_hits > INT_MAX rejected
+                size_t bl_uovf = (size_t)snprintf(cpbody, sizeof cpbody,
+                    "format = gramvanity-checkpoint\nversion = 1\nmode = tg-wallet\nnext = 1\n"
+                    "unique_hits = 2147483648\n"
+                    "key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+                    "[target]\nname = ok1\nsuffix = gram\n");
+                test_write_cp(badcp, cpbody, bl_uovf);
+                tcheck(checkpoint_load(badcp, &badin, rerr, sizeof rerr) == -1,
+                       "checkpoint: rejects unique_hits > INT_MAX");
+
+                // directory rejected by read_regular_file / checkpoint_load
+                tcheck(checkpoint_load(cdir, &badin, rerr, sizeof rerr) == -1,
+                       "checkpoint: rejects directory as non-regular file");
+                remove(badcp);
+
+                // B-H2 & B-H3: fopen_new_secret and write_new_secret O_EXCL semantics
+                char secf[4096];
+                snprintf(secf, sizeof secf, "%s%csec-test.txt", cdir, PATH_SEP);
+                remove(secf);
+                FILE *sfp = fopen_new_secret(secf);
+                int sf_ok = 0;
+                if (sfp) {
+                    fputs("secret-line\n", sfp);
+                    sf_ok = (fclose(sfp) == 0);
+                }
+                uint8_t *rd_buf = NULL;
+                size_t rd_len = 0;
+                tcheck(sf_ok && read_regular_file(secf, 4096, &rd_buf, &rd_len) == 0 &&
+                       rd_len >= 11 && memcmp(rd_buf, "secret-line", 11) == 0,
+                       "platform: fopen_new_secret writes readable secret file");
+                free(rd_buf);
+                tcheck(write_new_secret(secf, (const uint8_t *)"x", 1) == -1,
+                       "platform: write_new_secret refuses to overwrite existing file");
+                remove(secf);
+
+                // B-L3: gpulock_read_metadata cap == 0 and control_init mixed-slash UNC
+                char mbuf[4] = "xyz";
+                tcheck(gpulock_read_metadata(cfile, mbuf, 0) == 0,
+                       "gpulock: read_metadata with cap == 0 returns 0 safely");
+                tcheck(control_init("/\\server\\share\\ctrl.txt") == -1,
+                       "control: mixed-slash UNC path rejected fail-closed");
+            }
         }
         remove(cfile);
         remove(tfile);
         remove(ckfile);
         control_init(NULL);
         control_targets_init(NULL);
+        selftest_rmdir_best_effort(cdir);
+        selftest_rmdir_best_effort(p3_base);
     }
     printf("Phase 3 priority/hot-reload self-test %s: %d failure(s)\n", (fails - p3_before) ? "FAILED" : "passed", fails - p3_before);
     return fails ? 1 : 0;

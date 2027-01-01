@@ -208,8 +208,9 @@ static int ctrl_parse_ex(const unsigned char *buf, size_t n, long long size, Con
 
 static int control_validate_local_path(const char *path, char out[4096]) {
     if (!path || !path[0]) return 0;
+    if (!gpulock_path_ascii(path)) return -1;
+    if ((path[0] == '\\' || path[0] == '/') && (path[1] == '\\' || path[1] == '/')) return -1;
 #ifdef _WIN32
-    if (path[0] == '\\' && path[1] == '\\') return -1;
     char buf[4096];
     DWORD ret = GetFullPathNameA(path, 4096, buf, NULL);
     if (ret == 0 || ret >= 4096) return -1;
@@ -226,7 +227,6 @@ static int control_validate_local_path(const char *path, char out[4096]) {
     memcpy(out, buf, len + 1);
     return 1;
 #else
-    if (!gpulock_path_ascii(path)) return -1;
     size_t len = strlen(path);
     if (len >= 4096) return -1;
     memcpy(out, path, len + 1);

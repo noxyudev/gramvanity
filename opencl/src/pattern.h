@@ -112,6 +112,11 @@ const char *target_display(const Target *t, char *buf, size_t cap);
 // RU: Компилирует действующие списки префиксов и окончаний цели. Свои списки заменяют глобальные
 // RU: значения по умолчанию по группам: цель только с --suffix берёт глобальные префиксы и свои окончания.
 void target_compile(Target *t);
+// EN: Returns 1 if name is non-empty, shorter than MAX_TARGET_NAME and contains only file-name-safe
+// EN: URL-base64 characters (A-Z a-z 0-9 - _).
+// RU: Возвращает 1, если имя непустое, короче MAX_TARGET_NAME и состоит только из безопасных для
+// RU: имени файла символов URL-base64 (A-Z a-z 0-9 - _).
+int target_name_ok(const char *name);
 // EN: Resolves target ids after parsing: unnamed targets become t1, t2, ... and duplicate ids get a
 // EN: numeric suffix (A, A2, A3). The label keeps the name exactly as the user typed it.
 // RU: Определяет идентификаторы целей после разбора: безымянные становятся t1, t2, ..., а дубликаты

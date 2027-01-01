@@ -1005,27 +1005,39 @@ static void setup_search(int real_search) {
         struct Checkpoint in;
         char err[256];
         if (checkpoint_load(opt.resume, &in, err, sizeof err)) die("%s: %s", opt.resume, err);
-        if (opt.set_mode && (int)in.mode != opt.mode)
+        if (opt.set_mode && (int)in.mode != opt.mode) {
+            int in_mode = (int)in.mode;
+            checkpoint_free(&in);
             die(tr("--resume: --mode %s conflicts with the checkpoint (%s)",
                    "--resume: --mode %s конфликтует с checkpoint (%s)"),
-                MODE_NAME[opt.mode], MODE_NAME[in.mode]);
-        if (opt.set_form && form_from_flags(in.flags) != opt.form)
+                MODE_NAME[opt.mode], MODE_NAME[in_mode]);
+        }
+        if (opt.set_form && form_from_flags(in.flags) != opt.form) {
+            checkpoint_free(&in);
             die(tr("--resume: --form conflicts with the checkpoint",
                    "--resume: --form конфликтует с checkpoint"));
-        if (opt.set_net && ((in.flags & 2) != 0) != !!opt.testnet)
+        }
+        if (opt.set_net && ((in.flags & 2) != 0) != !!opt.testnet) {
+            checkpoint_free(&in);
             die(tr("--resume: --net conflicts with the checkpoint",
                    "--resume: --net конфликтует с checkpoint"));
+        }
         opt.mode = (int)in.mode;
         opt.form = form_from_flags(in.flags);
         opt.testnet = (in.flags & 2) != 0;
-        if (opt.mode != TON24 && in.s1_next != in.next)
+        if (opt.mode != TON24 && in.s1_next != in.next) {
+            checkpoint_free(&in);
             die(tr("%s: inconsistent checkpoint (stage cursors differ in a single-stage mode)",
                    "%s: несогласованный checkpoint (курсоры стадий различаются в одностадийном режиме)"),
                 opt.resume);
-        if (opt.start_given && opt.start_offset != in.start)
+        }
+        if (opt.start_given && opt.start_offset != in.start) {
+            uint64_t in_start = in.start;
+            checkpoint_free(&in);
             die(tr("--resume: --start-offset %llu differs from the checkpoint (%llu)",
                    "--resume: --start-offset %llu отличается от checkpoint (%llu)"),
-                (unsigned long long)opt.start_offset, (unsigned long long)in.start);
+                (unsigned long long)opt.start_offset, (unsigned long long)in_start);
+        }
         job_dir_from_checkpoint(&in, opt.resume);
         resume_apply_target_overrides(&in);
         targets_from_checkpoint(&in);
@@ -1092,9 +1104,11 @@ static void setup_search(int real_search) {
                               "не-ASCII путь вывода цели в checkpoint: %s"),
                            targets[i].out_dir);
         }
-        mkdir_p(job_dir);
-        if (!dir_exists(job_dir))
-            die_reason("io_error", tr("cannot create job folder %s", "не удалось создать папку задания %s"), job_dir);
+        if (real_search) {
+            mkdir_p(job_dir);
+            if (!dir_exists(job_dir))
+                die_reason("io_error", tr("cannot create job folder %s", "не удалось создать папку задания %s"), job_dir);
+        }
         printf(tr("resuming %s search from index %llu (started at %llu, end %s)\n",
                   "продолжаем поиск %s с индекса %llu (начало %llu, конец %s)\n"),
                MODE_NAME[opt.mode], (unsigned long long)det.next, (unsigned long long)det.start,
@@ -1357,7 +1371,7 @@ static void init_gpu_and_selftest(void) {
 // RU: Стартовый баннер: цели, шансы, детерминированный диапазон и первое сохранение checkpoint.
 static void print_banner(int real_search, double expected, int expected_active) {
     if (opt.dump) {
-        dump_fp = fopen(opt.dump_file, "w");
+        dump_fp = fopen_new_secret(opt.dump_file);
         if (!dump_fp) die(tr("cannot open %s", "не удалось открыть %s"), opt.dump_file);
         return;
     }
@@ -2185,12 +2199,12 @@ static void run_search_loop(int real_search) {
                                 (unsigned long long)cmd.reload_seq, rerr[0] ? rerr : "invalid targets file");
                     } else {
                         if (det.enabled) checkpoint_pregrow_for_snapshot(next_snap);
+                        hits_preallocate_stop_buffer_for_snapshot(next_snap);
                         mutex_lock(&stat_lock);
                         TargetSnapshot *old_snap = target_snap_swap_locked(next_snap, cmd.reload_seq);
                         int new_nt = next_snap->n_targets;
                         mutex_unlock(&stat_lock);
                         target_snap_release(old_snap);
-                        hits_preallocate_stop_buffer();
                         if (det.enabled && checkpoint_save() != 0) checkpoint_save_warn();
                         if (opt.set_status) {
                             status_set_reload_result(cmd.reload_seq, NULL);

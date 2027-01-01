@@ -465,7 +465,8 @@ void target_compile(Target *t) {
 // EN: must also not contain '+' (the separator between targets in a multi-target hit file).
 // RU: Имена целей попадают в имена hit-файлов, поэтому разрешены только безопасные для имени файла
 // RU: символы. Имя также не должно содержать '+' (разделитель целей в мультицелевом hit-файле).
-static int target_name_ok(const char *name) {
+int target_name_ok(const char *name) {
+    if (!name) return 0;
     size_t n = strlen(name);
     if (n == 0 || n >= MAX_TARGET_NAME) return 0;
     for (size_t i = 0; i < n; i++)
@@ -539,9 +540,18 @@ int pattern_possible(const Pattern *p) {
     return 0;
 }
 
+static int target_has_unexcluded_match(const Target *t);
+
 void targets_validate(void) {
     for (int i = 0; i < n_targets; i++) {
         const Target *t = &targets[i];
+        if (!target_name_ok(t->name))
+            die(tr("target \"%s\": unsafe target name (only A-Z a-z 0-9 - _ allowed)",
+                   "цель \"%s\": небезопасное имя цели (разрешены только A-Z a-z 0-9 - _)"),
+                t->name);
+        for (int k = 0; k < i; k++)
+            if (!strcmp(targets[k].name, t->name))
+                die(tr("duplicate target name \"%s\"", "дублирующееся имя цели \"%s\""), t->name);
         for (int k = 0; k < t->n_pre; k++)
             if (!pattern_possible(&t->pre[k]))
                 die(tr("target \"%s\": prefix \"%s\" can never match: the first character after the form tag is always A, B, C or D (the top two bits of the account id); use \"[A-D]%s\" instead or remove the prefix",
@@ -551,7 +561,7 @@ void targets_validate(void) {
             die(tr("target \"%s\": --exclude requires both --prefix and --suffix with --match and (without --all-patterns)",
                    "цель \"%s\": --exclude требует одновременно --prefix и --suffix в режиме --match and (без --all-patterns)"),
                 t->name);
-        if (t->n_excl > 0 && target_probability(t) <= 0.0)
+        if (t->n_excl > 0 && !target_has_unexcluded_match(t))
             die(tr("target \"%s\": exclusions leave no matching addresses",
                    "цель \"%s\": исключения не оставляют ни одного подходящего адреса"),
                 t->name);
@@ -1049,6 +1059,145 @@ static double suffix_prob_both(const Pattern *p, int both) {
     return p1;
 }
 
+// EN: Builds the diff_pos-th disjoint slice of (base \ sub), where sub is already a subset of
+// EN: base padded to sub->len on the free side. Returns 1 if the slice is non-empty and possible.
+// RU: Строит diff_pos-й непересекающийся кусок разности (base \ sub), где sub уже является
+// RU: подмножеством base, дополненного до sub->len. Возвращает 1, если кусок непуст и достижим.
+static int pattern_diff_slice(const Pattern *base, const Pattern *sub, int diff_pos, Pattern *out) {
+    int len = sub->len;
+    if (len <= 0 || len > MAXPLEN || diff_pos < 0 || diff_pos >= len) return 0;
+    memset(out, 0, sizeof *out);
+    out->len = len;
+    out->prefix = base->prefix;
+    for (int k = 0; k < len; k++) {
+        int ib = base->prefix ? k : (base->len - len + k);
+        int has_b = (ib >= 0 && ib < base->len);
+        int any = 0;
+        for (int c = 0; c < 256; c++) {
+            uint8_t b_allow = has_b ? base->set[ib][c] : (uint8_t)(is_b64(c) ? 1 : 0);
+            uint8_t v = 0;
+            if (k < diff_pos) v = sub->set[k][c];
+            else if (k == diff_pos) v = (uint8_t)(b_allow && !sub->set[k][c]);
+            else v = b_allow;
+            out->set[k][c] = v;
+            if (v) any = 1;
+        }
+        if (!any) return 0;
+    }
+    return pattern_possible(out);
+}
+
+typedef struct {
+    Pattern p;
+    Pattern s;
+    int idx;
+} BoxWorkItem;
+
+// EN: Exact iterative disjoint box subtraction for (p x s) \ union(excl[0..n_excl-1]).
+// EN: Overlapping exclusions never double-subtract. When stop_on_first != 0, returns 1.0 as soon
+// EN: as any non-empty unexcluded box is proven (used by validation). Bounded to 4096 splits so
+// EN: adversarial inputs stay fast and fail-open on satisfiability.
+// RU: Точное итеративное вычитание непересекающихся прямоугольников для (p x s) \ union(excl).
+// RU: Пересекающиеся исключения никогда не вычитаются дважды. При stop_on_first != 0 возвращает
+// RU: 1.0 при первом доказанном непустом остатке. Ограничено 4096 разбиениями для скорости.
+static double box_subtract_prob(const Pattern *p0, const Pattern *s0,
+                                const ExcludePair *excl, int n_excl,
+                                int both, int stop_on_first) {
+    enum { BOX_MAX_SPLITS = 4096, BOX_MAX_STACK = 4096 };
+    size_t cap = 64, sp = 0;
+    BoxWorkItem *stk = malloc(cap * sizeof *stk);
+    if (!stk) return (1.0 / expected_pattern(p0)) * suffix_prob_both(s0, both);
+    stk[sp].p = *p0;
+    stk[sp].s = *s0;
+    stk[sp].idx = 0;
+    sp++;
+    double total = 0.0;
+    int splits = 0;
+    while (sp > 0) {
+        BoxWorkItem cur = stk[--sp];
+        Pattern ep, es;
+        int hit_k = -1;
+        for (int k = cur.idx; k < n_excl; k++) {
+            if (pattern_intersect(&cur.p, &excl[k].pre, &ep) &&
+                pattern_intersect(&cur.s, &excl[k].suf, &es)) {
+                hit_k = k;
+                break;
+            }
+        }
+        if (hit_k < 0) {
+            double vol = (1.0 / expected_pattern(&cur.p)) * suffix_prob_both(&cur.s, both);
+            if (stop_on_first && vol > 0.0) { free(stk); return 1.0; }
+            total += vol;
+            continue;
+        }
+        if (splits >= BOX_MAX_SPLITS) {
+            double vol = (1.0 / expected_pattern(&cur.p)) * suffix_prob_both(&cur.s, both);
+            if (stop_on_first) { free(stk); return 1.0; }
+            total += vol;
+            continue;
+        }
+        splits++;
+        // EN: (P x S) \ (ep x es) = ((P \ ep) x S) U (ep x (S \ es)), strictly disjoint.
+        // RU: (P x S) \ (ep x es) = ((P \ ep) x S) U (ep x (S \ es)), строго не пересекаются.
+        for (int pos = 0; pos < ep.len; pos++) {
+            Pattern slice;
+            if (!pattern_diff_slice(&cur.p, &ep, pos, &slice)) continue;
+            if (sp == cap) {
+                if (cap >= BOX_MAX_STACK) {
+                    if (stop_on_first) { free(stk); return 1.0; }
+                    total += (1.0 / expected_pattern(&slice)) * suffix_prob_both(&cur.s, both);
+                    continue;
+                }
+                size_t ncap = cap * 2;
+                if (ncap > BOX_MAX_STACK) ncap = BOX_MAX_STACK;
+                BoxWorkItem *nstk = realloc(stk, ncap * sizeof *nstk);
+                if (!nstk) { free(stk); return stop_on_first ? 1.0 : total; }
+                stk = nstk;
+                cap = ncap;
+            }
+            stk[sp].p = slice;
+            stk[sp].s = cur.s;
+            stk[sp].idx = hit_k + 1;
+            sp++;
+        }
+        for (int pos = 0; pos < es.len; pos++) {
+            Pattern slice;
+            if (!pattern_diff_slice(&cur.s, &es, pos, &slice)) continue;
+            if (sp == cap) {
+                if (cap >= BOX_MAX_STACK) {
+                    if (stop_on_first) { free(stk); return 1.0; }
+                    total += (1.0 / expected_pattern(&ep)) * suffix_prob_both(&slice, both);
+                    continue;
+                }
+                size_t ncap = cap * 2;
+                if (ncap > BOX_MAX_STACK) ncap = BOX_MAX_STACK;
+                BoxWorkItem *nstk = realloc(stk, ncap * sizeof *nstk);
+                if (!nstk) { free(stk); return stop_on_first ? 1.0 : total; }
+                stk = nstk;
+                cap = ncap;
+            }
+            stk[sp].p = ep;
+            stk[sp].s = slice;
+            stk[sp].idx = hit_k + 1;
+            sp++;
+        }
+    }
+    free(stk);
+    return total;
+}
+
+static int target_has_unexcluded_match(const Target *t) {
+    if (!t || !t->n_pre || !t->n_suf) return 0;
+    if (t->n_excl <= 0) return 1;
+    for (int i = 0; i < t->n_pre; i++) {
+        for (int j = 0; j < t->n_suf; j++) {
+            if (box_subtract_prob(&t->pre[i], &t->suf[j], t->excl, t->n_excl, 0, 1) > 0.0)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 double target_probability_ex(const Target *t, int both) {
     double p_pre = 0, p_suf = 0;
     for (int k = 0; k < t->n_pre; k++) p_pre += 1 / expected_pattern(&t->pre[k]);
@@ -1063,29 +1212,13 @@ double target_probability_ex(const Target *t, int both) {
         if (t->n_suf) {
             double p = p_pre * p_suf;
             if (t->n_excl > 0) {
-                double p_ex = 0.0;
-                for (int k = 0; k < t->n_excl; k++) {
-                    double pe_max = 1.0 / expected_pattern(&t->excl[k].pre);
-                    double ps_max = suffix_prob_both(&t->excl[k].suf, both);
-                    if (pe_max <= 0.0 || ps_max <= 0.0) continue;
-                    double pe_in = 0.0;
-                    for (int i = 0; i < t->n_pre; i++) {
-                        Pattern inter;
-                        if (pattern_intersect(&t->excl[k].pre, &t->pre[i], &inter))
-                            pe_in += 1.0 / expected_pattern(&inter);
-                    }
-                    if (pe_in > pe_max) pe_in = pe_max;
-                    double ps_in = 0.0;
-                    for (int j = 0; j < t->n_suf; j++) {
-                        Pattern inter;
-                        if (pattern_intersect(&t->excl[k].suf, &t->suf[j], &inter))
-                            ps_in += suffix_prob_both(&inter, both);
-                    }
-                    if (ps_in > ps_max) ps_in = ps_max;
-                    p_ex += pe_in * ps_in;
-                }
-                p -= p_ex;
-                if (p < 0.0) p = 0.0;
+                double rem = 0.0;
+                for (int i = 0; i < t->n_pre; i++)
+                    for (int j = 0; j < t->n_suf; j++)
+                        rem += box_subtract_prob(&t->pre[i], &t->suf[j], t->excl, t->n_excl, both, 0);
+                if (rem > p) rem = p;
+                if (rem < 0.0) rem = 0.0;
+                return rem;
             }
             return p;
         }
@@ -1268,9 +1401,12 @@ static int live_path_ascii(const char *s) {
 
 static int live_out_path_safe(const char *s) {
     if (!live_path_ascii(s)) return 0;
-    // EN: Defense in depth: reject UNC/network paths, pseudo-fs prefixes, and ".." traversal.
-    // RU: Дополнительная защита: отклоняем UNC/сетевые пути, псевдо-ФС и переходы "..".
-    if ((s[0] == '\\' && s[1] == '\\') || (s[0] == '/' && s[1] == '/')) return 0;
+    // EN: Defense in depth: reject UNC/network paths (including mixed slashes), pseudo-fs
+    // EN: prefixes, remote drives, and ".." traversal.
+    // RU: Дополнительная защита: отклоняем UNC/сетевые пути (включая смешанные слэши),
+    // RU: псевдо-ФС, сетевые диски и переходы "..".
+    if ((s[0] == '\\' || s[0] == '/') && (s[1] == '\\' || s[1] == '/')) return 0;
+    if (!platform_path_is_local(s)) return 0;
     if (!strncmp(s, "/dev/", 5) || !strcmp(s, "/dev") ||
         !strncmp(s, "/proc/", 6) || !strcmp(s, "/proc") ||
         !strncmp(s, "/sys/", 5) || !strcmp(s, "/sys"))
@@ -1300,6 +1436,10 @@ int targets_parse_live_text(const char *text, size_t len, const char *default_ou
     if (err && err_cap) err[0] = 0;
     if (!text || len == 0 || !out_snap) {
         if (err && err_cap) snprintf(err, err_cap, "empty targets file");
+        return -1;
+    }
+    if (memchr(text, 0, len) != NULL) {
+        if (err && err_cap) snprintf(err, err_cap, "targets file contains NUL byte");
         return -1;
     }
     TargetSnapshot *snap = calloc(1, sizeof *snap);
@@ -1558,7 +1698,7 @@ int targets_parse_live_text(const char *text, size_t len, const char *default_ou
                 return -1;
             }
         }
-        if (t->n_excl > 0 && target_probability(t) <= 0.0) {
+        if (t->n_excl > 0 && !target_has_unexcluded_match(t)) {
             if (err && err_cap) snprintf(err, err_cap, "target \"%s\": exclusions leave no matching addresses", t->name);
             target_snap_free(snap);
             return -1;

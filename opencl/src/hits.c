@@ -326,8 +326,8 @@ static int write_hit_files(const Target *tlist, int nt, const uint8_t *matched, 
     for (int k = 0; k < n_outs; k++) {
         mkdir_p(outs[k]);
         char path[8192];
-        unique_path(path, sizeof path, outs[k], fname);
-        if (write_new_secret(path, (const uint8_t *)text, o) == 0) {
+        if (unique_path(path, sizeof path, outs[k], fname) == 0 &&
+            write_new_secret(path, (const uint8_t *)text, o) == 0) {
             wrote = 1;
             // EN: Stage 4 status summary: count every successful write; keep the represented path
             // EN: (basename rule) only when it fits STATUS_HIT_PATH_MAX with its NUL - a longer
@@ -749,9 +749,13 @@ static size_t stop_text_cap;
 // RU: пока win_ctrl_handler или другой поток пишет stop-отчёт.
 static int save_started = 0;
 
-static char *stop_text_reserve(int in_handler) {
+static char *stop_text_reserve_snap(const TargetSnapshot *snap, int in_handler) {
     if (in_handler) return stop_text;
-    TargetSnapshot *snap = target_snap_acquire();
+    TargetSnapshot *held = NULL;
+    if (!snap) {
+        held = target_snap_acquire();
+        snap = held;
+    }
     const Target *ts = snap ? snap->targets : targets;
     int nt = snap ? snap->n_targets : n_targets;
     size_t need = 32768;
@@ -762,7 +766,7 @@ static char *stop_text_reserve(int in_handler) {
         for (int k = 0; k < t->n_suf; k++) need += 2 * strlen(t->suf[k].str) + 96;
         need += (size_t)t->n_excl * 280;
     }
-    target_snap_release(snap);
+    if (held) target_snap_release(held);
     // EN: Fixed cap matching hit_files[64] avoids racing write_hit_files() on n_hit_files.
     // RU: Фиксированный предел hit_files[64] исключает гонку с write_hit_files() на n_hit_files.
     need += 64u * 512u + strlen(hits_dev_summary);
@@ -775,9 +779,19 @@ static char *stop_text_reserve(int in_handler) {
     return stop_text;
 }
 
+static char *stop_text_reserve(int in_handler) {
+    return stop_text_reserve_snap(NULL, in_handler);
+}
+
 void hits_preallocate_stop_buffer(void) {
     mutex_lock(&finish_lock);
-    if (!save_started) (void)stop_text_reserve(0);
+    if (!save_started) (void)stop_text_reserve_snap(NULL, 0);
+    mutex_unlock(&finish_lock);
+}
+
+void hits_preallocate_stop_buffer_for_snapshot(const TargetSnapshot *snap) {
+    mutex_lock(&finish_lock);
+    if (!save_started) (void)stop_text_reserve_snap(snap, 0);
     mutex_unlock(&finish_lock);
 }
 
@@ -810,7 +824,7 @@ static void write_stop_file(const char *reason, int in_handler) {
     else
         snprintf(name, sizeof name, "stop-%s-n%llu-%s.txt", MODE_NAME[opt.mode], (unsigned long long)done, ts);
     char path[8192];
-    unique_path(path, sizeof path, job_dir, name);
+    int have_path = (unique_path(path, sizeof path, job_dir, name) == 0);
     size_t o = 0;
     o = sapp(text, cap, o, tr("=== gramvanity session ended: %s ===\n",
                               "=== сессия gramvanity завершена: %s ===\n"), reason);
@@ -904,7 +918,8 @@ static void write_stop_file(const char *reason, int in_handler) {
                     "случайный режим: прогресс нельзя продолжить; запустите без --random для "
                     "возобновляемого детерминированного поиска\n"));
     }
-    if (write_new_secret(path, (const uint8_t *)text, o) == 0) snprintf(g_stop_path, sizeof g_stop_path, "%s", path);
+    if (have_path && write_new_secret(path, (const uint8_t *)text, o) == 0)
+        snprintf(g_stop_path, sizeof g_stop_path, "%s", path);
     crypto_wipe(text, o);
     target_snap_release(snap);
 }

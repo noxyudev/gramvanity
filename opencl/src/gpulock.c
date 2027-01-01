@@ -257,6 +257,8 @@ int gpulock_metadata_line(const char *json_text, char *out, size_t cap) {
 // RU: всё остальное - отсутствие, пустота, обрыв, каша, битая сумма - возвращает 0 и никогда
 // RU: не влияет на решение о занятости.
 int gpulock_read_metadata(const char *path, char *out, size_t cap) {
+    if (!path || !out || cap == 0) return 0;
+    out[0] = 0;
     char buf[4096];
     size_t got = 0;
 #ifdef _WIN32

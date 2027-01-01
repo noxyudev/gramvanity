@@ -21,6 +21,7 @@
 #include "detsearch.h"
 #include "checkpoint.h"
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -705,7 +706,11 @@ static int parse_value(PState *ps, const char *line, size_t cl, size_t vb, const
                 if (v + 3 >= cl || hexval(line[v + 2]) < 0 || hexval(line[v + 3]) < 0)
                     return perr(err, errn, "line %u: bad \\x escape",
                                 "строка %u: неверная escape-последовательность \\x", lineno);
-                ps->vbuf[o++] = (char)((hexval(line[v + 2]) << 4) | hexval(line[v + 3]));
+                int byte = (hexval(line[v + 2]) << 4) | hexval(line[v + 3]);
+                if (byte == 0)
+                    return perr(err, errn, "line %u: NUL byte (\\x00) is not allowed",
+                                "строка %u: нулевой байт (\\x00) не допускается", lineno);
+                ps->vbuf[o++] = (char)byte;
                 v += 4;
             } else {
                 return perr(err, errn, "line %u: unknown escape \\%c",
@@ -781,6 +786,13 @@ static int flush_target(PState *ps, uint32_t lineno, char *err, size_t errn) {
     if (!tb->name)
         return perr(err, errn, "line %u: [target] without a \"name\"",
                     "строка %u: в [target] нет \"name\"", lineno);
+    if (!target_name_ok(tb->name))
+        return perr(err, errn, "line %u: unsafe target name \"%s\"",
+                    "строка %u: небезопасное имя цели \"%s\"", lineno, tb->name);
+    for (uint32_t k = 0; k < ps->in->n_targets; k++)
+        if (!strcmp(ps->in->targets[k].name, tb->name))
+            return perr(err, errn, "line %u: duplicate target name \"%s\"",
+                        "строка %u: дублирующееся имя цели \"%s\"", lineno, tb->name);
     if (!tb->n_suffix && !tb->n_prefix)
         return perr(err, errn, "line %u: target without patterns",
                     "строка %u: у цели нет шаблонов", lineno);
@@ -938,6 +950,9 @@ static int apply_key(PState *ps, const char *key, const char *val, size_t vlen, 
             if (parse_u64(val, &v))
                 return perr(err, errn, "line %u: \"%s\" is not a number",
                             "строка %u: \"%s\" не является числом", lineno, key);
+            if ((nums[i].bit == SEEN_UNIQ || nums[i].bit == SEEN_VER) && v > (uint64_t)INT_MAX)
+                return perr(err, errn, "line %u: \"%s\" exceeds maximum supported value",
+                            "строка %u: \"%s\" превышает максимально допустимое значение", lineno, key);
             *(uint64_t *)((char *)in + nums[i].off) = v;
             ps->seen_mask |= nums[i].bit;
             return 0;
@@ -1011,6 +1026,9 @@ static int apply_key(PState *ps, const char *key, const char *val, size_t vlen, 
         if (parse_u64(val, &v))
             return perr(err, errn, "line %u: \"%s\" is not a number",
                         "строка %u: \"%s\" не является числом", lineno, key);
+        if (v > (uint64_t)INT_MAX)
+            return perr(err, errn, "line %u: \"%s\" exceeds maximum supported value",
+                        "строка %u: \"%s\" превышает максимально допустимое значение", lineno, key);
         tb->hits = v;
         tb->smask |= TB_HITS;
         return 0;
@@ -1163,6 +1181,9 @@ static int sniff_format(const uint8_t *data, size_t len) {
 static int parse_text(PState *ps, const char *data, size_t len, int relaxed, char *err,
                       size_t errn) {
     struct Checkpoint *in = ps->in;
+    if (len > 0 && memchr(data, 0, len) != NULL)
+        return perr(err, errn, "checkpoint contains NUL byte",
+                    "checkpoint содержит нулевой байт");
     size_t pos = 0;
     uint32_t lineno = 0;
     if (len >= 3 && (unsigned char)data[0] == 0xEF && (unsigned char)data[1] == 0xBB &&
@@ -1275,36 +1296,21 @@ static int parse_text(PState *ps, const char *data, size_t len, int relaxed, cha
 }
 
 static int load_impl(const char *path, struct Checkpoint *in, int relaxed, char *err, size_t errn) {
+    enum { CHECKPOINT_MAX_BYTES = 64u * 1024u * 1024u };
     memset(in, 0, sizeof *in);
-    FILE *f = fopen(path, "rb");
-    if (!f) {
+    uint8_t *data = NULL;
+    size_t len = 0;
+    int rrc = read_regular_file(path, CHECKPOINT_MAX_BYTES, &data, &len);
+    if (rrc == -1) {
         snprintf(err, errn, tr("cannot open %s", "не удалось открыть %s"), path);
         return -1;
     }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        snprintf(err, errn, tr("cannot read %s", "не удалось прочитать %s"), path);
+    if (rrc == -2) {
+        snprintf(err, errn, tr("%s is not a regular file or exceeds 64 MiB",
+                               "%s не является обычным файлом или превышает 64 МиБ"), path);
         return -1;
     }
-    long sz = ftell(f);
-    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        snprintf(err, errn, tr("cannot read %s", "не удалось прочитать %s"), path);
-        return -1;
-    }
-    size_t len = (size_t)sz;
-    uint8_t *data = malloc(len ? len : 1);
-    if (!data) {
-        fclose(f);
-        snprintf(err, errn, "%s", tr("out of memory", "не хватает памяти"));
-        return -1;
-    }
-    size_t got = fread(data, 1, len, f);
-    int bad = ferror(f) || got != len;
-    fclose(f);
-    if (bad) {
-        crypto_wipe(data, len);
-        free(data);
+    if (rrc != 0) {
         snprintf(err, errn, tr("read error on %s", "ошибка чтения %s"), path);
         return -1;
     }
@@ -1731,6 +1737,7 @@ static CheckpointTarget *cp_merge_target(struct Checkpoint *out, const Checkpoin
 
 int checkpoint_merge_build(const char *const *inputs, int n_inputs, struct Checkpoint *out,
                            int *dropped, int *renamed, char *err, size_t errn) {
+    if (out) memset(out, 0, sizeof *out);
     if (n_inputs < 1) {
         snprintf(err, errn, "%s", tr("--checkpoint-merge: no input files",
                                      "--checkpoint-merge: нет входных файлов"));

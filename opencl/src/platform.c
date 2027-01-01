@@ -34,6 +34,7 @@
 extern char **environ;
 #endif
 #ifdef __linux__
+#include <dirent.h>
 #include <sched.h>
 #include <sys/random.h>
 #include <sys/syscall.h>
@@ -446,28 +447,262 @@ static void restrict_to_current_user(const char *path) {
     }
     free(tu);
 }
+// EN: Owner-only SECURITY_ATTRIBUTES applied at file creation time so secrets never exist with
+// EN: inherited permissive ACLs (no TOCTOU window) and handles are never inherited by children.
+// RU: Owner-only SECURITY_ATTRIBUTES, применяемые в момент создания файла, чтобы секреты никогда
+// RU: не существовали с унаследованными широкими ACL (без окна TOCTOU), а хэндлы не наследовались.
+typedef struct {
+    SECURITY_ATTRIBUTES sa;
+    SECURITY_DESCRIPTOR sd;
+    PACL dacl;
+    TOKEN_USER *tu;
+} OwnerSecAttr;
+
+static void owner_sec_init(OwnerSecAttr *o) {
+    memset(o, 0, sizeof *o);
+    o->sa.nLength = sizeof o->sa;
+    o->sa.bInheritHandle = FALSE;
+    HANDLE tok = NULL;
+    DWORD len = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return;
+    GetTokenInformation(tok, TokenUser, NULL, 0, &len);
+    if (!len) { CloseHandle(tok); return; }
+    o->tu = malloc(len);
+    DWORD got = 0;
+    BOOL ok = o->tu && GetTokenInformation(tok, TokenUser, o->tu, len, &got);
+    CloseHandle(tok);
+    if (!ok) { free(o->tu); o->tu = NULL; return; }
+    EXPLICIT_ACCESSA ea;
+    ZeroMemory(&ea, sizeof ea);
+    ea.grfAccessPermissions = GENERIC_ALL;
+    ea.grfAccessMode = GRANT_ACCESS;
+    ea.grfInheritance = NO_INHERITANCE;
+    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+    ea.Trustee.ptstrName = (LPSTR)o->tu->User.Sid;
+    if (SetEntriesInAclA(1, &ea, NULL, &o->dacl) != ERROR_SUCCESS) {
+        free(o->tu);
+        o->tu = NULL;
+        return;
+    }
+    if (!InitializeSecurityDescriptor(&o->sd, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorDacl(&o->sd, TRUE, o->dacl, FALSE)) {
+        LocalFree(o->dacl);
+        o->dacl = NULL;
+        free(o->tu);
+        o->tu = NULL;
+        return;
+    }
+    (void)SetSecurityDescriptorControl(&o->sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
+    o->sa.lpSecurityDescriptor = &o->sd;
+}
+
+static void owner_sec_free(OwnerSecAttr *o) {
+    if (o->dacl) LocalFree(o->dacl);
+    free(o->tu);
+    memset(o, 0, sizeof *o);
+}
+
+static int win_write_all(HANDLE h, const uint8_t *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        DWORD chunk = (DWORD)(len - off > 65536 ? 65536 : len - off);
+        DWORD w = 0;
+        if (!WriteFile(h, data + off, chunk, &w, NULL) || w == 0) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
 #endif
+
+int platform_path_is_local(const char *path) {
+    if (!path || !path[0]) return 0;
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++)
+        if (*p < 0x20 || *p >= 0x7F) return 0;
+    if ((path[0] == '\\' || path[0] == '/') && (path[1] == '\\' || path[1] == '/')) return 0;
+#ifdef _WIN32
+    char buf[4096];
+    DWORD ret = GetFullPathNameA(path, sizeof buf, buf, NULL);
+    if (ret == 0 || ret >= sizeof buf) return 0;
+    if (strlen(buf) != (size_t)ret) return 0;
+    unsigned char c0 = (unsigned char)buf[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z'))) return 0;
+    if (buf[1] != ':' || buf[2] != '\\') return 0;
+    for (const unsigned char *p = (const unsigned char *)buf; *p; p++)
+        if (*p < 0x20 || *p >= 0x7F) return 0;
+    char drive[4] = {buf[0], ':', '\\', 0};
+    UINT dtype = GetDriveTypeA(drive);
+    if (dtype == DRIVE_REMOTE || dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR) return 0;
+#endif
+    return 1;
+}
+
+int read_regular_file(const char *path, size_t max_bytes, uint8_t **out_data, size_t *out_len) {
+    if (out_data) *out_data = NULL;
+    if (out_len) *out_len = 0;
+    if (!path || !path[0] || !out_data || !out_len) return -1;
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, FALSE};
+    HANDLE h = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (GetFileType(h) != FILE_TYPE_DISK) { CloseHandle(h); return -2; }
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart < 0 || (uint64_t)fsz.QuadPart > (uint64_t)max_bytes) {
+        CloseHandle(h);
+        return -2;
+    }
+    size_t len = (size_t)fsz.QuadPart;
+    uint8_t *buf = malloc(len ? len : 1);
+    if (!buf) { CloseHandle(h); return -3; }
+    size_t off = 0;
+    while (off < len) {
+        DWORD chunk = (DWORD)(len - off > 65536 ? 65536 : len - off);
+        DWORD rd = 0;
+        if (!ReadFile(h, buf + off, chunk, &rd, NULL) || rd == 0) {
+            CloseHandle(h);
+            memset(buf, 0, off);
+            free(buf);
+            return -3;
+        }
+        off += (size_t)rd;
+    }
+    CloseHandle(h);
+    *out_data = buf;
+    *out_len = len;
+    return 0;
+#else
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > (uint64_t)max_bytes) {
+        close(fd);
+        return -2;
+    }
+    size_t len = (size_t)st.st_size;
+    uint8_t *buf = malloc(len ? len : 1);
+    if (!buf) { close(fd); return -3; }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t r = read(fd, buf + off, len - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            memset(buf, 0, off);
+            free(buf);
+            return -3;
+        }
+        if (r == 0) {
+            close(fd);
+            memset(buf, 0, off);
+            free(buf);
+            return -3;
+        }
+        off += (size_t)r;
+    }
+    close(fd);
+    *out_data = buf;
+    *out_len = len;
+    return 0;
+#endif
+}
+
+FILE *fopen_new_secret(const char *path) {
+    if (!path || !path[0]) return NULL;
+#ifdef _WIN32
+    OwnerSecAttr osa;
+    owner_sec_init(&osa);
+    // EN: First try CREATE_NEW (owner-only DACL from creation on NTFS, works on FAT/exFAT too).
+    // EN: Only if the file already exists, reopen with WRITE_DAC + FILE_FLAG_OPEN_REPARSE_POINT,
+    // EN: verify it is a real disk file (no reparse point), enforce owner-only DACL, and truncate.
+    // RU: Сначала пробуем CREATE_NEW (owner-only DACL с создания на NTFS, работает и на FAT/exFAT).
+    // RU: Только если файл уже существует, переоткрываем с WRITE_DAC + FILE_FLAG_OPEN_REPARSE_POINT,
+    // RU: проверяем обычный дисковый файл (без reparse point), применяем owner-only DACL и обрезаем.
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, &osa.sa, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS) {
+        DWORD open_err = 0;
+        h = CreateFileA(path, GENERIC_WRITE | WRITE_DAC, 0, &osa.sa, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            open_err = GetLastError();
+            // EN: Only fall back without WRITE_DAC on filesystems that do not support ACLs.
+            // EN: ERROR_ACCESS_DENIED (e.g. another user's pre-created file) fails closed.
+            // RU: Откатываемся без WRITE_DAC только на ФС без поддержки ACL.
+            // RU: ERROR_ACCESS_DENIED (например чужой файл) отклоняется fail-closed.
+            if (open_err == ERROR_INVALID_FUNCTION || open_err == ERROR_NOT_SUPPORTED) {
+                h = CreateFileA(path, GENERIC_WRITE, 0, &osa.sa, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+            }
+        } else if (osa.dacl) {
+            DWORD sres = SetSecurityInfo(h, SE_FILE_OBJECT,
+                                         DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                         NULL, NULL, osa.dacl, NULL);
+            if (sres != ERROR_SUCCESS &&
+                sres != ERROR_INVALID_FUNCTION && sres != ERROR_NOT_SUPPORTED) {
+                CloseHandle(h);
+                h = INVALID_HANDLE_VALUE;
+            }
+        }
+        if (h != INVALID_HANDLE_VALUE) {
+            BY_HANDLE_FILE_INFORMATION bhfi;
+            LARGE_INTEGER zero = {0};
+            if (GetFileType(h) != FILE_TYPE_DISK ||
+                !GetFileInformationByHandle(h, &bhfi) ||
+                (bhfi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+                !SetFilePointerEx(h, zero, NULL, FILE_BEGIN) ||
+                !SetEndOfFile(h)) {
+                CloseHandle(h);
+                h = INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+    owner_sec_free(&osa);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    int fd = _open_osfhandle((intptr_t)h, _O_WRONLY | _O_TEXT);
+    if (fd < 0) { CloseHandle(h); return NULL; }
+    FILE *fp = _fdopen(fd, "w");
+    if (!fp) { _close(fd); return NULL; }
+    return fp;
+#else
+    int fd;
+    do {
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return NULL;
+    }
+    (void)fchmod(fd, 0600);
+    FILE *fp = fdopen(fd, "w");
+    if (!fp) { close(fd); return NULL; }
+    return fp;
+#endif
+}
 
 int write_new_secret(const char *path, const uint8_t *data, size_t len) {
 #ifdef _WIN32
-    int fd = _open(path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
-    if (fd < 0) return -1;
-    int ok = 1;
-    size_t off = 0;
-    while (off < len) {
-        unsigned chunk = (unsigned)(len - off > 65536 ? 65536 : len - off);
-        int w = _write(fd, data + off, chunk);
-        if (w <= 0) { ok = 0; break; }
-        off += (size_t)w;
-    }
-    if (ok && _commit(fd) != 0) ok = 0;
-    if (_close(fd) != 0) ok = 0;
-    restrict_to_current_user(path); // EN: even a partially written file holds secrets | RU: даже недописанный файл хранит секреты
+    OwnerSecAttr osa;
+    owner_sec_init(&osa);
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, &osa.sa, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    owner_sec_free(&osa);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    int ok = (win_write_all(h, data, len) == 0);
+    if (ok && !FlushFileBuffers(h)) ok = 0;
+    if (!CloseHandle(h)) ok = 0;
     return ok ? 0 : -1;
 #else
     int fd;
     do {
-        fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
     int ok = 1;
@@ -502,17 +737,16 @@ int write_file_replace(const char *path, const uint8_t *data, size_t len, int du
     char tmp[4096 + 32];
     if (snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, process_id()) >= (int)sizeof tmp) return -1;
 #ifdef _WIN32
-    int fd = _open(tmp, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
-    if (fd < 0) return -1;
-    size_t off = 0;
-    while (off < len) {
-        int w = _write(fd, data + off, (unsigned)(len - off > 65536 ? 65536 : len - off));
-        if (w <= 0) { _close(fd); _unlink(tmp); return -1; }
-        off += (size_t)w;
-    }
-    if (durable && _commit(fd) != 0) { _close(fd); _unlink(tmp); return -1; }
-    if (_close(fd) != 0) { _unlink(tmp); return -1; }
-    restrict_to_current_user(tmp); // EN: the ACL travels with the rename | RU: ACL переезжает вместе с переименованием
+    OwnerSecAttr osa;
+    owner_sec_init(&osa);
+    (void)DeleteFileA(tmp); // EN: clear any stale leftover temp file before CREATE_NEW | RU: убираем остаточный tmp до CREATE_NEW
+    HANDLE h = CreateFileA(tmp, GENERIC_WRITE, 0, &osa.sa, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    owner_sec_free(&osa);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (win_write_all(h, data, len) != 0) { CloseHandle(h); DeleteFileA(tmp); return -1; }
+    if (durable && !FlushFileBuffers(h)) { CloseHandle(h); DeleteFileA(tmp); return -1; }
+    if (!CloseHandle(h)) { DeleteFileA(tmp); return -1; }
     // EN: an antivirus, an indexer or an open viewer can hold the target for a moment: five retries
     // EN: with growing delays before giving up; on any other error, or after the last one, remove the
     // EN: temporary file and report failure - the previous <path> stays intact either way
@@ -525,12 +759,13 @@ int write_file_replace(const char *path, const uint8_t *data, size_t len, int du
         if (attempt >= 5 || (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION)) break;
         Sleep(10 << attempt); // EN: 10/20/40/80/160 ms | RU: 10/20/40/80/160 мс
     }
-    _unlink(tmp);
+    DeleteFileA(tmp);
     return -1;
 #else
+    (void)unlink(tmp);
     int fd;
     do {
-        fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
     size_t off = 0;
@@ -564,17 +799,28 @@ int write_file_atomic(const char *path, const uint8_t *data, size_t len) {
     return write_file_replace(path, data, len, 1);
 }
 
-void unique_path(char *out, size_t n, const char *dir, const char *name) {
-    for (int k = 0;; k++) {
-        if (!k) snprintf(out, n, "%s%c%s", dir, PATH_SEP, name);
-        else snprintf(out, n, "%s%c%s-%d", dir, PATH_SEP, name, k);
+int unique_path(char *out, size_t n, const char *dir, const char *name) {
+    if (!out || n == 0 || !dir || !name) return -1;
+    out[0] = 0;
+    for (int k = 0; k <= 100000; k++) {
+        int w = !k ? snprintf(out, n, "%s%c%s", dir, PATH_SEP, name)
+                   : snprintf(out, n, "%s%c%s-%d", dir, PATH_SEP, name, k);
+        if (w < 0 || (size_t)w >= n) {
+            out[0] = 0;
+            return -1;
+        }
 #ifdef _WIN32
-        if (GetFileAttributesA(out) == INVALID_FILE_ATTRIBUTES) return;
+        if (GetFileAttributesA(out) == INVALID_FILE_ATTRIBUTES) {
+            DWORD e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return 0;
+        }
 #else
         struct stat st;
-        if (stat(out, &st) != 0) return;
+        if (lstat(out, &st) != 0 && errno == ENOENT) return 0;
 #endif
     }
+    out[0] = 0;
+    return -1;
 }
 
 int parse_u64(const char *s, uint64_t *out) {
@@ -845,6 +1091,47 @@ const char *platform_priority_name(int level) {
     }
 }
 
+#ifdef __linux__
+// EN: Leaf-locked registry of low-priority worker TIDs so live process priority changes
+// EN: over /proc/self/task never accidentally boost CPU workers above nice 10.
+// RU: Листовой реестр TID низкоприоритетных воркеров, чтобы живая смена приоритета процесса
+// RU: через /proc/self/task случайно не поднимала CPU-воркеры выше nice 10.
+static pthread_mutex_t g_low_tid_lock = PTHREAD_MUTEX_INITIALIZER;
+static long g_low_tids[1088];
+static int g_n_low_tids;
+
+static void linux_low_tid_add(long tid) {
+    if (tid <= 0) return;
+    pthread_mutex_lock(&g_low_tid_lock);
+    for (int i = 0; i < g_n_low_tids; i++)
+        if (g_low_tids[i] == tid) { pthread_mutex_unlock(&g_low_tid_lock); return; }
+    if (g_n_low_tids < (int)(sizeof g_low_tids / sizeof g_low_tids[0]))
+        g_low_tids[g_n_low_tids++] = tid;
+    pthread_mutex_unlock(&g_low_tid_lock);
+}
+
+static void linux_low_tid_remove(long tid) {
+    if (tid <= 0) return;
+    pthread_mutex_lock(&g_low_tid_lock);
+    for (int i = 0; i < g_n_low_tids; i++) {
+        if (g_low_tids[i] == tid) {
+            g_low_tids[i] = g_low_tids[--g_n_low_tids];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_low_tid_lock);
+}
+
+static int linux_is_low_tid(long tid) {
+    int found = 0;
+    pthread_mutex_lock(&g_low_tid_lock);
+    for (int i = 0; i < g_n_low_tids; i++)
+        if (g_low_tids[i] == tid) { found = 1; break; }
+    pthread_mutex_unlock(&g_low_tid_lock);
+    return found;
+}
+#endif
+
 int platform_set_process_priority(int level) {
     if (level < PRIO_BELOW || level > PRIO_HIGH) return -1;
 #ifdef _WIN32
@@ -874,17 +1161,45 @@ int platform_set_process_priority(int level) {
         return -1;
     }
     __atomic_store_n(&g_proc_priority, level, __ATOMIC_RELAXED);
+#ifdef __linux__
+    // EN: On Linux/NPTL setpriority(PRIO_PROCESS, 0, ...) only updates the calling thread;
+    // EN: propagate to all non-low-priority worker TIDs in /proc/self/task.
+    // RU: В Linux/NPTL setpriority(PRIO_PROCESS, 0, ...) меняет только вызывающий поток;
+    // RU: распространяем на все не-низкоприоритетные TID в /proc/self/task.
+    DIR *d = opendir("/proc/self/task");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            char *endp = NULL;
+            long tid = strtol(de->d_name, &endp, 10);
+            if (!endp || *endp != 0 || tid <= 0) continue;
+            if (linux_is_low_tid(tid)) continue;
+            (void)setpriority(PRIO_PROCESS, (id_t)tid, nice_val);
+        }
+        closedir(d);
+    }
+#endif
     return 0;
 #endif
 }
 
+static __thread int g_is_low_prio_thread;
+
 void platform_sync_low_thread_priority(int *last_proc_prio) {
+    if (!g_is_low_prio_thread) return;
     int cur = __atomic_load_n(&g_proc_priority, __ATOMIC_RELAXED);
     if (last_proc_prio && *last_proc_prio == cur) return;
     if (last_proc_prio) *last_proc_prio = cur;
 #ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(),
-                      cur >= PRIO_ABOVE ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+    // EN: Under HIGH_PRIORITY_CLASS (base 13), THREAD_PRIORITY_LOWEST (-2 -> 11) still preempts
+    // EN: normal interactive desktop threads (8-10); use THREAD_PRIORITY_IDLE (base 1) at high.
+    // RU: При HIGH_PRIORITY_CLASS (база 13) THREAD_PRIORITY_LOWEST (-2 -> 11) всё ещё вытесняет
+    // RU: интерактивные потоки ОС/браузера (8-10); для high используем THREAD_PRIORITY_IDLE (1).
+    int tprio = THREAD_PRIORITY_BELOW_NORMAL;
+    if (cur >= PRIO_HIGH)       tprio = THREAD_PRIORITY_IDLE;
+    else if (cur >= PRIO_ABOVE) tprio = THREAD_PRIORITY_LOWEST;
+    SetThreadPriority(GetCurrentThread(), tprio);
 #elif defined(__linux__)
     long tid = syscall(SYS_gettid);
     if (tid > 0) (void)setpriority(PRIO_PROCESS, (id_t)tid, 10);
@@ -901,7 +1216,10 @@ typedef struct {
 static unsigned __stdcall raw_thread_thunk(void *p) {
     RawThreadArg a = *(RawThreadArg *)p;
     free(p);
-    if (a.low_priority) platform_sync_low_thread_priority(NULL);
+    if (a.low_priority) {
+        g_is_low_prio_thread = 1;
+        platform_sync_low_thread_priority(NULL);
+    }
     a.fn(a.arg);
     return 0;
 }
@@ -909,8 +1227,18 @@ static unsigned __stdcall raw_thread_thunk(void *p) {
 static void *raw_thread_thunk(void *p) {
     RawThreadArg a = *(RawThreadArg *)p;
     free(p);
-    if (a.low_priority) platform_sync_low_thread_priority(NULL);
+#ifdef __linux__
+    long tid = a.low_priority ? syscall(SYS_gettid) : 0;
+    if (a.low_priority) linux_low_tid_add(tid);
+#endif
+    if (a.low_priority) {
+        g_is_low_prio_thread = 1;
+        platform_sync_low_thread_priority(NULL);
+    }
     a.fn(a.arg);
+#ifdef __linux__
+    if (a.low_priority) linux_low_tid_remove(tid);
+#endif
     return NULL;
 }
 #endif
