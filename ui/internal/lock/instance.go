@@ -12,12 +12,13 @@ import (
 // OwnedJobRecord captures the sidecar's view of one spawned or adopted C search process.
 // Never contains secrets, phrases, search keys, or UI tokens.
 type OwnedJobRecord struct {
-	JobID       string   `json:"job_id"`
-	JobDir      string   `json:"job_dir"`
-	LaunchID    string   `json:"launch_id"`
-	ControlPath string   `json:"control_path"`
-	StatusPath  string   `json:"status_path"`
-	LogPath     string   `json:"log_path"`
+	JobID           string   `json:"job_id"`
+	JobDir          string   `json:"job_dir"`
+	LaunchID        string   `json:"launch_id"`
+	ControlPath     string   `json:"control_path"`
+	TargetsFilePath string   `json:"targets_file_path,omitempty"`
+	StatusPath      string   `json:"status_path"`
+	LogPath         string   `json:"log_path"`
 	PID         int      `json:"pid"`
 	ProcStart   string   `json:"proc_start"`
 	Run         string   `json:"run"`

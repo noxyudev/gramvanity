@@ -112,3 +112,62 @@ func TestDeleteJobRefusesLiveRunningJob(t *testing.T) {
 		t.Fatalf("live job directory should still exist: %v", err)
 	}
 }
+
+func TestDeleteJobFailClosedOnCorruptAndPreparing(t *testing.T) {
+	root := t.TempDir()
+	// 1. Corrupt run.lock must refuse deletion (fail-closed).
+	jCorrupt := filepath.Join(root, "data", "jobs", "job-20261230-030000-corrupt")
+	if err := os.MkdirAll(jCorrupt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jCorrupt, "run.lock"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteJob(root, jCorrupt); err == nil {
+		t.Fatal("expected DeleteJob to fail closed on corrupt run.lock")
+	}
+
+	// 2. run.lock with PID > 0 and empty proc_start must refuse deletion.
+	jNoStart := filepath.Join(root, "data", "jobs", "job-20261230-030001-nostart")
+	if err := os.MkdirAll(jNoStart, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jNoStart, "run.lock"), []byte(`{"v":1,"pid":12345,"proc_start":""}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteJob(root, jNoStart); err == nil {
+		t.Fatal("expected DeleteJob to fail closed when run.lock has PID without proc_start")
+	}
+
+	// 3. Live UI instance owning a preparing job (no run.lock / no ui-job.lock yet) must refuse deletion.
+	jPrep := filepath.Join(root, "data", "jobs", "job-20261230-030002-prep")
+	if err := os.MkdirAll(jPrep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := lock.CurrentProcStart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lid, err := lock.GenerateLaunchID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &lock.InstanceRecord{
+		V:           1,
+		LaunchID:    lid,
+		UIPID:       os.Getpid(),
+		UIProcStart: tok,
+		Port:        12345,
+		Jobs: []lock.OwnedJobRecord{{
+			JobID:  "job-20261230-030002-prep",
+			JobDir: jPrep,
+			State:  "preparing",
+		}},
+	}
+	if err := lock.SaveInstanceRecord(root, rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteJob(root, jPrep); err == nil {
+		t.Fatal("expected DeleteJob to refuse deleting a job in preparing state owned by a live UI instance")
+	}
+}

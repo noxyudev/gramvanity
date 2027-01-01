@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -179,6 +180,15 @@ func inspectJobDir(id, jdir, source string) Summary {
 	return s
 }
 
+func samePath(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
 // DeleteJob removes a non-running job folder strictly inside <appRoot>/data/jobs or <appRoot>/results.
 func DeleteJob(appRoot, jobDir string) error {
 	clean, err := ValidateManagedPath(appRoot, jobDir)
@@ -196,25 +206,63 @@ func DeleteJob(appRoot, jobDir string) error {
 	parent := filepath.Dir(clean)
 	jobsParent := filepath.Join(absRoot, "data", "jobs")
 	resultsParent := filepath.Join(absRoot, "results")
-	if parent != jobsParent && parent != resultsParent {
+	if !samePath(parent, jobsParent) && !samePath(parent, resultsParent) {
 		return fmt.Errorf("refusing to delete non-job directory: %s", clean)
 	}
-	if rl, err := search.ReadRunLock(filepath.Join(clean, "run.lock")); err == nil && rl.PID > 0 && rl.ProcStart != "" {
-		alive, verified, verr := lock.VerifyProcess(rl.PID, rl.ProcStart)
-		if verr != nil {
-			return fmt.Errorf("cannot verify whether job process %d is running: %w", rl.PID, verr)
+	// Fail-closed on run.lock: an existing unreadable/corrupt, symlinked, or incomplete run.lock must never be skipped.
+	rlPath := filepath.Join(clean, "run.lock")
+	if lfi, statErr := os.Lstat(rlPath); statErr == nil {
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			return errors.New("run.lock is a symlink; refusing to delete job")
 		}
-		if alive && verified {
-			return errors.New("cannot delete a running job; stop it first")
+		rl, rerr := search.ReadRunLock(rlPath)
+		if rerr != nil {
+			return fmt.Errorf("cannot verify run.lock state; refusing to delete job: %w", rerr)
+		}
+		if rl.PID > 0 {
+			if rl.ProcStart == "" {
+				return errors.New("run.lock has PID without proc_start; refusing to delete job")
+			}
+			alive, verified, verr := lock.VerifyProcess(rl.PID, rl.ProcStart)
+			if verr != nil {
+				return fmt.Errorf("cannot verify whether job process %d is running: %w", rl.PID, verr)
+			}
+			if alive && verified {
+				return errors.New("cannot delete a running job; stop it first")
+			}
+		}
+	} else if !os.IsNotExist(statErr) {
+		return fmt.Errorf("cannot inspect run.lock: %w", statErr)
+	}
+	// Also refuse deletion if any live UI sidecar currently owns this job directory (including preparing/spawned).
+	liveInsts, lerr := lock.ListLiveInstances(absRoot)
+	if lerr != nil {
+		return fmt.Errorf("cannot verify live UI instances: %w", lerr)
+	}
+	for _, inst := range liveInsts {
+		for _, jr := range inst.Jobs {
+			if jr.State == "exited" || jr.JobDir == "" {
+				continue
+			}
+			jrClean := filepath.Clean(jr.JobDir)
+			if evalJR, eerr := filepath.EvalSymlinks(jrClean); eerr == nil {
+				jrClean = evalJR
+			}
+			if samePath(jrClean, clean) {
+				return errors.New("cannot delete job while it is active or starting in a live UI instance")
+			}
 		}
 	}
 	// Try to acquire and immediately release the claim to confirm no live sidecar controls this job.
-	if _, err := os.Stat(filepath.Join(clean, "ui-job.lock")); err == nil {
+	claimPath := filepath.Join(clean, "ui-job.lock")
+	if _, err := os.Lstat(claimPath); err == nil {
 		c, err := lock.AcquireJobClaim(clean)
 		if err != nil {
 			return fmt.Errorf("cannot delete job while controlled by another UI instance: %w", err)
 		}
 		_ = c.Release()
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("cannot inspect ui-job.lock: %w", err)
 	}
 	return os.RemoveAll(clean)
 }

@@ -223,8 +223,13 @@ func validateTarget(t TargetSpec, allowUnlimited bool) error {
 	if t.Match != "" && t.Match != "and" && t.Match != "or" {
 		return fmt.Errorf("invalid target match mode: %q", t.Match)
 	}
-	if t.Unlimited && !allowUnlimited {
-		return errors.New("unlimited target count is not supported by gramvanity CLI; specify a positive count")
+	if t.Unlimited {
+		if !allowUnlimited {
+			return errors.New("unlimited target count is not supported by gramvanity CLI; specify a positive count")
+		}
+		if t.Count > 0 {
+			return errors.New("cannot set both unlimited=true and positive count")
+		}
 	}
 	if err := validateASCIIPath(t.OutDir, "target out_dir"); err != nil {
 		return err

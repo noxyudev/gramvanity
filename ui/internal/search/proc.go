@@ -83,16 +83,22 @@ type Supervisor struct {
 }
 
 type managedJob struct {
-	jobID            string
-	jobDir           string
-	launchID         string
-	controlPath      string
-	targetsFilePath  string
-	reloadSeq        uint64
-	pendingReloadSeq uint64
-	pendingTargets   []TargetSpec
-	pendingUITargets []TargetSpec
-	statusPath      string
+	jobID               string
+	jobDir              string
+	launchID            string
+	controlPath         string
+	targetsFilePath     string
+	reloadSeq           uint64
+	pendingReloadSeq    uint64
+	pendingTargets      []TargetSpec
+	pendingUITargets    []TargetSpec
+	pendingPower        int
+	pendingPowerSent    int
+	pendingPriority     string
+	pendingPrioritySent int
+	lastCtrlKind        string // "" | "power" | "priority" | "reload"
+	lastCtrlSentAt      time.Time
+	statusPath          string
 	logPath         string
 	pid             int
 	procStart       string
@@ -406,12 +412,13 @@ func (s *Supervisor) buildInstanceRecordLocked() *lock.InstanceRecord {
 			exitCopy = &ec
 		}
 		rec.Jobs = []lock.OwnedJobRecord{{
-			JobID:       j.jobID,
-			JobDir:      j.jobDir,
-			LaunchID:    j.launchID,
-			ControlPath: j.controlPath,
-			StatusPath:  j.statusPath,
-			LogPath:     j.logPath,
+			JobID:           j.jobID,
+			JobDir:          j.jobDir,
+			LaunchID:        j.launchID,
+			ControlPath:     j.controlPath,
+			TargetsFilePath: j.targetsFilePath,
+			StatusPath:      j.statusPath,
+			LogPath:         j.logPath,
 			PID:         j.pid,
 			ProcStart:   j.procStart,
 			Run:         j.run,
@@ -948,27 +955,33 @@ func (s *Supervisor) SetPower(power int) (ActiveView, error) {
 		s.mu.Unlock()
 		return v, errors.New("live power control is unavailable (no control file)")
 	}
-	if j.pendingReloadSeq > 0 {
-		v := s.snapshotLocked()
-		s.mu.Unlock()
-		return v, errors.New("target hot-reload is still applying; try again in a moment")
-	}
 	controlPath := j.controlPath
 	jobDir := j.jobDir
 	ready := !j.preExistingDir || j.confirmedOwnDir
+	canWriteNow := j.pendingReloadSeq == 0 && (j.lastCtrlKind == "" || j.lastCtrlKind == "power")
 	s.mu.Unlock()
 
 	if !ready || !dirExists(jobDir) {
 		return s.View(), errors.New("search is still starting; try again in a moment")
 	}
-	payload := fmt.Sprintf("power %d\n", power)
-	if err := lock.WriteFileAtomic(controlPath, []byte(payload), false); err != nil {
-		return s.View(), fmt.Errorf("write control power: %w", err)
+	if canWriteNow {
+		payload := fmt.Sprintf("power %d\n", power)
+		if err := lock.WriteFileAtomic(controlPath, []byte(payload), false); err != nil {
+			return s.View(), fmt.Errorf("write control power: %w", err)
+		}
 	}
 
 	s.mu.Lock()
 	if s.active == j && !j.exited && !j.stopSent {
 		j.spec.Power = power
+		j.pendingPower = power
+		if canWriteNow {
+			j.lastCtrlKind = "power"
+			j.lastCtrlSentAt = time.Now()
+			j.pendingPowerSent = 1
+		} else {
+			j.pendingPowerSent = 0
+		}
 	}
 	v := s.snapshotLocked()
 	s.mu.Unlock()
@@ -1011,32 +1024,83 @@ func (s *Supervisor) SetPriority(prio string) (ActiveView, error) {
 		s.mu.Unlock()
 		return v, errors.New("live priority control is unavailable (no control file)")
 	}
-	if j.pendingReloadSeq > 0 {
-		v := s.snapshotLocked()
-		s.mu.Unlock()
-		return v, errors.New("target hot-reload is still applying; try again in a moment")
-	}
 	controlPath := j.controlPath
 	jobDir := j.jobDir
 	ready := !j.preExistingDir || j.confirmedOwnDir
+	canWriteNow := j.pendingReloadSeq == 0 && (j.lastCtrlKind == "" || j.lastCtrlKind == "priority")
 	s.mu.Unlock()
 
 	if !ready || !dirExists(jobDir) {
 		return s.View(), errors.New("search is still starting; try again in a moment")
 	}
-	payload := fmt.Sprintf("priority %s\n", prio)
-	if err := lock.WriteFileAtomic(controlPath, []byte(payload), false); err != nil {
-		return s.View(), fmt.Errorf("write control priority: %w", err)
+	if canWriteNow {
+		payload := fmt.Sprintf("priority %s\n", prio)
+		if err := lock.WriteFileAtomic(controlPath, []byte(payload), false); err != nil {
+			return s.View(), fmt.Errorf("write control priority: %w", err)
+		}
 	}
 
 	s.mu.Lock()
 	if s.active == j && !j.exited && !j.stopSent {
 		j.spec.Priority = prio
+		j.pendingPriority = prio
+		if canWriteNow {
+			j.lastCtrlKind = "priority"
+			j.lastCtrlSentAt = time.Now()
+			j.pendingPrioritySent = 1
+		} else {
+			j.pendingPrioritySent = 0
+		}
 	}
 	v := s.snapshotLocked()
 	s.mu.Unlock()
 	s.broadcast(v)
 	return v, nil
+}
+
+// flushPendingControl writes the next queued power or priority command once the single-line
+// control file is free (i.e. after C confirms the prior command in status.json).
+// Lock order: pollMu -> ctrlMu -> mu.
+func (s *Supervisor) flushPendingControl(j *managedJob) {
+	s.ctrlMu.Lock()
+	defer s.ctrlMu.Unlock()
+
+	s.mu.Lock()
+	if s.active != j || j.exited || j.readOnly || j.stopSent || j.controlPath == "" || j.pendingReloadSeq > 0 || j.lastCtrlKind != "" {
+		s.mu.Unlock()
+		return
+	}
+	controlPath := j.controlPath
+	jobDir := j.jobDir
+	ready := !j.preExistingDir || j.confirmedOwnDir
+	kind := ""
+	payload := ""
+	if j.pendingPower > 0 {
+		kind = "power"
+		payload = fmt.Sprintf("power %d\n", j.pendingPower)
+	} else if j.pendingPriority != "" {
+		kind = "priority"
+		payload = fmt.Sprintf("priority %s\n", j.pendingPriority)
+	}
+	s.mu.Unlock()
+
+	if kind == "" || !ready || !dirExists(jobDir) {
+		return
+	}
+	if err := lock.WriteFileAtomic(controlPath, []byte(payload), false); err != nil {
+		return
+	}
+	s.mu.Lock()
+	if s.active == j && !j.exited && !j.stopSent && j.pendingReloadSeq == 0 && j.lastCtrlKind == "" {
+		j.lastCtrlKind = kind
+		j.lastCtrlSentAt = time.Now()
+		if kind == "power" {
+			j.pendingPowerSent = 1
+		} else if kind == "priority" {
+			j.pendingPrioritySent = 1
+		}
+	}
+	s.mu.Unlock()
 }
 
 // ReloadTargets atomically writes the pre-registered live targets file, updates ui-job.json,
@@ -1104,6 +1168,10 @@ func (s *Supervisor) ReloadTargets(targets []TargetSpec, uiTargets []TargetSpec)
 	if s.active == j && !j.exited && !j.stopSent {
 		j.reloadSeq = nextSeq
 		j.pendingReloadSeq = nextSeq
+		j.lastCtrlKind = "reload"
+		j.lastCtrlSentAt = time.Now()
+		j.pendingPowerSent = 0
+		j.pendingPrioritySent = 0
 		j.pendingTargets = cloneTargets(targets)
 		if len(uiTargets) > 0 {
 			j.pendingUITargets = cloneTargets(uiTargets)
@@ -1371,16 +1439,17 @@ func (s *Supervisor) markAdoptedExited(j *managedJob) {
 }
 
 type adoptCandidate struct {
-	jobID       string
-	jobDir      string
-	launchID    string
-	controlPath string
-	statusPath  string
-	logPath     string
-	pid         int
-	procStart   string
-	run         string
-	ownerLive   bool
+	jobID           string
+	jobDir          string
+	launchID        string
+	controlPath     string
+	targetsFilePath string
+	statusPath      string
+	logPath         string
+	pid             int
+	procStart       string
+	run             string
+	ownerLive       bool
 }
 
 func (s *Supervisor) isSidecarOwnerLive(rec lock.InstanceRecord) bool {
@@ -1436,6 +1505,9 @@ func (s *Supervisor) Adopt() (bool, error) {
 			if existing.controlPath == "" && c.controlPath != "" {
 				existing.controlPath = c.controlPath
 			}
+			if existing.targetsFilePath == "" && c.targetsFilePath != "" {
+				existing.targetsFilePath = c.targetsFilePath
+			}
 			if existing.logPath == "" && c.logPath != "" {
 				existing.logPath = c.logPath
 			}
@@ -1467,16 +1539,17 @@ func (s *Supervisor) Adopt() (bool, error) {
 				continue
 			}
 			addCand(adoptCandidate{
-				jobID:       jr.JobID,
-				jobDir:      jr.JobDir,
-				launchID:    jr.LaunchID,
-				controlPath: jr.ControlPath,
-				statusPath:  jr.StatusPath,
-				logPath:     jr.LogPath,
-				pid:         jr.PID,
-				procStart:   jr.ProcStart,
-				run:         jr.Run,
-				ownerLive:   ownerLive,
+				jobID:           jr.JobID,
+				jobDir:          jr.JobDir,
+				launchID:        jr.LaunchID,
+				controlPath:     jr.ControlPath,
+				targetsFilePath: jr.TargetsFilePath,
+				statusPath:      jr.StatusPath,
+				logPath:         jr.LogPath,
+				pid:             jr.PID,
+				procStart:       jr.ProcStart,
+				run:             jr.Run,
+				ownerLive:       ownerLive,
 			})
 		}
 	}
@@ -1584,6 +1657,11 @@ func (s *Supervisor) tryAdoptCandidate(c adoptCandidate, allowReadOnly bool) boo
 
 	var adoptedSpec SearchSpec
 	var adoptedTargetsFile string
+	if c.targetsFilePath != "" {
+		if clean, verr := lock.ValidateManagedPath(s.appRoot, c.targetsFilePath, true); verr == nil {
+			adoptedTargetsFile = clean
+		}
+	}
 	adoptedCreated := float64(time.Now().UnixMilli()) / 1000.0
 	var adoptedMerged bool
 	var adoptedMergedFrom []string
@@ -1600,11 +1678,18 @@ func (s *Supervisor) tryAdoptCandidate(c adoptCandidate, allowReadOnly bool) boo
 		adoptedMergedDone = prevMeta.MergedDone
 		adoptedMergedHits = prevMeta.MergedHits
 		adoptedArgv = append([]string(nil), prevMeta.Argv...)
-		if prevMeta.Spec.TargetsFilePath != "" {
+		ctrlMatch := c.controlPath != "" && prevMeta.Spec.ControlPath != "" && sameCleanPath(c.controlPath, prevMeta.Spec.ControlPath)
+		if adoptedTargetsFile == "" && prevMeta.Spec.TargetsFilePath != "" &&
+			((c.launchID != "" && prevMeta.LaunchID == c.launchID) || (c.launchID == "" && ctrlMatch)) {
 			if clean, verr := lock.ValidateManagedPath(s.appRoot, prevMeta.Spec.TargetsFilePath, true); verr == nil {
 				adoptedTargetsFile = clean
 			}
 		}
+	}
+	adoptedSpec.TargetsFilePath = adoptedTargetsFile
+	adoptedSpec.ControlPath = c.controlPath
+	if c.statusPath != "" {
+		adoptedSpec.StatusPath = c.statusPath
 	}
 	j := &managedJob{
 		jobID:           c.jobID,
@@ -1710,9 +1795,12 @@ func (s *Supervisor) pollOnce() {
 
 	// Step B: read status.json ONLY if it matches THIS pid (and run if known).
 	var commitReloadSeq uint64
+	needFlushCtrl := false
+	gotStatus := false
 	if statusPath != "" {
 		if st, err := ReadStatusFile(statusPath); err == nil {
 			if st.PID == pid && (jRun == "" || st.Run == jRun) {
+				gotStatus = true
 				st.RecentHits = MergeDiskHits(jobDir, st.RecentHits)
 				confirmedOwn = true
 				s.mu.Lock()
@@ -1741,13 +1829,95 @@ func (s *Supervisor) pollOnce() {
 							j.pendingReloadSeq = 0
 							j.pendingTargets = nil
 							j.pendingUITargets = nil
+							if j.lastCtrlKind == "reload" {
+								j.lastCtrlKind = ""
+							}
 							changed = true
 						}
+					}
+					// Reconcile pending power / priority control updates against C's actual status.json.
+					// Only count unapplied timeout ticks while C is actively searching (not during startup self-test).
+					searching := st.State == "searching"
+					if j.pendingPower > 0 {
+						if st.Power == j.pendingPower {
+							j.pendingPower = 0
+							j.pendingPowerSent = 0
+							if j.lastCtrlKind == "power" {
+								j.lastCtrlKind = ""
+							}
+						} else if searching && j.lastCtrlKind == "power" {
+							j.pendingPowerSent++
+							if j.pendingPowerSent >= 6 {
+								j.pendingPower = 0
+								j.pendingPowerSent = 0
+								j.lastCtrlKind = ""
+								if st.Power >= 1 && st.Power <= 100 && j.spec.Power != st.Power {
+									j.spec.Power = st.Power
+									changed = true
+								}
+							}
+						}
+					} else if st.Power >= 1 && st.Power <= 100 && j.spec.Power != st.Power {
+						j.spec.Power = st.Power
+						changed = true
+					}
+					if j.pendingPriority != "" {
+						if st.Priority == j.pendingPriority {
+							j.pendingPriority = ""
+							j.pendingPrioritySent = 0
+							if j.lastCtrlKind == "priority" {
+								j.lastCtrlKind = ""
+							}
+						} else if searching && j.lastCtrlKind == "priority" {
+							j.pendingPrioritySent++
+							// Give C ~3s while searching to apply priority; on Linux EPERM (e.g. below -> normal without root),
+							// C keeps its effective priority in status.json, so resync spec.Priority from status.json.
+							if j.pendingPrioritySent >= 6 {
+								j.pendingPriority = ""
+								j.pendingPrioritySent = 0
+								j.lastCtrlKind = ""
+								if IsValidPriority(st.Priority) && j.spec.Priority != st.Priority {
+									j.spec.Priority = st.Priority
+									changed = true
+								}
+							}
+						}
+					} else if IsValidPriority(st.Priority) && j.spec.Priority != st.Priority {
+						j.spec.Priority = st.Priority
+						changed = true
+					}
+					if j.pendingReloadSeq == 0 && j.lastCtrlKind == "" && (j.pendingPower > 0 || j.pendingPriority != "") {
+						needFlushCtrl = true
 					}
 				}
 				s.mu.Unlock()
 			}
 		}
+	}
+	if !gotStatus {
+		// If status.json is absent or disabled (e.g. adopted CLI job without --status),
+		// never wedge the control queue forever: release the current slot after 3s.
+		s.mu.Lock()
+		if s.active == j && !j.exited && j.lastCtrlKind != "" && !j.lastCtrlSentAt.IsZero() &&
+			time.Since(j.lastCtrlSentAt) >= 3*time.Second {
+			switch j.lastCtrlKind {
+			case "power":
+				j.pendingPower = 0
+				j.pendingPowerSent = 0
+			case "priority":
+				j.pendingPriority = ""
+				j.pendingPrioritySent = 0
+			case "reload":
+				j.pendingReloadSeq = 0
+				j.pendingTargets = nil
+				j.pendingUITargets = nil
+			}
+			j.lastCtrlKind = ""
+			if j.pendingReloadSeq == 0 && (j.pendingPower > 0 || j.pendingPriority != "") {
+				needFlushCtrl = true
+			}
+		}
+		s.mu.Unlock()
 	}
 
 	// Commit accepted live target reload to j.spec and ui-job.json under pollMu -> uiJobMu -> mu.
@@ -1765,6 +1935,12 @@ func (s *Supervisor) pollOnce() {
 			j.pendingReloadSeq = 0
 			j.pendingTargets = nil
 			j.pendingUITargets = nil
+			if j.lastCtrlKind == "reload" {
+				j.lastCtrlKind = ""
+			}
+			if j.lastCtrlKind == "" && (j.pendingPower > 0 || j.pendingPriority != "") {
+				needFlushCtrl = true
+			}
 			changed = true
 			if j.uiJobWritten {
 				mc := UIJobMetadata{
@@ -1789,6 +1965,10 @@ func (s *Supervisor) pollOnce() {
 			}
 		}
 		s.uiJobMu.Unlock()
+	}
+
+	if needFlushCtrl {
+		s.flushPendingControl(j)
 	}
 
 	// Step C: once C owns jobDir (new folder appeared OR resume run confirmed), write ui-job.json, claim, flush earlyStop.
@@ -1941,6 +2121,15 @@ func TailLog(path string, maxLines int) ([]string, error) {
 		lines = lines[len(lines)-maxLines:]
 	}
 	return lines, nil
+}
+
+func sameCleanPath(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }
 
 func dirExists(p string) bool {

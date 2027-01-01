@@ -2153,3 +2153,71 @@ func TestMultiLanguageSettingsAndEngineNormalization(t *testing.T) {
 		}
 	}
 }
+
+func TestSSEClientCapAndUITargetsOutDirRejected(t *testing.T) {
+	root := t.TempDir()
+	lid, _ := lock.GenerateLaunchID()
+	sup, err := search.NewSupervisor(root, "", lid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sup.Shutdown()
+
+	srv, err := New(Config{
+		AppRoot:    root,
+		Supervisor: sup,
+		WebFS:      fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}},
+		Version:    "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve() }()
+	defer func() { _ = srv.Close() }()
+
+	cli, csrf := testBootstrapAuth(t, srv, nil)
+	base := srv.BaseURL()
+	origin := strings.TrimSuffix(base, "/")
+
+	// 1. SSE client cap: when sseClients == maxSSEClients, next GET /api/v1/events returns 429.
+	srv.sseClients.Store(maxSSEClients)
+	respSSE, err := cli.Get(base + "api/v1/events")
+	srv.sseClients.Store(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respSSE.Body.Close()
+	if respSSE.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("SSE over cap status = %d, want 429", respSSE.StatusCode)
+	}
+
+	// 2. ui_targets[0].out_dir must be rejected on /api/v1/search/start.
+	payload, _ := json.Marshal(map[string]any{
+		"mode":       "tg-wallet",
+		"form":       "uq",
+		"net":        "mainnet",
+		"power":      65,
+		"targets":    []map[string]any{{"suffixes": []string{"gram"}, "count": 1}},
+		"ui_targets": []map[string]any{{"suffixes": []string{"gram"}, "count": 1, "out_dir": "C:/tmp/escape"}},
+	})
+	req, _ := http.NewRequest(http.MethodPost, base+"api/v1/search/start", bytes.NewReader(payload))
+	req.Header.Set("Origin", origin)
+	req.Header.Set(csrfHeaderName, csrf)
+	resp, err := cli.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("ui_targets with out_dir status = %d, want 400", resp.StatusCode)
+	}
+
+	// 3. resolveLogSessionPath must reject non-regular files (e.g. a directory named ui-fake.log).
+	logsDir := filepath.Join(root, "logs")
+	if err := os.MkdirAll(filepath.Join(logsDir, "ui-fake-dir.log"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, code, err := srv.resolveLogSessionPath("ui-fake-dir.log"); err == nil || code != http.StatusBadRequest {
+		t.Fatalf("resolveLogSessionPath(dir): code=%d err=%v, want 400 error", code, err)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -286,9 +287,15 @@ func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 	if s.supervisor != nil {
 		v := s.supervisor.View()
 		if v.Active && v.JobDir != "" {
-			if activeClean, aerr := lock.ValidateManagedPath(s.appRoot, v.JobDir, true); aerr == nil && activeClean == clean {
-				WriteJSON(w, http.StatusConflict, map[string]any{"error": "cannot delete active running job; stop it first"})
-				return
+			if activeClean, aerr := lock.ValidateManagedPath(s.appRoot, v.JobDir, true); aerr == nil {
+				same := activeClean == clean
+				if runtime.GOOS == "windows" {
+					same = strings.EqualFold(activeClean, clean)
+				}
+				if same {
+					WriteJSON(w, http.StatusConflict, map[string]any{"error": "cannot delete active running job; stop it first"})
+					return
+				}
 			}
 		}
 	}

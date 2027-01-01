@@ -999,6 +999,183 @@ func TestSupervisorSetPower(t *testing.T) {
 	}
 }
 
+func TestSupervisorControlQueueCoalescesPowerPriorityAndResyncs(t *testing.T) {
+	root := t.TempDir()
+	lid, _ := lock.GenerateLaunchID()
+	sup, err := NewSupervisor(root, "", lid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sup.Shutdown()
+
+	jdir := filepath.Join(root, "data", "jobs", "job-ctrlq")
+	if err := os.MkdirAll(jdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctrlPath := filepath.Join(jdir, "control")
+	statusPath := filepath.Join(jdir, "status.json")
+	tok, err := lock.CurrentProcStart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup.mu.Lock()
+	sup.active = &managedJob{
+		jobID:           "job-ctrlq",
+		jobDir:          jdir,
+		launchID:        lid,
+		controlPath:     ctrlPath,
+		statusPath:      statusPath,
+		pid:             os.Getpid(),
+		procStart:       tok,
+		run:             "run-q",
+		phase:           "running",
+		confirmedOwnDir: true,
+		uiJobWritten:    true,
+		spec:            SearchSpec{Mode: "tg-wallet", Power: 65, Priority: "below"},
+	}
+	sup.mu.Unlock()
+
+	// 1. Rapid SetPower(80) followed by SetPriority("above") must NOT overwrite "power 80\n".
+	if _, err := sup.SetPower(80); err != nil {
+		t.Fatalf("SetPower(80): %v", err)
+	}
+	if _, err := sup.SetPriority("above"); err != nil {
+		t.Fatalf("SetPriority(above): %v", err)
+	}
+	raw, err := os.ReadFile(ctrlPath)
+	if err != nil || string(raw) != "power 80\n" {
+		t.Fatalf("control after rapid SetPower+SetPriority = %q (err=%v), want %q", string(raw), err, "power 80\n")
+	}
+
+	// 2. Once status.json confirms power=80, pollOnce must automatically flush "priority above\n".
+	st1 := fmt.Sprintf(`{"v":1,"ts":1,"run":"run-q","pid":%d,"state":"searching","mode":"tg-wallet","power":80,"priority":"below","phrases":"10"}`, os.Getpid())
+	if err := os.WriteFile(statusPath, []byte(st1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sup.pollOnce()
+	raw, err = os.ReadFile(ctrlPath)
+	if err != nil || string(raw) != "priority above\n" {
+		t.Fatalf("control after power confirmed = %q (err=%v), want %q", string(raw), err, "priority above\n")
+	}
+
+	// 3. During state="starting", pendingPriority must NOT prematurely time out or revert!
+	stStart := fmt.Sprintf(`{"v":1,"ts":2,"run":"run-q","pid":%d,"state":"starting","mode":"tg-wallet","power":80,"priority":"below","phrases":"10"}`, os.Getpid())
+	if err := os.WriteFile(statusPath, []byte(stStart), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 8; i++ {
+		sup.pollOnce()
+	}
+	if v := sup.View(); v.Spec == nil || v.Spec.Priority != "above" {
+		t.Fatalf("expected priority 'above' to remain pending during state=starting, got %+v", v.Spec)
+	}
+
+	// 4. Simulate Linux EPERM while state="searching" where status.json stays priority="below":
+	// after 6 polls spec.Priority resyncs to "below".
+	if err := os.WriteFile(statusPath, []byte(st1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		sup.pollOnce()
+	}
+	v := sup.View()
+	if v.Spec == nil || v.Spec.Priority != "below" {
+		t.Fatalf("expected spec.Priority to resync to 'below' after unapplied priority timeout, got %+v", v.Spec)
+	}
+
+	// 5. ReloadTargets + queued SetPower: Reload writes reload 1, SetPower queues without overwriting reload 1,
+	// and once status.json confirms targets_gen=1, pollOnce flushes power 55.
+	sup.mu.Lock()
+	sup.active.targetsFilePath = filepath.Join(jdir, "targets.txt")
+	sup.mu.Unlock()
+	if _, seq, err := sup.ReloadTargets([]TargetSpec{{Label: "T", Suffixes: []string{"gram"}, Count: 1}}, nil); err != nil || seq != 1 {
+		t.Fatalf("ReloadTargets: seq=%d err=%v", seq, err)
+	}
+	if _, err := sup.SetPower(55); err != nil {
+		t.Fatalf("SetPower(55) while reload pending: %v", err)
+	}
+	raw, err = os.ReadFile(ctrlPath)
+	if err != nil || string(raw) != "reload 1\n" {
+		t.Fatalf("control while reload pending = %q (err=%v), want reload 1\\n", string(raw), err)
+	}
+	stRel := fmt.Sprintf(`{"v":1,"ts":3,"run":"run-q","pid":%d,"state":"searching","mode":"tg-wallet","power":80,"priority":"below","targets_gen":1,"reload_seq":1,"phrases":"20"}`, os.Getpid())
+	if err := os.WriteFile(statusPath, []byte(stRel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sup.pollOnce()
+	raw, err = os.ReadFile(ctrlPath)
+	if err != nil || string(raw) != "power 55\n" {
+		t.Fatalf("control after reload confirmed = %q (err=%v), want power 55\\n", string(raw), err)
+	}
+}
+
+func TestSupervisorAdoptTargetsFileChecksLaunchID(t *testing.T) {
+	root := t.TempDir()
+	jdir := filepath.Join(root, "data", "jobs", "job-adopt-tf")
+	if err := os.MkdirAll(jdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldTF := filepath.Join(jdir, "old-targets.txt")
+	newTF := filepath.Join(jdir, "new-targets.txt")
+	staleMeta := fmt.Sprintf(`{"v":1,"job_id":"job-adopt-tf","launch_id":"old-launch","spec":{"mode":"tg-wallet","targets_file_path":%q}}`, oldTF)
+	if err := os.WriteFile(filepath.Join(jdir, "ui-job.json"), []byte(staleMeta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := lock.CurrentProcStart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lidA, _ := lock.GenerateLaunchID()
+	supA, err := NewSupervisor(root, "", lidA, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer supA.Shutdown()
+	ok := supA.tryAdoptCandidate(adoptCandidate{
+		jobID:       "job-adopt-tf",
+		jobDir:      jdir,
+		launchID:    "new-launch",
+		controlPath: filepath.Join(jdir, "control"),
+		pid:         os.Getpid(),
+		procStart:   tok,
+	}, false)
+	if !ok {
+		t.Fatal("expected tryAdoptCandidate Case A to succeed")
+	}
+	supA.mu.Lock()
+	gotA := supA.active.targetsFilePath
+	supA.mu.Unlock()
+	if gotA != "" {
+		t.Fatalf("expected empty targetsFilePath when ui-job.json launchID mismatches, got %q", gotA)
+	}
+	supA.Shutdown()
+
+	lidB, _ := lock.GenerateLaunchID()
+	supB, err := NewSupervisor(root, "", lidB, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer supB.Shutdown()
+	ok = supB.tryAdoptCandidate(adoptCandidate{
+		jobID:           "job-adopt-tf",
+		jobDir:          jdir,
+		launchID:        "new-launch",
+		controlPath:     filepath.Join(jdir, "control"),
+		targetsFilePath: newTF,
+		pid:             os.Getpid(),
+		procStart:       tok,
+	}, false)
+	if !ok {
+		t.Fatal("expected tryAdoptCandidate Case B to succeed")
+	}
+	supB.mu.Lock()
+	gotB := supB.active.targetsFilePath
+	supB.mu.Unlock()
+	if filepath.Clean(gotB) != filepath.Clean(newTF) {
+		t.Fatalf("expected targetsFilePath=%q from OwnedJobRecord, got %q", newTF, gotB)
+	}
+}
+
 func TestSupervisorConcurrentPollOnceNeverSelfDemotes(t *testing.T) {
 	fakeBin := buildFakeSearch(t)
 	root := t.TempDir()

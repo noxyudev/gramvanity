@@ -616,10 +616,8 @@ Field rules:
 - `phrases`, `hits`, `verified` and `skipped` are job totals, including work restored from a
   checkpoint. `hits` counts unique saved addresses, `verified` counts hits that passed the CPU
   re-derivation and, when enabled, the independent verifier; with `--no-verify` it reflects the
-  CPU check only. `skipped` counts ambiguous phrases rejected before saving. `verified` can be
-  greater than `hits`: the current code increments `verified` after a successful check even when
-  writing the hit file fails, while `hits` (and target counts) only advance when a file was saved.
-  This is the existing counter semantics, preserved on purpose.
+  CPU check only. `skipped` counts ambiguous phrases rejected before saving. Both `hits` and
+  `verified` advance only when a hit file is saved (`verified <= hits`).
 - `priority` is the currently active OS process priority (`below`, `normal`, `above`, `high`).
 - `targets_gen` and `reload_seq` (unsigned integers) plus `reload_error` (empty on success)
   report live target hot-reload state when `--targets-file` is active.

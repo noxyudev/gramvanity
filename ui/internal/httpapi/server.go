@@ -443,6 +443,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, s.supervisor.View())
 }
 
+const maxSSEClients int32 = 32
+
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		WriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
@@ -453,12 +455,21 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusInternalServerError, map[string]any{"error": "streaming unsupported"})
 		return
 	}
+	for {
+		cur := s.sseClients.Load()
+		if cur >= maxSSEClients {
+			WriteJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many active event streams"})
+			return
+		}
+		if s.sseClients.CompareAndSwap(cur, cur+1) {
+			break
+		}
+	}
+	defer s.sseClients.Add(-1)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "keep-alive")
-
-	s.sseClients.Add(1)
-	defer s.sseClients.Add(-1)
 
 	ch, unsub := s.supervisor.Subscribe()
 	defer unsub()
@@ -505,6 +516,12 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	for i := range spec.Targets {
 		if spec.Targets[i].OutDir != "" {
 			WriteJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("target %d custom out_dir is not allowed on /api/v1/search/start", i+1)})
+			return
+		}
+	}
+	for i := range spec.UITargets {
+		if spec.UITargets[i].OutDir != "" {
+			WriteJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("ui_target %d custom out_dir is not allowed on /api/v1/search/start", i+1)})
 			return
 		}
 	}
@@ -711,9 +728,12 @@ func (s *Server) resolveLogSessionPath(name string) (string, int, error) {
 		logsDir = evalDir
 	}
 	target := filepath.Join(logsDir, name)
-	fi, err := os.Stat(target)
-	if err != nil || fi.IsDir() {
+	lfi, err := os.Lstat(target)
+	if err != nil {
 		return "", http.StatusNotFound, errors.New("log session not found")
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+		return "", http.StatusBadRequest, errors.New("log session must be a regular file")
 	}
 	evalTarget, err := filepath.EvalSymlinks(target)
 	if err != nil {

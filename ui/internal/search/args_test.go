@@ -672,4 +672,11 @@ func TestTargetExcludesArgsAndFormat(t *testing.T) {
 			t.Fatalf("expected invalid excludes target %+v to fail", bad)
 		}
 	}
+	// Contradictory Unlimited=true with Count > 0 must be rejected in FormatLiveTargets and BuildPatternInfoArgs.
+	if _, err := FormatLiveTargets([]TargetSpec{{Suffixes: []string{"gram"}, Unlimited: true, Count: 5}}); err == nil {
+		t.Fatal("expected FormatLiveTargets to reject Unlimited=true with Count > 0")
+	}
+	if _, err := BuildPatternInfoArgs(SearchSpec{Targets: []TargetSpec{{Suffixes: []string{"gram"}, Unlimited: true, Count: 5}}}); err == nil {
+		t.Fatal("expected BuildPatternInfoArgs to reject Unlimited=true with Count > 0")
+	}
 }

@@ -26,7 +26,7 @@ func (u *unixTray) Notify(title, body string) {
 	if err != nil || path == "" {
 		return
 	}
-	cmd := exec.Command(path, title, body)
+	cmd := exec.Command(path, "--", title, body)
 	if err := cmd.Start(); err == nil {
 		go func() { _ = cmd.Wait() }()
 	}

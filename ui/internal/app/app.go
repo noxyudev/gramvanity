@@ -27,7 +27,7 @@ import (
 )
 
 // Version is the gramvanity UI version string.
-const Version = "1.3.0"
+const Version = "2.0.0"
 
 // Options holds parsed CLI options for gramvanity-ui.
 type Options struct {
