@@ -255,8 +255,8 @@
   "doc_detail_dirs_skipped_ascii": "Ignorado porque o caminho de instalação contém caracteres não ASCII",
   "doc_detail_dirs_writable": "Pastas config/, data/ e logs/ têm permissão de escrita",
   "doc_detail_settings_invalid": "settings.json inválido: {err}",
-  "doc_detail_env_ok": "PCI GPUs: {gpus}, ICDs: {icds}, SIMD: {simd}",
-  "doc_detail_env_info": "PCI GPUs: {gpus}; info: {info}",
+  "doc_detail_env_ok": "GPUs PCI: {gpus}, ICDs: {icds}, SIMD: {simd}",
+  "doc_detail_env_info": "GPUs PCI: {gpus}; info: {info}",
   "doc_detail_env_fallback": "probe-env indisponível, usando list-devices como alternativa: {err}",
   "doc_detail_devices_error": "Não foi possível consultar os dispositivos de cálculo: {err}",
   "doc_detail_no_devices": "Nenhum dispositivo de cálculo detectado",
@@ -309,6 +309,7 @@
   "activate_btn_check": "Verificar saldo",
   "activate_btn_send": "Ativar",
   "activate_running": "Consultando a rede TON…",
+  "activate_sending": "Enviando transação de ativação…",
   "activate_check_ok_toast": "Verificação de saldo concluída.",
   "activate_ok_toast": "Carteira ativada com sucesso.",
   "btn_copy_logs": "Copiar logs",
@@ -367,5 +368,5 @@
   "info_defaults_title": "Padrões",
   "info_defaults_body": "Pré-selecionados automaticamente ao abrir o app. Alterar padrões nunca afeta uma busca em andamento.",
   "info_activate_tg_title": "Ativação do Telegram Wallet",
-  "info_activate_tg_body": "Novos endereços Telegram Wallet precisam ser ativados uma vez na blockchain antes de importar.\n\n• Passo 1 — envie 0.05 GRAM para o endereço UQ (escaneie o QR ou copie)\n• Passo 2 — clique em Verificar saldo para confirmar o depósito\n• Passo 3 — marque a caixa de confirmação e clique em Ativar\n\n> Sua frase semente fica somente neste computador e nunca é enviada ao navegador."
+  "info_activate_tg_body": "Novos endereços Telegram Wallet precisam ser ativados uma vez na blockchain antes de importar.\n\n• Passo 1 — envie 0.05 GRAM para o endereço UQ (escaneie o QR ou copie)\n• Passo 2 — clique em Verificar saldo para confirmar o depósito, marque a caixa de confirmação e clique em Ativar\n\n> Sua frase semente fica somente neste computador e nunca é enviada ao navegador."
 }

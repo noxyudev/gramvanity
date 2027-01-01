@@ -1102,7 +1102,9 @@
           for (var u = 0; u < lines.length; u++) {
             var uline = lines[u].trim().replace(/^\u2022\s*/, "");
             if (!uline) continue;
-            ul.appendChild(el("li", "", uline));
+            var li = el("li", "");
+            li.appendChild(el("span", "", uline));
+            ul.appendChild(li);
           }
           bodyEl.appendChild(ul);
         }

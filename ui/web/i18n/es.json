@@ -309,6 +309,7 @@
   "activate_btn_check": "Comprobar saldo",
   "activate_btn_send": "Activar",
   "activate_running": "Consultando la red TON…",
+  "activate_sending": "Enviando transacción de activación…",
   "activate_check_ok_toast": "Comprobación de saldo completada.",
   "activate_ok_toast": "Billetera activada correctamente.",
   "btn_copy_logs": "Copiar registros",
@@ -367,5 +368,5 @@
   "info_defaults_title": "Valores predeterminados",
   "info_defaults_body": "Se preseleccionan automáticamente cada vez que abres la app. Cambiarlos nunca afecta a una búsqueda ya en curso.",
   "info_activate_tg_title": "Activación de Telegram Wallet",
-  "info_activate_tg_body": "Las nuevas direcciones de Telegram Wallet deben activarse una vez en cadena antes de importarlas.\n\n• Paso 1 — envía 0.05 GRAM a la dirección UQ (escanea QR o copia)\n• Paso 2 — pulsa Comprobar saldo para confirmar el depósito\n• Paso 3 — marca la casilla de confirmación y pulsa Activar\n\n> Tu frase semilla se queda solo en este equipo y nunca se envía al navegador."
+  "info_activate_tg_body": "Las nuevas direcciones de Telegram Wallet deben activarse una vez en cadena antes de importarlas.\n\n• Paso 1 — envía 0.05 GRAM a la dirección UQ (escanea QR o copia)\n• Paso 2 — pulsa Comprobar saldo para confirmar el depósito, marca la casilla de confirmación y pulsa Activar\n\n> Tu frase semilla se queda solo en este equipo y nunca se envía al navegador."
 }

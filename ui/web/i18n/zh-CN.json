@@ -309,6 +309,7 @@
   "activate_btn_check": "检查余额",
   "activate_btn_send": "激活",
   "activate_running": "正在查询 TON 网络…",
+  "activate_sending": "正在发送激活交易…",
   "activate_check_ok_toast": "余额检查完成。",
   "activate_ok_toast": "钱包激活成功。",
   "btn_copy_logs": "复制日志",
@@ -367,5 +368,5 @@
   "info_defaults_title": "默认配置",
   "info_defaults_body": "每次打开程序时自动预选这些参数。修改默认配置不会影响正在运行的搜索。",
   "info_activate_tg_title": "激活 Telegram Wallet",
-  "info_activate_tg_body": "新生成的 Telegram Wallet 地址导入前需在链上激活一次。\n\n• 第 1 步 — 向 UQ 地址转入 0.05 GRAM（扫码或复制地址）\n• 第 2 步 — 点击「检查余额」确认到账\n• 第 3 步 — 勾选确认框并点击「激活」\n\n> 您的助记词仅保存在本机，绝不会传输至浏览器。"
+  "info_activate_tg_body": "新生成的 Telegram Wallet 地址导入前需在链上激活一次。\n\n• 第 1 步 — 向 UQ 地址转入 0.05 GRAM（扫码或复制地址）\n• 第 2 步 — 点击「检查余额」确认到账，勾选确认框并点击「激活」\n\n> 您的助记词仅保存在本机，绝不会传输至浏览器。"
 }

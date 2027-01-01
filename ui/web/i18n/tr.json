@@ -309,6 +309,7 @@
   "activate_btn_check": "Bakiyeyi kontrol et",
   "activate_btn_send": "Etkinleştir",
   "activate_running": "TON ağı kontrol ediliyor…",
+  "activate_sending": "Etkinleştirme işlemi gönderiliyor…",
   "activate_check_ok_toast": "Bakiye kontrolü tamamlandı.",
   "activate_ok_toast": "Cüzdan başarıyla etkinleştirildi.",
   "btn_copy_logs": "Günlükleri kopyala",
@@ -367,5 +368,5 @@
   "info_defaults_title": "Varsayılanlar",
   "info_defaults_body": "Uygulama her açıldığında otomatik olarak seçilir. Varsayılanları değiştirmek çalışmakta olan aramayı etkilemez.",
   "info_activate_tg_title": "Telegram Wallet Aktivasyonu",
-  "info_activate_tg_body": "Yeni Telegram Wallet adresleri içe aktarılmadan önce zincir üzerinde bir kez etkinleştirilmelidir.\n\n• Adım 1 — UQ adresine 0.05 GRAM gönderin (QR tarayın veya kopyalayın)\n• Adım 2 — Yatırımın ulaştığını doğrulamak için «Bakiyeyi kontrol et»e tıklayın\n• Adım 3 — Onay kutusunu işaretleyip «Etkinleştir»e tıklayın\n\n> Kurtarma ifadeniz yalnızca bu bilgisayarda kalır ve asla tarayıcıya gönderilmez."
+  "info_activate_tg_body": "Yeni Telegram Wallet adresleri içe aktarılmadan önce zincir üzerinde bir kez etkinleştirilmelidir.\n\n• Adım 1 — UQ adresine 0.05 GRAM gönderin (QR tarayın veya kopyalayın)\n• Adım 2 — Yatırımın ulaştığını doğrulamak için «Bakiyeyi kontrol et»e tıklayın, onay kutusunu işaretleyip «Etkinleştir»e tıklayın\n\n> Kurtarma ifadeniz yalnızca bu bilgisayarda kalır ve asla tarayıcıya gönderilmez."
 }
