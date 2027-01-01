@@ -285,7 +285,7 @@
   "qr_alt": "TON adresi QR kodu",
   "qr_error": "QR kodu oluşturulamadı.",
   "donate_modal_title": "gramvanity projesini destekle",
-  "donate_modal_desc": "gramvanity akılda kalıcı bir adres bulmanıza yardımcı olduysa geliştirmeyi TON ağında destekleyebilirsiniz (TON / GRAM / USDT):",
+  "donate_modal_desc": "Geliştiriciyi TON ağında transfer yaparak destekleyebilirsiniz",
   "live_targets_modal_title": "Hedefleri canlı düzenle",
   "live_targets_modal_desc": "Değişiklikler GPU'yu yeniden başlatmadan anında uygulanır. Değişmeyen hedeflerin ilerlemesi korunur.",
   "live_targets_empty_err": "Ön ek veya son ek içeren en az bir hedef ekleyin.",

@@ -30,6 +30,7 @@ var (
 	pfxHitVerified   = []byte("=== HIT (verified)")
 	pfxHitUnverified = []byte("=== UNVERIFIED HIT")
 	pfxMatchedTarget = []byte("matched target ")
+	pfxMatchedForm   = []byte("matched form:")
 	pfxCandIndex     = []byte("candidate index:")
 	pfxAddrUQ        = []byte("address UQ ")
 	pfxAddr0Q        = []byte("address 0Q ")
@@ -98,6 +99,11 @@ func ParseHitFilePublic(data []byte, basename string, modTime time.Time) (Status
 						h.Targets = append(h.Targets, name)
 					}
 				}
+			}
+		case bytes.HasPrefix(line, pfxMatchedForm):
+			mf := bytes.TrimSpace(line[len(pfxMatchedForm):])
+			if len(mf) > 0 {
+				h.MatchedForm = string(mf)
 			}
 		case bytes.HasPrefix(line, pfxCandIndex):
 			valBytes := bytes.TrimSpace(line[len(pfxCandIndex):])
@@ -291,22 +297,25 @@ func MergeDiskHits(jobDir string, statusHits []StatusHit) []StatusHit {
 		return out
 	}
 
-	seen := make(map[string]bool, len(statusHits)+len(diskHits))
+	seenIdx := make(map[string]int, len(statusHits)+len(diskHits))
 	merged := make([]StatusHit, 0, len(statusHits)+len(diskHits))
 	for _, h := range statusHits {
 		k := statusHitKey(h)
 		if k != "" {
-			seen[k] = true
+			seenIdx[k] = len(merged)
 		}
 		merged = append(merged, cloneStatusHit(h))
 	}
 	for _, h := range diskHits {
 		k := statusHitKey(h)
-		if k != "" && seen[k] {
-			continue
-		}
 		if k != "" {
-			seen[k] = true
+			if idx, exists := seenIdx[k]; exists {
+				if merged[idx].MatchedForm == "" && h.MatchedForm != "" {
+					merged[idx].MatchedForm = h.MatchedForm
+				}
+				continue
+			}
+			seenIdx[k] = len(merged)
 		}
 		merged = append(merged, h)
 	}

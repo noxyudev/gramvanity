@@ -285,7 +285,7 @@
   "qr_alt": "Código QR de dirección TON",
   "qr_error": "No se pudo generar el código QR.",
   "donate_modal_title": "Apoyar a gramvanity",
-  "donate_modal_desc": "Si gramvanity te ayudó a encontrar una dirección memorable, puedes apoyar el desarrollo en TON (TON / GRAM / USDT):",
+  "donate_modal_desc": "Puedes apoyar al desarrollador con una transferencia en la red TON",
   "live_targets_modal_title": "Editar objetivos en vivo",
   "live_targets_modal_desc": "Los cambios se aplican al instante sin reiniciar la GPU. Se conserva el progreso de los objetivos sin cambios.",
   "live_targets_empty_err": "Añade al menos un objetivo con prefijo o sufijo.",

@@ -212,6 +212,37 @@
     return row;
   }
 
+  function bannerIconId(tone) {
+    if (tone === "ok") return "ic-check-circle";
+    if (tone === "error") return "ic-x-circle";
+    return "ic-alert";
+  }
+
+  function makeBannerEl(tone, text) {
+    var t = (tone === "ok" || tone === "error") ? tone : "warn";
+    var node = el("div", "banner " + t);
+    node.setAttribute("role", t === "error" ? "alert" : "status");
+    node.appendChild(svgIcon(bannerIconId(t), "ic ic-sm banner-ic"));
+    node.appendChild(el("span", "banner-text", text || ""));
+    return node;
+  }
+
+  function setBannerState(node, tone, text) {
+    if (!node) return;
+    if (!text) {
+      clearEl(node);
+      node.className = "banner hidden";
+      node.removeAttribute("role");
+      return;
+    }
+    var t = (tone === "ok" || tone === "error") ? tone : "warn";
+    clearEl(node);
+    node.className = "banner " + t;
+    node.setAttribute("role", t === "error" ? "alert" : "status");
+    node.appendChild(svgIcon(bannerIconId(t), "ic ic-sm banner-ic"));
+    node.appendChild(el("span", "banner-text", text));
+  }
+
   function makeEmptyState(titleKey, subKey) {
     var box = el("div", "empty-state");
     var t = el("div", "empty-title", tr(titleKey));
@@ -633,7 +664,6 @@
     var ic = $("btnSoundIcon");
     if (btn && ic) {
       var audible = on && vol > 0;
-      btn.classList.toggle("accent-tint", audible);
       var use = ic.querySelector("use");
       if (use) use.setAttribute("href", audible ? "#ic-volume" : "#ic-volume-x");
     }
@@ -645,7 +675,10 @@
     var hadFocus = !!(pop && pop.contains(document.activeElement));
     soundPopoverOpen = !!open;
     setOverlayOpen(pop, soundPopoverOpen);
-    if (btn) btn.setAttribute("aria-expanded", String(soundPopoverOpen));
+    if (btn) {
+      btn.setAttribute("aria-expanded", String(soundPopoverOpen));
+      btn.classList.toggle("active", soundPopoverOpen);
+    }
     if (soundPopoverOpen && pop) {
       var focusables = getModalFocusables(pop);
       if (focusables.length) {
@@ -914,7 +947,8 @@
 
     currentLang = targetLang;
     document.documentElement.lang = currentLang;
-    document.documentElement.dir = UI_LANGS[currentLang].dir;
+    document.documentElement.dir = "ltr";
+    document.documentElement.setAttribute("data-text-dir", UI_LANGS[currentLang].dir);
     dict = nextDict;
     applyI18nInPlace();
     try { window.localStorage.setItem("gv_lang", currentLang); } catch (e) {}
@@ -946,8 +980,11 @@
     }
     if (lastBenchOutput) renderStructuredLog($("benchFeed"), lastBenchOutput, { timestamps: lastBenchTimestamps });
     if (lastSelftestBanner && $("selftestResultBanner")) {
-      $("selftestResultBanner").className = lastSelftestBanner.cls;
-      $("selftestResultBanner").textContent = lastSelftestBanner.key ? tr(lastSelftestBanner.key) : (lastSelftestBanner.raw || "");
+      setBannerState(
+        $("selftestResultBanner"),
+        lastSelftestBanner.tone,
+        lastSelftestBanner.key ? tr(lastSelftestBanner.key) : (lastSelftestBanner.raw || "")
+      );
     }
     if (lastSelftestOutput) renderStructuredLog($("diagFeed"), lastSelftestOutput, { defaultTs: lastSelftestTs });
     if (currentView) renderView(currentView);
@@ -1514,14 +1551,11 @@
       }
     }
     if (lowDev) {
-      warn.textContent = tr("warn_low_cu", { cu: lowDev.compute_units });
-      warn.classList.remove("hidden");
+      setBannerState(warn, "warn", tr("warn_low_cu", { cu: lowDev.compute_units }));
     } else if (selIdxs.length >= 2 && hasFastDgpu && hasCpu) {
-      warn.textContent = tr("warn_mixed_dgpu_cpu");
-      warn.classList.remove("hidden");
+      setBannerState(warn, "warn", tr("warn_mixed_dgpu_cpu"));
     } else {
-      warn.textContent = "";
-      warn.classList.add("hidden");
+      setBannerState(warn, "", "");
     }
   }
 
@@ -2400,7 +2434,7 @@
       box.appendChild(mHead);
 
       if (!combined.length && overflowCount > 0) {
-        box.appendChild(el("div", "banner warn", tr("variants_overflow", { n: formatNumber(overflowCount) })));
+        box.appendChild(makeBannerEl("warn", tr("variants_overflow", { n: formatNumber(overflowCount) })));
         return;
       }
       if (!combined.length) {
@@ -2577,7 +2611,7 @@
 
     if (!exp.ok) {
       var errKey = exp.reason === "too_long" ? "variants_too_long_error" : "variants_syntax_error";
-      box.appendChild(el("div", "banner error", tr(errKey, { max: MAX_PATTERN_LEN })));
+      box.appendChild(makeBannerEl("error", tr(errKey, { max: MAX_PATTERN_LEN })));
       return;
     }
 
@@ -2587,7 +2621,7 @@
     }
 
     if (exp.overflow) {
-      box.appendChild(el("div", "banner warn", tr("variants_overflow", { n: formatNumber(exp.total) })));
+      box.appendChild(makeBannerEl("warn", tr("variants_overflow", { n: formatNumber(exp.total) })));
       return;
     }
 
@@ -2623,7 +2657,7 @@
       clearEl(listHost);
       clearEl(pagerHost);
       if (editable && activeCount === 0 && exp.variants.length > 0) {
-        listHost.appendChild(el("div", "banner warn", tr("variants_all_muted")));
+        listHost.appendChild(makeBannerEl("warn", tr("variants_all_muted")));
       }
       var activeKeys = (!editable && opts.activeVariantKeys) ? opts.activeVariantKeys : null;
       var q = String(stateRef.query || "").trim().toLowerCase();
@@ -3940,7 +3974,7 @@
   function openDonateModal() {
     var addrEl = $("donateAddrVal");
     if (addrEl) addrEl.textContent = DONATE_ADDR_UQ;
-    renderQRInto($("donateQRStage"), DONATE_ADDR_UQ, 196);
+    renderQRInto($("donateQRStage"), DONATE_ADDR_UQ, 176);
     openModal("donateModal");
   }
 
@@ -3980,8 +4014,7 @@
     $("btnActivateFundedCheck").disabled = false;
     setActivateFunded(false);
     clearEl($("activateQRStage"));
-    $("activateStatusBanner").textContent = "";
-    $("activateStatusBanner").className = "banner hidden";
+    setBannerState($("activateStatusBanner"), "", "");
     $("activateOutput").textContent = "";
     $("activateDetails").classList.add("hidden");
     $("activateDetails").open = false;
@@ -4002,8 +4035,7 @@
     if (addrUQ) {
       renderQRInto($("activateQRStage"), "ton://transfer/" + addrUQ + "?amount=50000000", 104);
     }
-    $("activateStatusBanner").textContent = "";
-    $("activateStatusBanner").className = "banner hidden";
+    setBannerState($("activateStatusBanner"), "", "");
     $("activateOutput").textContent = "";
     $("activateDetails").classList.add("hidden");
     $("activateDetails").open = false;
@@ -4018,8 +4050,7 @@
     var outBox = $("activateOutput");
     var stBanner = $("activateStatusBanner");
     var det = $("activateDetails");
-    stBanner.className = "banner warn";
-    stBanner.textContent = tr("activate_running");
+    setBannerState(stBanner, "warn", tr("activate_running"));
     outBox.textContent = tr("activate_running");
     det.classList.remove("hidden");
     $("btnActivateCheck").disabled = true;
@@ -4037,20 +4068,17 @@
       outBox.textContent = res.output || res.error || "";
       if (res.ok) {
         var okMsg = action === "check" ? tr("activate_check_ok_toast") : tr("activate_ok_toast");
-        stBanner.className = "banner ok";
-        stBanner.textContent = okMsg;
+        setBannerState(stBanner, "ok", okMsg);
         showOk(okMsg);
       } else {
-        stBanner.className = "banner error";
-        stBanner.textContent = res.error || tr("err_activation_failed");
+        setBannerState(stBanner, "error", res.error || tr("err_activation_failed"));
         det.open = true;
         showError(res.error || tr("err_activation_failed"));
       }
     } catch (e) {
       if (seq !== activateSeq || activeActivateCtx !== ctx) return;
       outBox.textContent = e.message;
-      stBanner.className = "banner error";
-      stBanner.textContent = e.message;
+      setBannerState(stBanner, "error", e.message);
       det.open = true;
       showError(e.message);
     } finally {
@@ -4067,7 +4095,8 @@
     revealSeq++;
     currentRevealPhrase = "";
     clearEl($("revealPhraseGrid"));
-    clearEl($("revealMeta"));
+    clearEl($("revealTags"));
+    if ($("revealMeta")) $("revealMeta").textContent = "";
     closeModal("revealModal");
   }
 
@@ -4084,20 +4113,19 @@
         phrase = "";
         return;
       }
-      var meta = $("revealMeta");
-      clearEl(meta);
-      if (data.mode) meta.appendChild(el("span", "tag accent", data.mode));
-      if (data.index !== undefined && data.index !== "") {
-        meta.appendChild(el("span", "tag tabular", "#" + formatIntString(data.index)));
+      var tags = $("revealTags");
+      if (tags) {
+        clearEl(tags);
+        if (data.mode) tags.appendChild(el("span", "tag accent", data.mode));
+        if (data.index !== undefined && data.index !== "") {
+          tags.appendChild(el("span", "tag tabular", "#" + formatIntString(data.index)));
+        }
       }
-      var fLow = String(formVal || "uq").toLowerCase();
-      if ((fLow === "both" || fLow === "uq/eq") && data.uq && data.eq) {
-        meta.appendChild(el("span", "mono muted", data.uq));
-        meta.appendChild(el("span", "mono muted", data.eq));
-      } else if (fLow === "eq" && data.eq) {
-        meta.appendChild(el("span", "mono muted", data.eq));
-      } else if (data.uq || data.eq) {
-        meta.appendChild(el("span", "mono muted", data.uq || data.eq));
+      var meta = $("revealMeta");
+      if (meta) {
+        var fLow = String(formVal || "uq").toLowerCase();
+        var singleAddr = (fLow === "eq" ? (data.eq || data.uq) : (data.uq || data.eq)) || "";
+        meta.textContent = singleAddr;
       }
 
       currentRevealPhrase = phrase;
@@ -4106,7 +4134,8 @@
       var words = currentRevealPhrase ? currentRevealPhrase.split(/\s+/) : [];
       for (var i = 0; i < words.length; i++) {
         var cell = el("div", "seed-word");
-        cell.appendChild(el("span", "seed-idx", String(i + 1)));
+        var idxTxt = (i + 1) < 10 ? ("0" + String(i + 1)) : String(i + 1);
+        cell.appendChild(el("span", "seed-idx", idxTxt));
         cell.appendChild(el("span", "seed-txt", words[i]));
         grid.appendChild(cell);
       }
@@ -4140,8 +4169,8 @@
     return String(ts);
   }
 
-  function makeShortAddrButton(fullAddr, isSecondary, onCopied) {
-    var btn = el("button", "hit-addr-btn" + (isSecondary ? " secondary-addr" : ""));
+  function makeShortAddrButton(fullAddr, onCopied) {
+    var btn = el("button", "hit-addr-btn");
     btn.type = "button";
     btn.title = fullAddr;
     btn.setAttribute("aria-label", tr("aria_copy_addr"));
@@ -4199,33 +4228,164 @@
     return resolved.length ? resolved : raw;
   }
 
+  function patternMatchesAddrPart(patStr, addr, isSuffix, ignoreCase) {
+    if (!patStr || !addr) return false;
+    var p = parsePatternTokens(patStr, ignoreCase);
+    if (!p || !p.ok || !p.slots.length) return false;
+    var len = p.slots.length;
+    var start = isSuffix ? (addr.length - len) : 2;
+    if (start < 0 || start + len > addr.length) return false;
+    for (var i = 0; i < len; i++) {
+      var ch = addr.charAt(start + i);
+      var slots = p.slots[i];
+      var okChar = false;
+      for (var j = 0; j < slots.length; j++) {
+        if (ignoreCase ? (slots[j].toLowerCase() === ch.toLowerCase()) : (slots[j] === ch)) {
+          okChar = true;
+          break;
+        }
+      }
+      if (!okChar) return false;
+    }
+    return true;
+  }
+
+  function targetSpecMatchesAddr(st, addr) {
+    if (!st || !addr) return false;
+    var ic = !!st.ignore_case;
+    var rawPrefs = Array.isArray(st.prefixes) ? st.prefixes : splitPatterns(st.prefixes);
+    var sufs = Array.isArray(st.suffixes) ? st.suffixes : splitPatterns(st.suffixes);
+    var prefs = effectivePrefixesForTarget(st, rawPrefs, sufs);
+    if (!prefs.length && !sufs.length) return false;
+
+    var pOk = false;
+    for (var pi = 0; pi < prefs.length; pi++) {
+      if (patternMatchesAddrPart(prefs[pi], addr, false, ic)) { pOk = true; break; }
+    }
+    var sOk = false;
+    for (var si = 0; si < sufs.length; si++) {
+      if (patternMatchesAddrPart(sufs[si], addr, true, ic)) { sOk = true; break; }
+    }
+
+    if (prefs.length && sufs.length) {
+      if (st.match === "or") return pOk || sOk;
+      if (!(pOk && sOk)) return false;
+    } else if (prefs.length) {
+      if (!pOk) return false;
+    } else {
+      if (!sOk) return false;
+    }
+
+    // Check colon-delimited excludes ("PREFIX:SUFFIX") matching opencl/src/pattern.c
+    if (Array.isArray(st.excludes) && st.excludes.length) {
+      for (var ei = 0; ei < st.excludes.length; ei++) {
+        var rawEx = String(st.excludes[ei] || "");
+        var sep = rawEx.indexOf(":");
+        if (sep < 0) continue;
+        var exPre = rawEx.slice(0, sep).trim();
+        var exSuf = rawEx.slice(sep + 1).trim();
+        if (exPre && exSuf &&
+            patternMatchesAddrPart(exPre, addr, false, ic) &&
+            patternMatchesAddrPart(exSuf, addr, true, ic)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  function matchTargetsListForForms(list, hitTargets, uq, eq) {
+    if (!list || !list.length) return null;
+    var uqHit = false;
+    var eqHit = false;
+    var testedLabeled = false;
+    if (hitTargets.length) {
+      for (var i = 0; i < list.length; i++) {
+        var st = list[i];
+        if (!st) continue;
+        var stLbl = st.label || autoLabelForTarget(st, i);
+        if (hitTargets.indexOf(st.label) < 0 && hitTargets.indexOf(stLbl) < 0) continue;
+        testedLabeled = true;
+        if (targetSpecMatchesAddr(st, uq)) uqHit = true;
+        if (targetSpecMatchesAddr(st, eq)) eqHit = true;
+      }
+    }
+    if (!testedLabeled || (!uqHit && !eqHit)) {
+      for (var j = 0; j < list.length; j++) {
+        if (targetSpecMatchesAddr(list[j], uq)) uqHit = true;
+        if (targetSpecMatchesAddr(list[j], eq)) eqHit = true;
+      }
+    }
+    if (eqHit && !uqHit) return { form: "eq", addr: eq };
+    if (uqHit && !eqHit) return { form: "uq", addr: uq };
+    if (uqHit && eqHit) return { form: "uq", addr: uq };
+    return null;
+  }
+
+  function resolveHitMatchedAddress(h, ctx) {
+    var uq = (h && h.uq) || "";
+    var eq = (h && h.eq) || "";
+    if (uq && !eq) return { form: "uq", addr: uq };
+    if (eq && !uq) return { form: "eq", addr: eq };
+    if (!uq && !eq) return { form: "uq", addr: "" };
+
+    // 1. Authoritative matched form from hit-*.txt (UQ / EQ / 0Q / kQ / UQ+EQ / 0Q+kQ)
+    var mf = String((h && h.matched_form) || "").trim().toLowerCase();
+    if (mf === "eq" || mf === "kq") return { form: "eq", addr: eq };
+    if (mf === "uq" || mf === "0q" || mf === "uq+eq" || mf === "0q+kq") return { form: "uq", addr: uq };
+
+    // 2. Explicit single-form job setting (empty form for legacy/CLI jobs falls through to pattern check)
+    var formLow = String((ctx && ctx.form) || "").trim().toLowerCase();
+    if (formLow === "eq") return { form: "eq", addr: eq };
+    if (formLow === "uq") return { form: "uq", addr: uq };
+
+    var hitTargets = (h && h.targets && h.targets.length) ? h.targets : [];
+
+    // 3. Test active C target specs first (avoids muted variants in all_patterns / Each mode)
+    var rawRes = matchTargetsListForForms(ctx && ctx.rawTargets, hitTargets, uq, eq);
+    if (rawRes) return rawRes;
+
+    // 4. Fall back to UI display target specs
+    var uiRes = matchTargetsListForForms(ctx && ctx.specTargets, hitTargets, uq, eq);
+    if (uiRes) return uiRes;
+
+    // 5. Fallback for legacy/CLI jobs without specTargets: test reported target labels directly
+    if (hitTargets.length) {
+      for (var pass = 0; pass < 2; pass++) {
+        var ci = (pass === 1);
+        var aU = ci ? uq.toLowerCase() : uq;
+        var aE = ci ? eq.toLowerCase() : eq;
+        var mU = false;
+        var mE = false;
+        for (var t = 0; t < hitTargets.length; t++) {
+          var tok = String(hitTargets[t] || "").trim();
+          if (!tok) continue;
+          var needle = ci ? tok.toLowerCase() : tok;
+          if (aU.slice(-needle.length) === needle || aU.slice(2, 2 + needle.length) === needle) mU = true;
+          if (aE.slice(-needle.length) === needle || aE.slice(2, 2 + needle.length) === needle) mE = true;
+        }
+        if (mE && !mU) return { form: "eq", addr: eq };
+        if (mU && !mE) return { form: "uq", addr: uq };
+      }
+    }
+
+    return { form: "uq", addr: uq };
+  }
+
   function buildHitCard(h, ctx) {
     var extVerified = !!(h.verified && ctx.verify === true);
     var wrap = el("div", "hit-item-wrap");
     if (!extVerified) {
-      wrap.appendChild(el("div", "banner error", tr("unverified_banner")));
+      wrap.appendChild(makeBannerEl("error", tr("unverified_banner")));
     }
 
-    var formLow = String(ctx.form || "uq").toLowerCase();
-    var showBoth = formLow === "both" || formLow === "uq/eq";
-    var primaryAddr = (formLow === "eq" ? (h.eq || h.uq) : (h.uq || h.eq)) || "";
+    var matched = resolveHitMatchedAddress(h, ctx);
+    var primaryAddr = matched.addr;
 
     var row = el("div", "capsule-row compact" + (extVerified ? "" : " hit-unverified"));
 
     var main = el("div", "row-main");
-    if (showBoth && h.uq && h.eq) {
-      var addrLine1 = el("div", "hit-addr-line");
-      if (extVerified) {
-        var vDot1 = el("span", "hit-verified-dot");
-        vDot1.setAttribute("role", "img");
-        vDot1.title = tr("badge_verified");
-        vDot1.setAttribute("aria-label", tr("badge_verified"));
-        addrLine1.appendChild(vDot1);
-      }
-      addrLine1.appendChild(makeShortAddrButton(h.uq, false));
-      main.appendChild(addrLine1);
-      main.appendChild(makeShortAddrButton(h.eq, true));
-    } else if (primaryAddr) {
+    if (primaryAddr) {
       var addrLine = el("div", "hit-addr-line");
       if (extVerified) {
         var vDot = el("span", "hit-verified-dot");
@@ -4234,7 +4394,7 @@
         vDot.setAttribute("aria-label", tr("badge_verified"));
         addrLine.appendChild(vDot);
       }
-      addrLine.appendChild(makeShortAddrButton(primaryAddr, false));
+      addrLine.appendChild(makeShortAddrButton(primaryAddr));
       main.appendChild(addrLine);
     }
 
@@ -4262,7 +4422,7 @@
       revBtn.title = tr("btn_reveal");
       revBtn.setAttribute("aria-label", tr("btn_reveal"));
       revBtn.appendChild(svgIcon("ic-key", "ic ic-sm"));
-      revBtn.addEventListener("click", function () { openRevealModal(ctx.checkpoint, h.index, ctx.form); });
+      revBtn.addEventListener("click", function () { openRevealModal(ctx.checkpoint, h.index, matched.form); });
       acts.appendChild(revBtn);
     }
     if (ctx.jobDir) {
@@ -4343,8 +4503,7 @@
       $("btnLiveParamsToggle").setAttribute("aria-expanded", "false");
     }
     if ($("liveReloadBanner")) {
-      $("liveReloadBanner").textContent = "";
-      $("liveReloadBanner").className = "banner hidden";
+      setBannerState($("liveReloadBanner"), "", "");
     }
   }
 
@@ -4905,10 +5064,11 @@
     var ctx = {
       checkpoint: (st && st.checkpoint) || "",
       jobDir: (st && st.job_dir) || (v && v.job_dir) || "",
-      form: (v && v.spec && v.spec.form) || (st && st.form) || "uq",
+      form: (v && v.spec && v.spec.form) || (st && st.form) || "",
       mode: (st && st.mode) || (v && v.spec && v.spec.mode) || "",
       net: (st && st.net) || (v && v.spec && v.spec.net) || "",
       verify: !!(st && st.verify === true),
+      rawTargets: (v && v.spec && v.spec.targets && v.spec.targets.length) ? v.spec.targets : null,
       specTargets: getDisplaySpecTargets(v && v.spec)
     };
     var hitsSig = currentLang + "|" + String(selectedLiveTargetIdx) + "|" + filterLabel + "|" + ctx.form + "|" + ctx.mode + "|" + ctx.net + "|" + String(ctx.verify) + "|" + ctx.checkpoint + "|" + JSON.stringify(hits);
@@ -4998,8 +5158,7 @@
     liveTargetsDraft = [];
     clearEl($("liveTargetsEditorList"));
     if ($("liveTargetsModalBanner")) {
-      $("liveTargetsModalBanner").textContent = "";
-      $("liveTargetsModalBanner").className = "banner hidden";
+      setBannerState($("liveTargetsModalBanner"), "", "");
     }
     closeModal("liveTargetsModal");
   }
@@ -5172,8 +5331,7 @@
       liveTargetsDraft.push({ label: "", prefixes: "", suffixes: "", count: 1, match: "and", ignore_case: false, all_patterns: false });
     }
     if ($("liveTargetsModalBanner")) {
-      $("liveTargetsModalBanner").textContent = "";
-      $("liveTargetsModalBanner").className = "banner hidden";
+      setBannerState($("liveTargetsModalBanner"), "", "");
     }
     if ($("btnApplyLiveTargets")) $("btnApplyLiveTargets").disabled = false;
     renderLiveTargetsEditor();
@@ -5197,8 +5355,7 @@
       if (!exp.ok) {
         if (banner) {
           var ek = exp.reason === "too_long" ? "variants_too_long_error" : "variants_syntax_error";
-          banner.textContent = tr(ek, { max: MAX_PATTERN_LEN });
-          banner.className = "banner error";
+          setBannerState(banner, "error", tr(ek, { max: MAX_PATTERN_LEN }));
         }
         return;
       }
@@ -5263,8 +5420,7 @@
     }
     if (!outTargets.length) {
       if (banner) {
-        banner.textContent = tr("live_targets_empty_err");
-        banner.className = "banner error";
+        setBannerState(banner, "error", tr("live_targets_empty_err"));
       }
       return;
     }
@@ -5292,8 +5448,7 @@
       closeLiveTargetsModal();
     } catch (e) {
       if (banner) {
-        banner.textContent = e.message || tr("live_targets_failed");
-        banner.className = "banner error";
+        setBannerState(banner, "error", e.message || tr("live_targets_failed"));
       }
       showError(e.message || tr("live_targets_failed"));
     } finally {
@@ -5382,20 +5537,16 @@
       var relSeq = (st && typeof st.reload_seq === "number") ? st.reload_seq : 0;
       if (isActive && pendingReloadSeq > 0 && relGen >= pendingReloadSeq && !relErr) {
         pendingReloadSeq = 0;
-        rBanner.textContent = "";
-        rBanner.className = "banner hidden";
+        setBannerState(rBanner, "", "");
         showOk(tr("live_targets_applied_toast"));
       } else if (isActive && pendingReloadSeq > 0 && relSeq < pendingReloadSeq && relGen < pendingReloadSeq) {
-        rBanner.textContent = tr("live_targets_syncing");
-        rBanner.className = "banner warn";
+        setBannerState(rBanner, "warn", tr("live_targets_syncing"));
       } else if (isActive && relErr) {
-        rBanner.textContent = tr("live_targets_reload_err", { err: relErr });
-        rBanner.className = "banner error";
+        setBannerState(rBanner, "error", tr("live_targets_reload_err", { err: relErr }));
         if (pendingReloadSeq && relSeq >= pendingReloadSeq) pendingReloadSeq = 0;
       } else {
         if (pendingReloadSeq > 0 && relGen >= pendingReloadSeq) pendingReloadSeq = 0;
-        rBanner.textContent = "";
-        rBanner.className = "banner hidden";
+        setBannerState(rBanner, "", "");
       }
     }
     if (wasViewActive && !isActive) {
@@ -6196,7 +6347,8 @@
 
     var spec = (j.ui_job && j.ui_job.spec) ? j.ui_job.spec : null;
     var specTargets = getDisplaySpecTargets(spec);
-    var formRaw = (spec && spec.form) || (j.status && j.status.form) || "uq";
+    var formExplicit = (spec && spec.form) || (j.status && j.status.form) || "";
+    var formRaw = formExplicit || "uq";
     var formTag = formatFormLabel(formRaw);
     var isMerged = !!(j.ui_job && j.ui_job.merged) || String(j.id || "").indexOf("job-merged-") === 0;
     var effState = j.live ? "running" : (j.state || (isMerged ? "merged" : (j.has_checkpoint ? "stopped" : "")));
@@ -6326,10 +6478,11 @@
         var ctx = {
           checkpoint: j.checkpoint_path || (j.status && j.status.checkpoint) || "",
           jobDir: j.dir || "",
-          form: formRaw,
+          form: formExplicit,
           mode: (j.status && j.status.mode) || j.mode || "",
           net: (j.status && j.status.net) || (spec && spec.net) || "",
           verify: j.status ? (j.status.verify === true) : true,
+          rawTargets: (spec && spec.targets && spec.targets.length) ? spec.targets : null,
           specTargets: specTargets
         };
         for (var hi = 0; hi < recentHits.length; hi++) {
@@ -6693,7 +6846,7 @@
     } catch (e) {
       if (seq !== jobsSeq) return;
       clearEl(box);
-      box.appendChild(el("div", "banner error", e.message));
+      box.appendChild(makeBannerEl("error", e.message));
     }
   }
 
@@ -6721,7 +6874,7 @@
     if (!box) return;
     clearEl(box);
     if (errMsg) {
-      box.appendChild(el("div", "banner error", errMsg));
+      box.appendChild(makeBannerEl("error", errMsg));
       return;
     }
     if (!currentDevices.length) {
@@ -7049,7 +7202,7 @@
     if ($("diagResultsSection")) $("diagResultsSection").classList.add("hidden");
     if ($("doctorChecksBox")) { clearEl($("doctorChecksBox")); $("doctorChecksBox").classList.add("hidden"); }
     if ($("envProbeBox")) { clearEl($("envProbeBox")); $("envProbeBox").classList.add("hidden"); }
-    if ($("selftestResultBanner")) { $("selftestResultBanner").textContent = ""; $("selftestResultBanner").className = "banner ok hidden"; }
+    if ($("selftestResultBanner")) { setBannerState($("selftestResultBanner"), "", ""); }
     if ($("diagLogDetails")) { $("diagLogDetails").open = false; $("diagLogDetails").classList.add("hidden"); }
     if ($("diagFeed")) { clearEl($("diagFeed")); $("diagFeed").classList.add("hidden"); }
     if ($("diagOutput")) { $("diagOutput").textContent = ""; $("diagOutput").classList.add("hidden"); }
@@ -7079,9 +7232,8 @@
     var banner = $("selftestResultBanner");
     btn.disabled = true;
     if (sec) sec.classList.remove("hidden");
-    lastSelftestBanner = { cls: "banner warn", key: "diag_selftest_running", raw: "" };
-    banner.className = "banner warn";
-    banner.textContent = tr("diag_selftest_running");
+    lastSelftestBanner = { tone: "warn", key: "diag_selftest_running", raw: "" };
+    setBannerState(banner, "warn", tr("diag_selftest_running"));
     outBox.textContent = tr("diag_selftest_running");
     lastSelftestOutput = tr("diag_selftest_running");
     lastSelftestTs = nowHms();
@@ -7096,24 +7248,21 @@
       lastSelftestTs = nowHms();
       renderStructuredLog(feed, lastSelftestOutput, { defaultTs: lastSelftestTs });
       if (res.ok) {
-        lastSelftestBanner = { cls: "banner ok", key: "diag_selftest_ok", raw: "" };
-        banner.className = "banner ok";
-        banner.textContent = tr("diag_selftest_ok");
+        lastSelftestBanner = { tone: "ok", key: "diag_selftest_ok", raw: "" };
+        setBannerState(banner, "ok", tr("diag_selftest_ok"));
         showOk(tr("diag_selftest_ok"));
       } else {
         var stErr = res.error || tr("err_selftest_failed");
-        lastSelftestBanner = { cls: "banner error", key: res.error ? "" : "err_selftest_failed", raw: stErr };
-        banner.className = "banner error";
-        banner.textContent = stErr;
+        lastSelftestBanner = { tone: "error", key: res.error ? "" : "err_selftest_failed", raw: stErr };
+        setBannerState(banner, "error", stErr);
         det.open = true;
         showError(stErr);
       }
     } catch (e) {
       if (sec) sec.classList.remove("hidden");
       det.classList.remove("hidden");
-      lastSelftestBanner = { cls: "banner error", key: "", raw: e.message };
-      banner.className = "banner error";
-      banner.textContent = e.message;
+      lastSelftestBanner = { tone: "error", key: "", raw: e.message };
+      setBannerState(banner, "error", e.message);
       lastSelftestOutput = tr("log_error_prefix") + e.message;
       lastSelftestTs = nowHms();
       outBox.textContent = lastSelftestOutput;
@@ -7950,9 +8099,7 @@
     if ($("donateModal")) $("donateModal").addEventListener("click", function (ev) { if (ev.target === $("donateModal")) closeDonateModal(); });
     if ($("btnCopyDonateAddr")) {
       $("btnCopyDonateAddr").addEventListener("click", function () {
-        copyText(DONATE_ADDR_UQ).then(function (ok) {
-          if (ok) flashIconCopy($("btnCopyDonateAddr"));
-        });
+        copyText(DONATE_ADDR_UQ, $("btnCopyDonateAddr"));
       });
     }
 

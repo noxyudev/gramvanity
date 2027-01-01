@@ -285,7 +285,7 @@
   "qr_alt": "TON address QR code",
   "qr_error": "Could not render QR code.",
   "donate_modal_title": "Support gramvanity",
-  "donate_modal_desc": "If gramvanity helped you find a memorable address, you can support development on TON (TON / GRAM / USDT):",
+  "donate_modal_desc": "You can support the developer with a transfer on the TON network",
   "live_targets_modal_title": "Edit targets live",
   "live_targets_modal_desc": "Changes apply immediately without restarting the GPU. Progress for unchanged targets is preserved.",
   "live_targets_empty_err": "Add at least one target with a prefix or suffix.",

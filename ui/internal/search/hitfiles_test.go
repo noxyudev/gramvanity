@@ -142,3 +142,29 @@ address EQ (bounceable): EQDdMxlumLDYaaaaaaaaaaaaaaaaaaaaaaaaaaaaXUGGgIZZZZ
 		t.Fatalf("unexpected fallback parse: ok=%v %+v", ok, parsed)
 	}
 }
+
+func TestParseHitFileMatchedFormBackfill(t *testing.T) {
+	mfDir := t.TempDir()
+	hitTxt := "=== HIT (verified) 2027-01-01T00:00:00Z\n" +
+		"matched target WWWW: suffix WWWW\n" +
+		"matched form: EQ\n" +
+		"candidate index: 42\n" +
+		"address UQ (non-bounceable): UQaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1111\n" +
+		"address EQ (bounceable): EQaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaWWWW\n"
+	if err := os.WriteFile(filepath.Join(mfDir, "hit-WWWW-42.txt"), []byte(hitTxt), 0o600); err != nil {
+		t.Fatalf("write hit file: %v", err)
+	}
+	statusHits := []StatusHit{{
+		Index:    "42",
+		UQ:       "UQaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1111",
+		EQ:       "EQaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaWWWW",
+		Targets:  []string{"WWWW"},
+		Verified: true,
+		Saved:    true,
+		TS:       "2027-01-01T00:00:00Z",
+	}}
+	merged := MergeDiskHits(mfDir, statusHits)
+	if len(merged) != 1 || merged[0].MatchedForm != "EQ" {
+		t.Fatalf("expected backfilled MatchedForm=EQ, got %+v", merged)
+	}
+}

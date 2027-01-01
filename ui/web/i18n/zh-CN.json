@@ -285,7 +285,7 @@
   "qr_alt": "TON 地址二维码",
   "qr_error": "无法生成二维码。",
   "donate_modal_title": "支持 gramvanity",
-  "donate_modal_desc": "如果 gramvanity 帮您找到了心仪的地址，欢迎通过 TON 网络支持开发（TON / GRAM / USDT）：",
+  "donate_modal_desc": "您可以通过 TON 网络转账支持开发者",
   "live_targets_modal_title": "实时编辑目标",
   "live_targets_modal_desc": "修改无需重启 GPU 即刻生效，未变更目标的进度会完整保留。",
   "live_targets_empty_err": "请至少添加一个包含前缀或后缀的目标。",

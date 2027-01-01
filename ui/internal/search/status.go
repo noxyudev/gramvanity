@@ -25,6 +25,7 @@ type StatusHit struct {
 	Index              string   `json:"index"`
 	UQ                 string   `json:"uq"`
 	EQ                 string   `json:"eq"`
+	MatchedForm        string   `json:"matched_form,omitempty"`
 	Targets            []string `json:"targets"`
 	Verified           bool     `json:"verified"`
 	Saved              bool     `json:"saved"`

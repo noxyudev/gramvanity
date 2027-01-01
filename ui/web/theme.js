@@ -30,5 +30,6 @@
     }
   } catch (e) {}
   root.lang = lang;
-  root.dir = allowedLangs[lang];
+  root.dir = "ltr";
+  root.setAttribute("data-text-dir", allowedLangs[lang]);
 })();

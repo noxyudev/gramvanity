@@ -285,7 +285,7 @@
   "qr_alt": "QR code do endereço TON",
   "qr_error": "Não foi possível gerar o QR code.",
   "donate_modal_title": "Apoiar o gramvanity",
-  "donate_modal_desc": "Se o gramvanity ajudou você a encontrar um endereço memorável, apoie o desenvolvimento na rede TON (TON / GRAM / USDT):",
+  "donate_modal_desc": "Você pode apoiar o desenvolvedor com uma transferência na rede TON",
   "live_targets_modal_title": "Editar alvos ao vivo",
   "live_targets_modal_desc": "As alterações são aplicadas na hora sem reiniciar a GPU. O progresso de alvos inalterados é mantido.",
   "live_targets_empty_err": "Adicione ao menos um alvo com prefixo ou sufixo.",
