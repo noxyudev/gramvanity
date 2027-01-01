@@ -134,6 +134,14 @@
   var liveTargetsDraft = [];
   var liveTargetsBusy = false;
   var heroBlobCtrl = null;
+  var currentThemePref = (function () {
+    try {
+      var saved = window.localStorage.getItem("gv_theme");
+      if (saved === "auto" || saved === "dark" || saved === "light") return saved;
+    } catch (e) {}
+    return "auto";
+  })();
+  var settingsSeq = 0;
 
   var modalStack = [];
   var activeTermBtn = null;
@@ -626,7 +634,42 @@
     return formatBackendName(dev && dev.backend ? dev.backend : "opencl");
   }
 
-  /* ==================== ANIMATION LEVEL & SOUND ENGINE ==================== */
+  /* ==================== THEME, ANIMATION LEVEL & SOUND ENGINE ==================== */
+  function normalizeThemePref(v) {
+    return (v === "dark" || v === "light" || v === "auto") ? v : "auto";
+  }
+
+  function resolveEffectiveTheme(pref) {
+    var p = normalizeThemePref(pref);
+    if (p === "dark" || p === "light") return p;
+    try {
+      if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+        return "light";
+      }
+    } catch (e) {}
+    return "dark";
+  }
+
+  function applyTheme(pref) {
+    currentThemePref = normalizeThemePref(pref);
+    var effective = resolveEffectiveTheme(currentThemePref);
+    document.documentElement.setAttribute("data-theme", effective);
+    try { window.localStorage.setItem("gv_theme", currentThemePref); } catch (e) {}
+    if (heroBlobCtrl && heroBlobCtrl.onThemeChange) heroBlobCtrl.onThemeChange(effective);
+  }
+
+  function syncSliderFill(inp) {
+    if (!inp) return;
+    var min = parseFloat(inp.min);
+    var max = parseFloat(inp.max);
+    var val = parseFloat(inp.value);
+    if (isNaN(min)) min = 0;
+    if (isNaN(max) || max <= min) max = 100;
+    if (isNaN(val)) val = min;
+    var pct = Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100));
+    inp.style.setProperty("--slider-pct", pct.toFixed(1) + "%");
+  }
+
   function applyAnimationLevel(level) {
     var v = (level === "fast" || level === "off") ? level : "full";
     document.documentElement.setAttribute("data-anim", v);
@@ -656,8 +699,8 @@
     }
     if ($("sSound")) $("sSound").checked = on;
     if ($("popSoundEnabled")) $("popSoundEnabled").checked = on;
-    if ($("sSoundVol")) $("sSoundVol").value = String(vol);
-    if ($("popSoundVol")) $("popSoundVol").value = String(vol);
+    if ($("sSoundVol")) { $("sSoundVol").value = String(vol); syncSliderFill($("sSoundVol")); }
+    if ($("popSoundVol")) { $("popSoundVol").value = String(vol); syncSliderFill($("popSoundVol")); }
     if ($("sSoundVolVal")) $("sSoundVolVal").textContent = String(vol) + "%";
     if ($("popSoundVolVal")) $("popSoundVolVal").textContent = String(vol) + "%";
     var btn = $("btnSoundPopover");
@@ -3456,7 +3499,7 @@
       body.appendChild(txt);
       bar.appendChild(body);
 
-      var applyBtn = el("button", "pill-btn sm primary", tr(hint.suggested ? "btn_apply_hint" : "btn_remove_hint"));
+      var applyBtn = el("button", "pill-btn sm accent-ghost", tr(hint.suggested ? "btn_apply_hint" : "btn_remove_hint"));
       applyBtn.type = "button";
       applyBtn.addEventListener("click", function () {
         if (hint.field === "prefixes") {
@@ -5503,6 +5546,7 @@
       if (isActive && st && st.power >= 1 && st.power <= 100 && activeRunKey && activeRunKey !== lastSyncedPowerRun && !livePowerTimer) {
         lastSyncedPowerRun = activeRunKey;
         $("fPowerLive").value = String(st.power);
+        syncSliderFill($("fPowerLive"));
         $("livePowerVal").textContent = String(st.power) + "%";
         $("fPower").value = String(st.power);
         updateAdvancedSummary();
@@ -7393,8 +7437,14 @@
       $("sAnim").value = animLevel;
       syncSegControls("sAnim");
 
+      var themePref = normalizeThemePref(s.theme);
+      applyTheme(themePref);
+      if ($("sTheme")) {
+        $("sTheme").value = themePref;
+        syncSegControls("sTheme");
+      }
+
       $("sLang").value = normalizeUILang(s.lang);
-      $("sTheme").value = "dark";
       $("sMode").value = s.default_mode || "tg-wallet";
       $("sForm").value = s.default_form || "uq";
       syncSegControls("sMode");
@@ -7415,6 +7465,7 @@
       $("fForm").value = s.default_form || "uq";
       $("fPower").value = String(s.default_power || 65);
       $("fPowerLive").value = String(s.default_power || 65);
+      syncSliderFill($("fPowerLive"));
       $("livePowerVal").textContent = String(s.default_power || 65) + "%";
       $("fThreads").value = String(initCpuThreads);
       desiredDevice = s.default_device || 0;
@@ -7456,18 +7507,24 @@
   }
 
   async function saveSettings() {
+    if (settingsSaveTimer) {
+      clearTimeout(settingsSaveTimer);
+      settingsSaveTimer = null;
+    }
+    var seq = ++settingsSeq;
     var rawPower = parseInt($("sPower").value, 10);
     var powerVal = isNaN(rawPower) ? 65 : Math.max(1, Math.min(100, rawPower));
     var rawThreads = parseInt($("sThreads").value, 10);
     var threadsVal = isNaN(rawThreads) ? 0 : Math.max(0, Math.min(1024, rawThreads));
     var volVal = currentSoundVolume();
     var animVal = $("sAnim") ? $("sAnim").value : "full";
+    var themeVal = normalizeThemePref($("sTheme") ? $("sTheme").value : currentThemePref);
     var sBackendVal = $("sBackend") ? $("sBackend").value : "auto";
     var sFlags = selectionDeviceFlags(resolveDeviceIndicesFromKeys(defaultDeviceKeys, "sDevice"), sBackendVal);
     var payload = {
       v: 1,
       lang: $("sLang").value,
-      theme: "dark",
+      theme: themeVal,
       default_mode: $("sMode").value,
       default_form: $("sForm").value,
       default_net: "mainnet",
@@ -7487,7 +7544,9 @@
     };
     try {
       var saved = await api("PUT", "/api/v1/settings", payload);
+      if (seq !== settingsSeq) return;
       currentSettings = saved;
+      applyTheme(saved.theme);
       applyAnimationLevel(saved.animation_level);
       syncSoundControlsUI(!!saved.sound_enabled, saved.sound_volume);
       // NEVER call loadLang unless language actually changed!
@@ -7495,7 +7554,14 @@
         await loadLang(saved.lang);
       }
     } catch (e) {
+      if (seq !== settingsSeq) return;
       if ($("sLang")) $("sLang").value = currentLang;
+      if ($("sTheme") && currentSettings) {
+        var prevTheme = normalizeThemePref(currentSettings.theme);
+        $("sTheme").value = prevTheme;
+        syncSegControls("sTheme");
+        applyTheme(prevTheme);
+      }
       showError(e.message);
     }
   }
@@ -7801,6 +7867,26 @@
     }
 
     // Settings instant-apply bindings (silent!)
+    if ($("sTheme")) {
+      $("sTheme").addEventListener("change", function () {
+        applyTheme($("sTheme").value);
+        syncSegControls("sTheme");
+        if (currentSettings) saveSettings();
+      });
+    }
+    try {
+      var colorSchemeMQ = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)");
+      if (colorSchemeMQ) {
+        var onSystemSchemeChange = function () {
+          if (currentThemePref === "auto") applyTheme("auto");
+        };
+        if (typeof colorSchemeMQ.addEventListener === "function") {
+          colorSchemeMQ.addEventListener("change", onSystemSchemeChange);
+        } else if (typeof colorSchemeMQ.addListener === "function") {
+          colorSchemeMQ.addListener(onSystemSchemeChange);
+        }
+      }
+    } catch (e) {}
     $("sAnim").addEventListener("change", function () {
       applyAnimationLevel($("sAnim").value);
       syncSegControls("sAnim");
@@ -7923,6 +8009,7 @@
     $("fPower").addEventListener("input", function () {
       var pVal = clampPowerVal($("fPower").value);
       $("fPowerLive").value = String(pVal);
+      syncSliderFill($("fPowerLive"));
       $("livePowerVal").textContent = String(pVal) + "%";
       clearIdleRunStatus();
       invalidateEstimateCache();
@@ -7934,6 +8021,7 @@
     });
     $("fPowerLive").addEventListener("input", function () {
       var newPow = clampPowerVal($("fPowerLive").value);
+      syncSliderFill($("fPowerLive"));
       $("livePowerVal").textContent = String(newPow) + "%";
       $("fPower").value = String(newPow);
       updateAdvancedSummary();
@@ -7951,6 +8039,7 @@
               : ((currentView && currentView.spec && currentView.spec.power >= 1 && currentView.spec.power <= 100) ? currentView.spec.power : null);
             if (confirmed !== null) {
               $("fPowerLive").value = String(confirmed);
+              syncSliderFill($("fPowerLive"));
               $("livePowerVal").textContent = String(confirmed) + "%";
               $("fPower").value = String(confirmed);
               updateAdvancedSummary();
@@ -8181,6 +8270,10 @@
     });
 
     // Boot sequence
+    if ($("sTheme")) {
+      $("sTheme").value = currentThemePref;
+      syncSegControls("sTheme");
+    }
     heroBlobCtrl = initHeroLiquidBlob();
     ensureCSRFToken().catch(function () {});
     loadSettings().then(function () {
@@ -8216,8 +8309,10 @@
     auraCanvas.width = 72;
     auraCanvas.height = 72;
 
-    var IDLE_AURA = [[164, 178, 212, 0.28], [132, 144, 184, 0.18], [198, 166, 172, 0.14]];
-    var LIVE_AURA = [[246, 136, 106, 0.78], [234, 178, 92, 0.58], [162, 58, 98, 0.52]];
+    var IDLE_AURA_DARK = [[164, 178, 212, 0.28], [132, 144, 184, 0.18], [198, 166, 172, 0.14]];
+    var LIVE_AURA_DARK = [[246, 136, 106, 0.78], [234, 178, 92, 0.58], [162, 58, 98, 0.52]];
+    var IDLE_AURA_LIGHT = [[232, 144, 124, 0.28], [242, 178, 160, 0.19], [208, 204, 198, 0.14]];
+    var LIVE_AURA_LIGHT = [[236, 118, 92, 0.48], [244, 166, 106, 0.36], [208, 86, 82, 0.30]];
 
     var liveT = document.documentElement.getAttribute("data-state") === "running" ? 1 : 0;
     var t = 7.4, hover = 0, press = 0;
@@ -8320,10 +8415,13 @@
       }
 
       // External Volumetric Aura (bounded inside aura box so zero pane edge clipping)
+      var isLight = document.documentElement.getAttribute("data-theme") === "light";
+      var IDLE_AURA = isLight ? IDLE_AURA_LIGHT : IDLE_AURA_DARK;
+      var LIVE_AURA = isLight ? LIVE_AURA_LIGHT : LIVE_AURA_DARK;
       var inv = 1 - liveT;
       var W = 72, cx = 36, cy = 36;
       aCtx.clearRect(0, 0, W, W);
-      aCtx.globalCompositeOperation = "screen";
+      aCtx.globalCompositeOperation = isLight ? "source-over" : "screen";
       function mixC(idx, mul) {
         var a = IDLE_AURA[idx], b = LIVE_AURA[idx];
         var rr = Math.round(a[0] * inv + b[0] * liveT);
@@ -8377,10 +8475,19 @@
       var hx = lx, hy = ly, hz = lz + 1;
       var hl = Math.hypot(hx, hy, hz); hx /= hl; hy /= hl; hz /= hl;
 
-      var bodyR = 26 * inv + 212 * liveT, bodyG = 28 * inv + 106 * liveT, bodyB = 36 * inv + 92 * liveT;
-      var coreR = 148 * inv + 255 * liveT, coreG = 158 * inv + 224 * liveT, coreB = 182 * inv + 184 * liveT;
-      var rimR = 244 * inv + 255 * liveT, rimG = 246 * inv + 244 * liveT, rimB = 255 * inv + 226 * liveT;
-      var baseA = 0.46 * inv + 0.50 * liveT;
+      var bodyR, bodyG, bodyB, coreR, coreG, coreB, rimR, rimG, rimB, baseA;
+      if (isLight) {
+        // Light Theme: frosted porcelain-pearl glass droplet in Idle -> warm coral-amber prism in Live
+        bodyR = 216; bodyG = 98; bodyB = 78;
+        coreR = 255; coreG = 220; coreB = 190;
+        rimR = 255; rimG = 242; rimB = 232;
+        baseA = 0.88 * inv + 0.90 * liveT;
+      } else {
+        bodyR = 26 * inv + 212 * liveT; bodyG = 28 * inv + 106 * liveT; bodyB = 36 * inv + 92 * liveT;
+        coreR = 148 * inv + 255 * liveT; coreG = 158 * inv + 224 * liveT; coreB = 182 * inv + 184 * liveT;
+        rimR = 244 * inv + 255 * liveT; rimG = 246 * inv + 244 * liveT; rimB = 255 * inv + 226 * liveT;
+        baseA = 0.46 * inv + 0.50 * liveT;
+      }
       var data = img.data, invN = (2 * CANVAS_SCALE) / RES, nL = lobes.length;
 
       var p = 0;
@@ -8407,11 +8514,27 @@
           var sp = Math.pow(ndh, 28) * 0.76, spB = Math.pow(ndh, 5) * 0.20;
           var bounce = Math.max(0, nx * 0.48 + ny * 0.64 + nz * 0.60) * fres * 0.48;
           var rm = fres * 0.78 * (1 + 0.16 * hover);
-          var cr = bodyR * (0.62 + 0.34 * depth) + coreR * spB * 0.72 + rimR * rm + 255 * sp + coreR * bounce;
-          var cg2 = bodyG * (0.62 + 0.34 * depth) + coreG * spB * 0.72 + rimG * rm + 252 * sp + coreG * bounce;
-          var cb = bodyB * (0.62 + 0.34 * depth) + coreB * spB * 0.72 + rimB * rm + 250 * sp + coreB * bounce;
-          var ga = Math.min(0.98, baseA + fres * 0.42 + sp * 0.50);
-          data[p] = Math.min(255, cr); data[p + 1] = Math.min(255, cg2); data[p + 2] = Math.min(255, cb); data[p + 3] = Math.min(255, ga * sm * 255);
+          var cr, cg2, cb, ga;
+          if (isLight) {
+            // Blend pearl studio glass (Idle) with coral-amber liquid prism (Live)
+            var idleShade = 0.89 + 0.11 * depth - 0.12 * fres;
+            var iR = 248 * idleShade + 14 * sp + 12 * spB + 8 * bounce;
+            var iG = 247 * idleShade + 13 * sp + 11 * spB + 4 * bounce;
+            var iB = 244 * idleShade + 12 * sp + 10 * spB + 2 * bounce;
+            var lR = bodyR * (0.76 + 0.24 * depth) + coreR * spB * 0.56 + rimR * rm * 0.48 + 255 * sp * 0.72 + coreR * bounce * 0.42;
+            var lG = bodyG * (0.76 + 0.24 * depth) + coreG * spB * 0.56 + rimG * rm * 0.48 + 252 * sp * 0.72 + coreG * bounce * 0.42;
+            var lB = bodyB * (0.76 + 0.24 * depth) + coreB * spB * 0.56 + rimB * rm * 0.48 + 250 * sp * 0.72 + coreB * bounce * 0.42;
+            cr = iR * inv + lR * liveT;
+            cg2 = iG * inv + lG * liveT;
+            cb = iB * inv + lB * liveT;
+            ga = Math.min(0.98, baseA + fres * 0.12 + sp * 0.14);
+          } else {
+            cr = bodyR * (0.62 + 0.34 * depth) + coreR * spB * 0.72 + rimR * rm + 255 * sp + coreR * bounce;
+            cg2 = bodyG * (0.62 + 0.34 * depth) + coreG * spB * 0.72 + rimG * rm + 252 * sp + coreG * bounce;
+            cb = bodyB * (0.62 + 0.34 * depth) + coreB * spB * 0.72 + rimB * rm + 250 * sp + coreB * bounce;
+            ga = Math.min(0.98, baseA + fres * 0.42 + sp * 0.50);
+          }
+          data[p] = Math.min(255, Math.max(0, cr)); data[p + 1] = Math.min(255, Math.max(0, cg2)); data[p + 2] = Math.min(255, Math.max(0, cb)); data[p + 3] = Math.min(255, ga * sm * 255);
           p += 4;
         }
       }
@@ -8434,6 +8557,11 @@
           if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
           if (iconLayer) iconLayer.style.transform = "";
         } else {
+          start();
+        }
+      },
+      onThemeChange: function () {
+        if (document.documentElement.getAttribute("data-anim") !== "off") {
           start();
         }
       },

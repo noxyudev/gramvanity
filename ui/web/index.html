@@ -697,6 +697,24 @@
             </div>
 
             <div class="stack-sm">
+              <!-- Theme -->
+              <div class="capsule-row capsule-stack">
+                <div class="row-main">
+                  <div class="row-title" data-i18n="setting_theme">Theme</div>
+                  <div class="row-sub wrap" data-i18n="setting_theme_sub">Auto follows your system appearance</div>
+                </div>
+                <div class="seg-control anim-seg" data-seg-for="sTheme">
+                  <button type="button" class="seg-opt active" data-val="auto" data-i18n="val_auto" data-label="Auto">Auto</button>
+                  <button type="button" class="seg-opt" data-val="dark" data-i18n="theme_dark" data-label="Dark">Dark</button>
+                  <button type="button" class="seg-opt" data-val="light" data-i18n="theme_light" data-label="Light">Light</button>
+                </div>
+                <select id="sTheme" class="hidden" aria-hidden="true">
+                  <option value="auto">Auto</option>
+                  <option value="dark">Dark</option>
+                  <option value="light">Light</option>
+                </select>
+              </div>
+
               <!-- Motion / Animation level -->
               <div class="capsule-row capsule-stack">
                 <div class="row-main">
@@ -777,9 +795,6 @@
                   </select>
                   <svg class="ic ic-xs select-chev" aria-hidden="true"><use href="#ic-chevron-down"/></svg>
                 </div>
-                <select id="sTheme" class="hidden" aria-hidden="true">
-                  <option value="dark">Dark</option>
-                </select>
               </div>
             </div>
           </div>

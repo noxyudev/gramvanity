@@ -8,15 +8,22 @@ in `ui/`.
 
 ## 1. Visual system & strict constraints
 
-- **True-black OLED palette**: pure black canvas (`#000000`) with generous negative space, subtle
-  translucent surfaces (`rgba(255,255,255,0.024–0.062)`), hairline borders
-  (`rgba(255,255,255,0.075–0.18)`), and warm Coral accent (`#eb8e7c` and soft derived tints). Do
-  not add a light theme until explicitly requested.
+- **Dual Theme System (`Auto / Dark / Light`)**:
+  - **True-black OLED Dark**: pure black canvas (`#000000`) with generous negative space, subtle
+    translucent surfaces (`rgba(255,255,255,0.024–0.062)`), hairline borders
+    (`rgba(255,255,255,0.075–0.18)`), and warm Coral accent (`#eb8e7c` and soft derived tints).
+  - **Warm Alabaster Light (`[data-theme="light"]`)**: warm paper canvas (`#F7F7F5`), flat white
+    elevated capsules (`#FFFFFF`), `#F0F0ED` hover, `#E9E9E6` hairline dividers, dark-gray icons
+    (`#3F3F3C`), unified opacity-based disabled controls, minimal subtle active gradients, barely
+    perceptible shadows, and WCAG AA Coral text accent (`#B3422E` / `#9E3724`, `>= 4.5:1`) paired
+    with warm coral graphic fills (`#E07562`). Pre-paint theme selection runs in `ui/web/theme.js`
+    via `gv_theme`.
 - **Restrained geometry & liquid glass**: circular icon buttons (`border-radius: 50%`), smooth
-  capsule rows and switches, and an organic tactile Start/Stop orb (calm dark glass when idle,
-  warm coral pulsing while active). Apply subtle liquid glass (`backdrop-filter: blur(...)` +
-  delicate top highlight) **only** to elevated floating layers (modals, term-explanation popovers,
-  quick sound popover, stacked `(i)` help) — never plastered onto flat static panels.
+  capsule rows and switches, and an organic tactile Start/Stop orb (calm dark glass in Dark mode
+  or frosted pearl glass in Light mode when idle, warm coral pulsing while active). Apply subtle
+  liquid glass (`backdrop-filter: blur(...)` + delicate top highlight) **only** to elevated floating
+  layers (modals, term-explanation popovers, quick sound popover, stacked `(i)` help) — never
+  plastered onto flat static panels.
 - **Anti-slop visual rules**:
   - **No neon glows** and **no double/garish focus borders**: zero-offset colored `box-shadow`
     halos are forbidden, and inputs/buttons must never stack a harsh `outline` over a rounded

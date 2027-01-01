@@ -2,7 +2,24 @@
 (function () {
   "use strict";
   var root = document.documentElement;
-  root.setAttribute("data-theme", "dark");
+  var themePref = "auto";
+  try {
+    var savedTheme = window.localStorage.getItem("gv_theme");
+    if (savedTheme === "auto" || savedTheme === "dark" || savedTheme === "light") {
+      themePref = savedTheme;
+    }
+  } catch (e) {}
+  var effectiveTheme = themePref;
+  if (effectiveTheme === "auto") {
+    try {
+      effectiveTheme = (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches)
+        ? "light"
+        : "dark";
+    } catch (e) {
+      effectiveTheme = "dark";
+    }
+  }
+  root.setAttribute("data-theme", effectiveTheme);
   var anim = "full";
   try {
     var saved = window.localStorage.getItem("gv_anim");

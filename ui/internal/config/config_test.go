@@ -37,11 +37,15 @@ func TestSettingsRoundTripAndDefaults(t *testing.T) {
 		t.Fatalf("reloaded mismatch: %+v", reloaded)
 	}
 
-	// Volume 0 and animation_level "off" are valid.
+	// Volume 0, animation_level "off", and theme "light" are valid.
 	reloaded.SoundVolume = 0
 	reloaded.AnimationLevel = "off"
-	if savedZero, err := st.SaveSettings(reloaded); err != nil || savedZero.SoundVolume != 0 || savedZero.AnimationLevel != "off" {
-		t.Fatalf("expected volume=0 and anim=off to save, got %+v err=%v", savedZero, err)
+	reloaded.Theme = "light"
+	if savedZero, err := st.SaveSettings(reloaded); err != nil || savedZero.SoundVolume != 0 || savedZero.AnimationLevel != "off" || savedZero.Theme != "light" {
+		t.Fatalf("expected volume=0, anim=off, theme=light to save, got %+v err=%v", savedZero, err)
+	}
+	if reloadedLight, err := st.LoadSettings(); err != nil || reloadedLight.Theme != "light" {
+		t.Fatalf("expected reloaded theme=light, got %+v err=%v", reloadedLight, err)
 	}
 
 	// Reject invalid power, theme, sound_volume, and animation_level.

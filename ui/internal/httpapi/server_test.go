@@ -285,8 +285,9 @@ func TestSettingsEndpoint(t *testing.T) {
 		t.Fatalf("unexpected default settings: %+v", got)
 	}
 
-	// PUT /api/v1/settings updates atomically.
+	// PUT /api/v1/settings updates atomically (including theme="light").
 	got.Lang = "ru"
+	got.Theme = "light"
 	got.DefaultPower = 85
 	b, _ := json.Marshal(got)
 	reqPut, _ := http.NewRequest(http.MethodPut, base+"api/v1/settings", bytes.NewReader(b))
@@ -296,9 +297,13 @@ func TestSettingsEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var savedResp config.Settings
+	if err := json.NewDecoder(r2.Body).Decode(&savedResp); err != nil {
+		t.Fatal(err)
+	}
 	_ = r2.Body.Close()
-	if r2.StatusCode != http.StatusOK {
-		t.Fatalf("PUT /api/v1/settings: got %d, want 200", r2.StatusCode)
+	if r2.StatusCode != http.StatusOK || savedResp.Theme != "light" {
+		t.Fatalf("PUT /api/v1/settings: got %d theme=%q, want 200 light", r2.StatusCode, savedResp.Theme)
 	}
 
 	// Unauthenticated & missing-CSRF negative checks on /api/v1/settings.
