@@ -2,16 +2,14 @@
 
 > Язык: [English](ui.md) | **Русский**
 
-**Статус: контракт v1.** PR 0 принят. PR 1 (все 13 этапов: JSON-сборщик, GPU-блокировка,
-`status.json`, `recent_hits`, `control.c/h`, `run.lock`, fatal-хук `die()`, CLI-флаги и
-JSON-режимы, `gpu_list_json()`, `DEBUG_LOCKS=1`, блоки selftest 12–18, `test_det.sh` T14 и
-документация) реализован и прошёл независимый аудит; далее PR 2–8 (раздел 10). Бинарника Control
-Center в текущем релизе ещё нет. Этот документ фиксирует архитектуру, контракты файлов, правила
-безопасности и ограничения, которые реализуют PR 1 (C-интроспекция) … PR 8 (трей и релиз). До
-этого CLI остаётся единственным поддерживаемым способом поиска. Без новых флагов один запуск CLI
-сохраняет форматы файлов и коды возврата; оба одобренных владельцем добавления — обязательная
-GPU-блокировка на устройство и диагностический снимок `run.lock` — уже действуют.
-Утверждённый порядок запуска из раздела 1.3 переносит загрузку resume до контекста OpenCL,
+**Статус: реализовано (Control Center v2.0.0).** Бинарник Control Center (`ui/gramvanity-ui`) и
+C-контракт интроспекции и планировщика (`status.json`, `control`, `run.lock`, GPU-блокировка,
+`--priority`, `--targets-file`, `--exclude`, мульти-устройства CUDA/OpenCL/CPU-SIMD) реализованы.
+Этот документ фиксирует контракт файлов/процессов v1, правила безопасности и ограничения.
+Устаревшие пресеты (`presets.go` / `/api/v1/presets`) удалены в v2.0.0. UI остаётся опциональным:
+всё, что он делает, доступно через CLI. Без UI-флагов одиночный запуск CLI сохраняет форматы файлов
+и коды возврата; обязательная GPU-блокировка на устройство и диагностический снимок `run.lock`
+действуют всегда. Порядок запуска из раздела 1.3 загружает resume до создания контекста GPU,
 поэтому возобновлённый запуск печатает строку `resuming` до строки стартового self-test.
 
 `gramvanity-ui` — необязательный локальный интерфейс. Это отдельный статический Go-бинарник
@@ -27,7 +25,7 @@ GPU-блокировка на устройство и диагностическ
 | ui/gramvanity-ui(.exe)        |----------->| opencl/gramvanity(.exe)              |
 | HTTP 127.0.0.1:<ephemeral>     |            | GPU-поиск (горячий цикл не изменён)  |
 | token + Host/Origin guard     |            | --out <job>                          |
-| SSE, jobs, presets, tray      |            | --status <job>/status.json           |
+| SSE, jobs, settings, tray     |            | --status <job>/status.json           |
 +--------------+----------------+            | --control <job>/control-<unique>.txt |
                | HTTP/SSE                    | --status-interval 2000               |
                v                            +------------------+-------------------+
@@ -68,7 +66,7 @@ GPU-блокировка на устройство и диагностическ
   может доказать идентичность процесса: он не должен усыновлять его или посылать сигнал и обязан
   сообщить о неопознанном живом процессе.
 - C владеет поиском, его hit-файлами, checkpoint, `status.json` и снимком `run.lock`. Go владеет
-  файлом управления, `ui-job.json`, записью экземпляра, настройками и пресетами. C никогда не
+  файлом управления, `ui-job.json`, записью экземпляра и настройками. C никогда не
   читает файлы Go, кроме файла управления; Go никогда не пишет файлы C, кроме файла управления.
 - У экземпляра UI одно активное задание. Запуск второго задания при живом поиске предлагает
   остановить текущее или отменить запуск; окончательный арбитр — OS-блокировка на устройство, даже
@@ -84,7 +82,7 @@ GPU-блокировка на устройство и диагностическ
 <app_root>/
 ├── opencl/gramvanity(.exe)
 ├── verify-go/w5addr(.exe)
-├── config/                 # PR 2+: состояние экземпляров UI; PR 3+: настройки и пресеты
+├── config/                 # состояние экземпляров UI и настройки
 ├── data/
 │   ├── locks/              # PR 1: файлы gpu-<hash>.lock
 │   ├── jobs/               # PR 2+: папки заданий, созданные UI
@@ -95,8 +93,7 @@ GPU-блокировка на устройство и диагностическ
 
 Каталоги создаются по мере необходимости, а не все при старте. PR 1 создаёт только `data/` и
 `data/locks/`, и только для режима, которому нужна GPU-блокировка. Команды только на CPU не создают
-данных приложения. `config/`, `data/jobs/`, `data/history/` и `logs/` зарезервированы для следующих
-PR.
+данных приложения. `config/`, `data/jobs/`, `data/history/` и `logs/` используются компонентами Control Center.
 
 `results/` остаётся каталогом по умолчанию для обычных заданий CLI в PR 1 ради совместимости; он
 находится внутри корня приложения и не зависит от рабочего каталога. Задания UI с PR 2 идут в
@@ -108,7 +105,7 @@ PR.
 `$XDG_RUNTIME_DIR`, системному временному каталогу или рабочему каталогу для данных приложения.
 
 Собственное состояние UI с PR 2 живёт в том же корне: одна запись экземпляра на каждый сайдкар в
-`<app_root>/config/` (`ui-run-<launch_id>.json`), настройки и пресеты в том же каталоге, логи
+`<app_root>/config/` (`ui-run-<launch_id>.json`), настройки в том же каталоге, логи
 процессов в `<app_root>/logs/`. Единого общего `ui-run.json` нет: два сайдкара могут работать
 одновременно, и один файл не опишет оба. Утверждённые запись экземпляра и заявка на задание
 (`<job>/ui-job.lock`) определены в разделах 2.1–2.2. UI никогда не использует `%APPDATA%`,
@@ -457,7 +454,7 @@ UI отличает свой процесс от чужого по записа�
 
 | Область | Данные | Расположение |
 |---|---|---|
-| Установка | GPU-блокировки, папки заданий, логи, настройки и пресеты | `data/locks/`, `data/jobs/`, `logs/`, `config/` |
+| Установка | GPU-блокировки, папки заданий, логи и настройки | `data/locks/`, `data/jobs/`, `logs/`, `config/` |
 | Экземпляр сайдкара | `launch_id`, pid/`proc_start` UI, порт, задания | одна запись экземпляра на сайдкар |
 | Задание | спека, control, статус, `run.lock`, checkpoint, хиты | `<job>/` |
 | Запуск | C `run`, pid/`proc_start`, устройство, control | `run.lock`, `status.json` |
@@ -569,8 +566,8 @@ UI отличает свой процесс от чужого по записа�
   "checkpoint": "D:/.../job.checkpoint",
   "checkpoint_age_s": 4,
 
-  "expected_phrases": 26000000,
-  "chance": 0.37,
+  "expected_phrases": 1073741824,
+  "chance": 0.11,
   "priority": "normal",
   "targets_gen": 0,
   "reload_seq": 0,
@@ -578,13 +575,13 @@ UI отличает свой процесс от чужого по записа�
 
   "targets": [
     {
-      "id": "HELLO",
-      "label": "HELLO",
+      "id": "Money",
+      "label": "Money",
       "hits": 1,
       "count": "1",
       "done": true,
-      "expected": 26000000,
-      "probability": 3.8e-8
+      "expected": 1073741824,
+      "probability": 9.31e-10
     }
   ],
   "targets_truncated": false,
@@ -594,11 +591,11 @@ UI отличает свой процесс от чужого по записа�
       "index": "123456789",
       "uq": "UQ...",
       "eq": "EQ...",
-      "targets": ["HELLO"],
+      "targets": ["Money"],
       "verified": true,
       "saved": true,
-      "file": "hit-HELLO-123456789.txt",
-      "files": ["hit-HELLO-123456789.txt"],
+      "file": "hit-Money-123456789.txt",
+      "files": ["hit-Money-123456789.txt"],
       "files_truncated": false,
       "files_path_truncated": false,
       "ts": "2026-11-20T10:15:00Z"
@@ -810,7 +807,7 @@ UI в v1 никогда не передаёт `--random`: в random нет check
 
 ```bash
 ./gramvanity --mode tg-wallet --form uq --net mainnet \
-  --suffix HELLO --count 1 --power 65 --device 0 \
+  --suffix Money --count 1 --power 65 --device 0 \
   --out D:/code/gramvanity/data/jobs/job-20261120-101500 \
   --status D:/code/gramvanity/data/jobs/job-20261120-101500/status.json \
   --status-interval 2000 \
@@ -835,14 +832,14 @@ UI не создаёт `--out`; C создаёт её только после п
   "targets": [
     {
       "id": "t1",
-      "label": "HELLO",
+      "label": "gram",
       "prefix": [],
-      "suffix": ["[a-z_]HELLO"],
+      "suffix": ["[_-]gram"],
       "ignore_case": false,
       "match": "and",
       "possible": true,
-      "probability": 3.8e-8,
-      "expected": 26000000
+      "probability": 1.86e-9,
+      "expected": 536870912
     }
   ],
   "combined_expected": 26000000
@@ -912,7 +909,7 @@ UI не создаёт `--out`; C создаёт её только после п
   "targets": [
     {
       "id": "t1",
-      "label": "HELLO",
+      "label": "gram",
       "count": null,
       "hits": "1",
       "out": null,
@@ -920,7 +917,7 @@ UI не создаёт `--out`; C создаёт её только после п
       "match": "and",
       "all_patterns": false,
       "prefix": [{"pattern": "A", "hits": null}],
-      "suffix": [{"pattern": "[a-z_]HELLO", "hits": "1"}]
+      "suffix": [{"pattern": "[_-]gram", "hits": "1"}]
     }
   ]
 }
@@ -1040,7 +1037,7 @@ UI никогда не вызывает `--derive`. Его аргумент `KEY
   остаётся существующий `--phrase` для ручного использования. Эндпоинт активации не возвращает
   фразу.
 - Фраза никогда не пишется в `status.json`, `run.lock`, `data/locks/*`, лог UI, `ui-job.json`,
-  запись экземпляра, настройки, пресеты, localStorage, sessionStorage, IndexedDB, телеметрию или
+  запись экземпляра, настройки, localStorage, sessionStorage, IndexedDB, телеметрию или
   заголовки. `--reveal` печатает её в stdout только в отдельном процессе; UI перехватывает этот
   вывод в память и не логирует его. UI никогда не вызывает `--derive`, чей ключевой аргумент был бы
   виден в argv и списке процессов.
@@ -1229,15 +1226,15 @@ A/B-гейт производительности выполнен владел�
 
 | PR | Содержание | Статус |
 |---|---|---|
-| 0 | Контракты, этот документ, аудит блокировок, скрипт baseline | ACCEPTED (независимый аудит пройден, владелец утвердил) |
-| 1 | C-интроспекция: обязательная GPU-блокировка, `status.json`, control, `run.lock`, `--pattern-info`, JSON-режимы | IMPLEMENTED & AUDITED (Stages 1–5 ACCEPTED владельцем; Stages 6–13 IMPLEMENTED & AUDIT PASSED; `test_det.sh` 202/0; финальный A/B-замер владельца ожидается) |
-| 2 | Go-сайдкар: HTTP, spawn, усыновление, логи, минимальная страница | IN PROGRESS (имена файлов утверждены; семантика CLI нескольких экземпляров зафиксирована в §2.2) |
-| 3 | Конструктор, пресеты, настройки | NOT STARTED |
-| 4 | Дашборд, хиты, reveal, уведомления | NOT STARTED |
-| 5 | История, resume, merge | NOT STARTED |
-| 6 | Диагностика: устройства, bench, selftest, `--doctor` | NOT STARTED |
-| 7 | Активация, QR, clipboard | NOT STARTED |
-| 8 | Трей, установщики, релизная упаковка | NOT STARTED |
+| 0 | Контракты, этот документ, аудит блокировок, скрипт baseline | ПРИНЯТО |
+| 1 | C-интроспекция: обязательная GPU-блокировка, `status.json`, control, `run.lock`, `--pattern-info`, JSON-режимы | РЕАЛИЗОВАНО И ПРОШЛО АУДИТ |
+| 2 | Go-сайдкар: HTTP, spawn, усыновление, логи, multi-instance CLI | РЕАЛИЗОВАНО И ПРОШЛО АУДИТ |
+| 3 | Конструктор поиска, настройки (пресеты удалены в v2.0.0) | РЕАЛИЗОВАНО И ПРОШЛО АУДИТ |
+| 4 | Единый экран «Поиск» + живая телеметрия, хиты, reveal, уведомления, звук | РЕАЛИЗОВАНО И ПРОШЛО АУДИТ |
+| 5 | История, resume, merge | РЕАЛИЗОВАНО И ПРОШЛО АУДИТ |
+| 6 | Диагностика: устройства, bench, selftest, `--doctor` | РЕАЛИЗОВАНО И ПРОШЛО АУДИТ |
+| 7 | Активация (`0.05 GRAM` / минимум `0.03 GRAM`), QR-лайтбокс, буфер обмена | РЕАЛИЗОВАНО И ПРОШЛО АУДИТ |
+| 8 | Трей, установщики, релизная упаковка, светлая тема, 9-язычный RTL UI | РЕАЛИЗОВАНО (v2.0.0) |
 
 ### 10.1. Этапы PR 1
 
@@ -1252,7 +1249,7 @@ A/B-гейт производительности выполнен владел�
 | Stage 1 (пункт 1) | `json.c/h`: `jb_printf`, `jb_string`, шесть именованных escape, `\u00XX`, UTF-8 как есть | IMPLEMENTED | AUDIT PASSED (CP1) | ACCEPTED владельцем |
 | Stage 2 (пункт 2) | `gpulock.c/h`: `gpu_enumerate()` без контекста, ключ устройства (UUID → PCI → fallback), `gpulock_acquire()`/`gpulock_release()`, OS-блокировка, `data/locks/`, метаданные владельца; вместе с принятой интеграцией lock/startup (перенос порядка запуска из пункта 8, разделение контекста `gpu.c` из пункта 9, разрешение пути через `GetModuleFileNameW`, части пунктов 10–11 для Stage 1–2) | IMPLEMENTED | AUDIT PASSED (CP1 + повторный аудит) | ACCEPTED владельцем |
 | CP1 | Контрольная точка после Stage 2 | CLOSED | PASS | ACCEPTED владельцем (2026-11-21) |
-| Stage 3 (пункт 3) | `status.c/h`: `status_init(path, interval_ms)`, `status_set_state()`, `status_tick()`, `status_force()`, `status_finalize()`, поля `recent_hits`; коррекция добавила публикацию `det.last_save` под `checkpoint_lock -> stat_lock` с читателями под `stat_lock`, контракт main-search-loop-thread-only для `status_tick()`/`status_force()`, терминальную запись из retained-снимка и задокументированное для Stage 7/8 ограничение console-handler; F2 (правило 10 в `docs/architecture.ru.md`) остаётся открытым | ACCEPTED | PASS WITH CONDITIONS (независимый аудит, 2026-11-22); части `status.c`/`status.h`, затронутые аддитивным полем `files_path_truncated`, повторно проверяются в аудите Stage 4 | ACCEPTED владельцем (2026-11-22) |
+| Stage 3 (пункт 3) | `status.c/h`: `status_init(path, interval_ms)`, `status_set_state()`, `status_tick()`, `status_force()`, `status_finalize()`, поля `recent_hits`; коррекция добавила публикацию `det.last_save` под `checkpoint_lock -> stat_lock` с читателями под `stat_lock`, контракт main-search-loop-thread-only для `status_tick()`/`status_force()`, терминальную запись из retained-снимка и задокументированное для Stage 7/8 ограничение console-handler; F2 описана в правиле 10 `docs/architecture.ru.md` (исправлена в PR 0.3) | ACCEPTED | PASS WITH CONDITIONS (независимый аудит, 2026-11-22); части `status.c`/`status.h`, затронутые аддитивным полем `files_path_truncated`, повторно проверяются в аудите Stage 4 | ACCEPTED владельцем (2026-11-22) |
 | Stage 4 (пункт 4) | сводка `recent_hits`, публикуемая из `handle_hit` в кольцо `status.c`: контракт `StatusHit` получает аддитивное поле `files_path_truncated` (длинный путь пропускается, а не обрезается), `write_hit_files` заполняет out-структуру сводки (`n_written`/`n_stored`/`path_truncated`, basename-правило), `status_hit_publish()` вызывается в двух существующих секциях `stat_lock` в `handle_hit` (только детерминированный режим), `src/status.c` входит в `SRC`, блок 12 selftest проверяет кольцо и JSON-контракт | ACCEPTED | принята по A/B-доказательствам владельца (2026-11-22) | ACCEPTED владельцем (2026-11-22) |
 | Stage 5 (пункт 5) | `control.c/h`: `control_init()` (reset-first, нормализация GetFullPathNameA в локальный drive-letter путь, политика V1 fail-closed: префиксы UNC/device-namespace, не-ASCII, >= 4096 байт, GetDriveTypeA только на init) и `control_poll()` (одно чтение не более 64 байт по открытому дескриптору/хэндлу: fstat на POSIX, FileAttributeTagInfo/GetFileSizeEx на Windows; первый токен до пробельного разделителя, "stop" без учёта регистра, EOF-правило n == size, неполный -> игнор; любая аномалия - молчаливый 0); модуль спящий - производственных вызовов до Stage 8 нет; `src/control.c` входит в `SRC`, блок 13 selftest покрывает матрицу токенов, относительную/drive-relative формы пути и очистку фикстур с проверкой владения | ACCEPTED | PASS (независимый аудит, 2026-11-22, все блоки) | ACCEPTED владельцем (2026-11-22) |
 | Stage 6 (пункт 6) | `runlock.c/h`: диагностический snapshot `<job>/run.lock`, проверка ASCII, удаление под `finish_lock` до `g_finished = 1`, поле `"control"` подключено в Stage 8 | IMPLEMENTED | PASS (независимый аудит + повторный аудит, 2026-12-17) | ожидает ревью владельца |
@@ -1279,14 +1276,9 @@ lock-файлов (SHA-256) и контрольные суммы метадан�
   Linux-хосте; пути Linux проверены ревизией кода и сборкой CI;
 - финальный A/B-гейт производительности владельца (3×600 с при `power 100` и `power 65`) против
   завершённой сборки PR 1 остаётся за владельцем на перезагруженной машине без нагрузки;
-- F2 (существовавшая ранее гонка, открытая, **не исправлена**): поток обработчика закрытия консоли
-  Windows читает `det.next`/`det.s1_next` (через `save_all_and_report` -> `checkpoint_save` ->
-  `capture_view`), пока главный цикл их пишет; согласно модели памяти C доступ из потока
-  обработчика не синхронизирован, и у курсоров нет блокировки со стороны записи. Разграничение:
-  `save_all_and_report_status()` пропускает `status_refresh_snapshot()` при `in_handler != 0`,
-  поэтому `status_finalize()` строит терминальную запись из retained-снимка и не читает живые
-  курсоры из потока обработчика; `checkpoint_save()` -> `capture_view()` по-прежнему читает курсоры
-  из другого потока. Никогда не считать F2 исправленной.
+- F2 (ранее открытая гонка): **исправлена в PR 0.3** — `det.next`, `det.s1_next`, `det.cursor`,
+  `det.backfill_base` и `det.backfill_end` читаются и пишутся под `stat_lock`
+  (см. `docs/architecture.ru.md`, правило блокировок 10).
 
 Зафиксировано как выполненное (см. раздел 9): правки F7a/F7b в `tools/bench-baseline.sh`
 реализованы и приняты, A/B-гейт производительности выполнен владельцем 2026-11-22

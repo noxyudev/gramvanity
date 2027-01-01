@@ -75,7 +75,7 @@ SemVer. Два файла — языковая пара: менять оба в 
 3. Если менялись `opencl/kernel.cl`, `opencl/ed25519_gpu.cl`,
    `opencl/sha512_consts.h` или `opencl/english.txt`: `make -C opencl
    embed`, проверить diff `opencl/embedded.h` и включить его в изменение.
-4. Локальная проверка (`AGENTS.ru.md` → «Проверка»; в Linux/macOS используйте
+4. Локальная проверка (`AGENTS.ru.md` → «Проверка»; в Linux используйте
    `./opencl/gramvanity` вместо `.\\opencl\\gramvanity.exe`):
    - `.\\opencl\\gramvanity.exe --selftest-det` — после любого изменения
      C/OpenCL;
@@ -100,10 +100,11 @@ SemVer. Два файла — языковая пара: менять оба в 
 9. Контроль: `git tag -l` показывает `vX.Y.Z`, версия совпадает с самой
    новой секцией журнала, `git status` чистый.
 10. Отправить коммит и тег вместе: `git push origin main vX.Y.Z`.
-11. Дождаться workflow `release` (Actions → release): две задачи сборки
-    (linux-x64, windows-x64), затем `publish`. Занимает несколько минут.
+11. Дождаться workflow `release` (Actions → release): три задачи сборки
+    (linux-x64, linux-arm64, windows-x64), затем `publish`. Занимает несколько минут.
 12. Проверить страницу релиза: заголовок `vX.Y.Z`; тело из журнала
-    изменений; четыре ассета — `gramvanity-vX.Y.Z-linux-x64.tar.gz`,
+    изменений; шесть ассетов — `gramvanity-vX.Y.Z-linux-x64.tar.gz`,
+    `gramvanity-vX.Y.Z-linux-arm64.tar.gz`,
     `gramvanity-vX.Y.Z-windows-x64.zip` и `.sha256` к каждому.
 13. Больше ничего не публикуется вручную: бинарники не коммитятся
     (`.gitignore`), `results/` не покидает машину.
@@ -118,9 +119,9 @@ SemVer. Два файла — языковая пара: менять оба в 
    `go build -trimpath -ldflags "-s -w"`.
 3. Упаковывает архивы `gramvanity-<тег>-<платформа>` с сохранением макета
    репозитория — `opencl/gramvanity[.exe]`, `verify-go/w5addr[.exe]`,
-   `docs/tg-wallet.md`, README, CHANGELOG, LICENSE, NOTICE — плюс
-   `.sha256` к каждому архиву.
-4. Публикует GitHub-релиз: тело = `CHANGELOG.md`, четыре файла из шага 3,
+   `ui/gramvanity-ui[.exe]`, `docs/`, README, CHANGELOG, LICENSE, NOTICE,
+   и скрипты установки/удаления — плюс `.sha256` к каждому архиву.
+4. Публикует GitHub-релиз: тело = `CHANGELOG.md`, шесть файлов из шага 3,
    плюс архивы исходников от GitHub и автоссылка на changelog.
 
 Ручной запуск workflow (`workflow_dispatch`) только собирает и выгружает

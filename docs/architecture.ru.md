@@ -59,10 +59,13 @@ verify-go/w5addr(.exe)       Go: независимый верификатор (
 +----------------------------------------------------+
 ```
 
-Правило зависимостей: `main -> {search, hits, checkpoint, selftest, gpu, gpulock, detsearch,
-addresses, crypto, pattern, options, i18n, platform}`, а внутри нижних слоёв — только вниз
-(`search -> {gpu, crypto, detsearch, stats, checkpoint, hits}`, `checkpoint -> {pattern, stats,
-detsearch, options}`, `hits -> {checkpoint, stats, pattern, crypto, addresses, gpu}`). Циклов нет;
+Правило зависимостей: `main -> {search, hits, checkpoint, selftest, device, backend_opencl,
+backend_cuda, backend_cpu, scheduler, worker_pool, gpulock, detsearch, addresses, crypto, pattern,
+options, i18n, platform}` (прежний единый модуль `gpu` заменён на `device`, `hwprobe`, `scheduler`,
+`worker_pool`, `backend_opencl`, `backend_cuda`, `backend_cpu`, `cuda_loader` и `sha512_simd`),
+а внутри нижних слоёв — только вниз (`search -> {crypto, detsearch, stats, checkpoint, hits}`,
+`checkpoint -> {pattern, stats, detsearch, options}`, `hits -> {checkpoint, stats, pattern, crypto,
+addresses}`). Циклов нет;
 бывший цикл монолита `checkpoint <-> hits` разорван выделенным модулем `stats`. `i18n` — листовой
 модуль: он зависит только от libc, поэтому его может подключать любой модуль. `json` — второй
 листовой модуль (только libc): `gpulock`, `status`, `runlock`, `main` и `selftest` используют его для
@@ -292,7 +295,7 @@ UI не является одиночным процессом. Состояни
 
 | Область | Данные | Владелец | Расположение |
 |---|---|---|---|
-| Установка | GPU-блокировки, папки заданий, логи, настройки/пресеты | C (блокировки), Go (остальное) | `data/locks/`, `data/jobs/`, `logs/`, `config/` |
+| Установка | GPU-блокировки, папки заданий, логи, настройки | C (блокировки), Go (остальное) | `data/locks/`, `data/jobs/`, `logs/`, `config/` |
 | Экземпляр сайдкара | `launch_id`, pid/`proc_start` UI, порт, задания | Go | одна запись экземпляра на сайдкар (`config/ui-run-<launch_id>.json`, утверждено) |
 | Задание | спека, control, статус, `run.lock`, checkpoint, хиты | Go (спека/control), C (остальное) | `<job>/` |
 | Запуск | C `run`, pid/`proc_start`, устройство, control | C | `run.lock`, `status.json` |

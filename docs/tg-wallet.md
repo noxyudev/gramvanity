@@ -16,26 +16,26 @@ takes two clicks — no terminal commands required.
 ### Step 1. Find your address
 1. Open **gramvanity** (from the Start Menu / application launcher, or run `ui/gramvanity-ui.exe`).
 2. On the **Search** tab, keep **`tg-wallet`** selected (it is the default).
-3. Enter your desired ending (for example, `HELLO` or `77777`) and click **Start**.
-4. Wait for a hit to appear on the **Monitor** tab (make sure its status is **`verified`**).
+3. Enter your desired ending (for example, `_gram` or `Money`) and click the start orb.
+4. Wait for a hit to appear under **Found addresses** on the **Search** tab (make sure its status is **Verified**).
 
 ### Step 2. Fund the new address
 A newly found address exists only on paper: to deploy it on chain, it needs a small amount of GRAM to
 cover the network fee.
 
-1. On the hit card, click **Copy** or the **QR** icon (you can scan it directly from your phone).
+1. On the hit row, click **Activate** (or click the address itself to copy it). The activation modal
+   shows the QR code (click it to enlarge full-screen) and the `UQ…` address.
 2. Send **0.05 GRAM** to that address from any wallet (technical minimum accepted is **0.03 GRAM**).
 
-> **Tip:** to practice for free first, select `testnet` and get free test coins from
-> [t.me/testgiver_ton_bot](https://t.me/testgiver_ton_bot). Telegram Wallet itself only uses
-> `mainnet`, but the entire search and activation flow can be verified on `testnet`.
+> **Note:** the graphical UI works strictly on `mainnet` (the real Telegram Wallet network). If you
+> want to test the flow on `testnet` with free test coins, use the CLI `--net testnet` flag
+> documented below.
 
 ### Step 3. Activate in 2 clicks
-1. On the hit card, click **Activate** (lightning icon).
-2. Click **Check Status** (`Check`) — confirm that the balance has arrived and the contract state is
-   `uninit` (not deployed yet).
-3. Tick the funding confirmation checkbox and click **Send Transaction** (`Send`).
-4. Wait 10–15 seconds and click **Check Status** again — the status should switch to **`active`**,
+1. Inside the **Activate** modal, click **Check balance** — confirm that the balance has arrived and
+   the contract state is `uninit` (not deployed yet).
+2. Tick the funding confirmation checkbox (`0.05 GRAM`) and click **Activate**.
+3. Wait 10–15 seconds and click **Check balance** again — the status should switch to **`active`**,
    and the on-chain key will match the signing key.
 
 > **Security:** when activating through the UI, your secret phrase is never sent over the internet,
@@ -45,7 +45,7 @@ cover the network fee.
 ### Step 4. Import the 24 words into Telegram Wallet
 1. **Important:** if this Telegram account already has a wallet, move **all** of its funds to
    another trusted address first — the steps below replace the current wallet.
-2. In gramvanity, click **Reveal phrase** on the hit card.
+2. In gramvanity, click **Phrase** on the hit row.
 3. Open the wallet in Telegram (**Money** in the side menu) → tap **⋮** in the top corner →
    **Keys & Backup**.
 4. Choose **Delete wallet** → **Add existing**, and enter the 24 words (exact button labels vary
@@ -54,7 +54,7 @@ cover the network fee.
    **character for character**.
 6. Send a small test amount in and out before moving larger funds.
 7. Write the 24 words on paper (never in Telegram "Saved Messages") and **delete the job folder**
-   from the **History** tab (or manually under `results/`).
+   from the **History** tab (or manually under `data/jobs/` for UI runs, `results/` for CLI runs).
 
 ### Optional: rotating the secret phrase later
 You never have to do this — gramvanity runs completely locally, and the found phrase is safe to use
@@ -72,17 +72,17 @@ vanity address**):
 ## Choosing a Suffix & Expected Time
 
 Each additional fixed character multiplies the average search time by roughly **64×**. Letter case
-matters (`hello` and `HELLO` are different endings) unless **Ignore case** is enabled.
+matters (`money` and `Money` are different endings) unless **Ignore case** is enabled.
 
 | Suffix | Expected attempts | Estimate (RTX 4070 Ti Super, 100%) |
 |---|---|---|
-| `ZQ` (2 chars) | ~4 000 | seconds (for testing only) |
-| `HELLO` (5 chars) | ~1.1 billion | ~26 minutes |
-| `[a-z_]HELLO` | ~2.5 billion | ~12 hours |
-| 6 characters | ~69 billion | ~1.2 days |
-| 7 characters | ~4.4 trillion | ~2.5 months |
+| `gram` (4 chars) | ~16.8 million | ~25 seconds |
+| `Money` (5 chars) | ~1.1 billion | ~28 minutes |
+| `[_-]gram` (2×5 chars) | ~537 million | ~14 minutes |
+| `VANITY` (6 chars) | ~69 billion | ~1.2 days |
+| `Mikhail` (7 chars) | ~4.4 trillion | ~2.5 months |
 
-At the default **65%** power setting, times are roughly 50% longer.
+At the default **65%** power setting, times are roughly 60% longer.
 
 - **Recommended length:** 1–2 character endings are very common and barely stand out. **5 or more
   characters** is a practical choice, and 6–7 make the ending genuinely distinctive.
@@ -133,7 +133,7 @@ If you use the CLI without the UI, run these commands from `opencl/` (on Linux, 
 
 ```sh
 # 1. Search (deterministic and resumable by default)
-.\\gramvanity.exe --mode tg-wallet --suffix "[a-z_]HELLO"
+.\\gramvanity.exe --mode tg-wallet --suffix "[_-]gram"
 
 # 2. Check balance and on-chain status (pipes the phrase via stdin without shell history exposure)
 .\\gramvanity.exe --reveal ../results/job-<timestamp>/job.checkpoint <index> | ..\\verify-go\\w5addr.exe activate --phrase - --check

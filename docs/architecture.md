@@ -59,10 +59,13 @@ verify-go/w5addr(.exe)       Go: independent verifier (stdin JSON pipe) + tg-wal
 +----------------------------------------------------+
 ```
 
-Dependency rule: `main -> {search, hits, checkpoint, selftest, gpu, gpulock, detsearch, addresses,
-crypto, pattern, options, i18n, platform}`, and within the lower layers only downward
-(`search -> {gpu, crypto, detsearch, stats, checkpoint, hits}`, `checkpoint -> {pattern, stats,
-detsearch, options}`, `hits -> {checkpoint, stats, pattern, crypto, addresses, gpu}`). There are no
+Dependency rule: `main -> {search, hits, checkpoint, selftest, device, backend_opencl, backend_cuda,
+backend_cpu, scheduler, worker_pool, gpulock, detsearch, addresses, crypto, pattern, options, i18n,
+platform}` (the legacy single `gpu` module was replaced by `device`, `hwprobe`, `scheduler`,
+`worker_pool`, `backend_opencl`, `backend_cuda`, `backend_cpu`, `cuda_loader`, and `sha512_simd`),
+and within the lower layers only downward (`search -> {crypto, detsearch, stats, checkpoint, hits}`,
+`checkpoint -> {pattern, stats, detsearch, options}`, `hits -> {checkpoint, stats, pattern, crypto,
+addresses}`). There are no
 cycles; the former monolith cycle `checkpoint <-> hits` is broken by the dedicated `stats` module.
 `i18n` is a leaf: it depends only on libc, so any module may include it. `json` is another leaf
 (libc only): `gpulock`, `status`, `runlock`, `main` and `selftest` use it for JSON output and
@@ -283,7 +286,7 @@ all instances:
 
 | Scope | Data | Owner | Location |
 |---|---|---|---|
-| Installation | GPU locks, job folders, logs, settings/presets | C (locks), Go (rest) | `data/locks/`, `data/jobs/`, `logs/`, `config/` |
+| Installation | GPU locks, job folders, logs, settings | C (locks), Go (rest) | `data/locks/`, `data/jobs/`, `logs/`, `config/` |
 | Sidecar instance | `launch_id`, UI pid/`proc_start`, port, owned jobs | Go | one instance record per sidecar (`config/ui-run-<launch_id>.json`, approved) |
 | Job | spec, control, status, `run.lock`, checkpoint, hits | Go (spec/control), C (rest) | `<job>/` |
 | Run | C `run`, pid/`proc_start`, device, control | C | `run.lock`, `status.json` |

@@ -5,12 +5,13 @@
 ## 1. Назначение и структура
 
 `gramvanity` ищет seed-фразы, дающие заданный vanity-адрес TON/GRAM. Тяжёлая часть (PBKDF2,
-SLIP-10, Ed25519) считается на GPU через OpenCL; проверка адресов, перепроверка хитов и
-независимый верификатор — на CPU/Go.
+SLIP-10, Ed25519) считается на GPU (CUDA или OpenCL) либо на CPU-SIMD; проверка адресов,
+перепроверка хитов и независимый верификатор — на CPU/Go.
 
 | Путь | Назначение |
 |---|---|
-| `opencl/` | основная программа: C host (`opencl/src/`), OpenCL-ядра (`kernel.cl`, `ed25519_gpu.cl`), `embedded.h`, `Makefile`, `tests/` |
+| `opencl/` | движок поиска: C host (`opencl/src/`), OpenCL/CUDA-ядра (`kernel.cl`, `ed25519_gpu.cl`), `embedded.h`, `Makefile`, `tests/` |
+| `ui/` | Go-сайдкар Control Center (`ui/cmd/`, `ui/internal/`) и встроенный Web UI (`ui/web/`) |
 | `verify-go/` | независимый верификатор на tonutils-go и подкоманда `w5addr activate` для tg-wallet |
 | `docs/` | `architecture.md` (карта модулей и блокировки), `tg-wallet.md` и их русские пары |
 | `.github/workflows/` | CI (Linux + Windows) и сборка релизов |
@@ -37,9 +38,14 @@ MSYS2 UCRT64.
 - `opencl/README.md` / `opencl/README.ru.md`;
 - `AGENTS.md` / `AGENTS.ru.md`;
 - `opencl/AGENTS.md` / `opencl/AGENTS.ru.md`;
+- `ui/AGENTS.md` / `ui/AGENTS.ru.md`;
 - `docs/architecture.md` / `docs/architecture.ru.md`;
+- `docs/ui.md` / `docs/ui.ru.md`;
 - `docs/tg-wallet.md` / `docs/tg-wallet.ru.md`;
-- `CHANGELOG.md` / `CHANGELOG.ru.md`.
+- `docs/release-process.md` / `docs/release-process.ru.md`;
+- `CHANGELOG.md` / `CHANGELOG.ru.md`;
+- `SECURITY.md` / `SECURITY.ru.md`;
+- `CONTRIBUTING.md` / `CONTRIBUTING.ru.md`.
 
 В начале каждой пары есть ссылка на другой язык. Меняя одну версию, обновляй вторую в том же
 изменении. `tools/check_i18n.py` проверяет наличие всех пар и взаимные ссылки; CI запускает эту

@@ -2,17 +2,15 @@
 
 > Language: **English** | [Русский](ui.ru.md)
 
-**Status: v1 contract.** PR 0 is accepted. PR 1 (all 13 stages: JSON builder, GPU lock,
-`status.json`, `recent_hits`, `control.c/h`, `run.lock`, `die()` fatal hook, CLI flags & JSON
-modes, `gpu_list_json()`, `DEBUG_LOCKS=1`, selftest blocks 12–18, `test_det.sh` T14, and docs) is
-implemented and independently audited; PR 2–8 are next (section 10). The Control Center binary is
-not part of the current release yet. This document fixes the architecture, file contracts, security
-rules and limitations that PR 1 (C introspection) through PR 8 (tray and release) implement. Until
-then the CLI remains the only supported way to search. Without the new flags, a single CLI run keeps
-its file formats and exit codes; of the two owner-approved additions, the mandatory per-device GPU
-lock and the diagnostic `run.lock` snapshot are in effect. The approved startup order of section 1.3
-moves the resume load before the OpenCL context, so a resumed run prints its `resuming` line before
-the startup self-test line.
+**Status: implemented (v2.0.0 Control Center).** The Control Center binary (`ui/gramvanity-ui`)
+and the C introspection/scheduler contract (`status.json`, `control`, `run.lock`, GPU lock,
+`--priority`, `--targets-file`, `--exclude`, multi-device CUDA/OpenCL/CPU-SIMD) are implemented and
+shipped. This document records the v1 file/process contract, security rules, and limitations.
+Legacy presets (`presets.go` / `/api/v1/presets`) were removed in v2.0.0. The UI remains optional:
+everything it does is still available from the CLI. Without the UI flags, a single CLI run keeps
+its file formats and exit codes; the mandatory per-device GPU lock and diagnostic `run.lock`
+snapshot are always in effect. The startup order of section 1.3 loads resume state before creating
+the GPU context, so a resumed run prints its `resuming` line before the startup self-test line.
 
 The gramvanity UI is an optional local interface. It is a separate static Go binary (`CGO_ENABLED=0`) that
 serves embedded HTML/CSS/JS on `127.0.0.1`, spawns the existing `gramvanity` search process with
@@ -27,7 +25,7 @@ the CLI.
 | ui/gramvanity-ui(.exe)        |----------->| opencl/gramvanity(.exe)              |
 | HTTP 127.0.0.1:<ephemeral>     |            | GPU search (hot loop unchanged)      |
 | token + Host/Origin guard     |            | --out <job>                          |
-| SSE, jobs, presets, tray      |            | --status <job>/status.json           |
+| SSE, jobs, settings, tray     |            | --status <job>/status.json           |
 +--------------+----------------+            | --control <job>/control-<unique>.txt |
                | HTTP/SSE                    | --status-interval 2000               |
                v                            +------------------+-------------------+
@@ -67,7 +65,7 @@ Rules:
   process identity: it must not adopt or signal the process and must report it as an unidentified
   live process.
 - C owns the search, its hit/checkpoint files, `status.json` and the `run.lock` snapshot. Go owns
-  the control file, `ui-job.json`, the instance record, settings and presets. C never reads a Go file
+  the control file, `ui-job.json`, the instance record, and settings. C never reads a Go file
   except the control file; Go never writes a C file except the control file.
 - The UI has one active search per instance. Starting a second search while one is alive asks the
   user to stop the current search or cancel; the per-device OS lock is the final authority even
@@ -83,7 +81,7 @@ All application-managed data lives under that root:
 <app_root>/
 ├── opencl/gramvanity(.exe)
 ├── verify-go/w5addr(.exe)
-├── config/                 # PR 2+: per-instance UI state; PR 3+: settings and presets
+├── config/                 # per-instance UI state and settings
 ├── data/
 │   ├── locks/              # PR 1: gpu-<hash>.lock files
 │   ├── jobs/               # PR 2+: UI-created job folders
@@ -106,7 +104,7 @@ the automatic default job path never depends on the working directory. C never f
 temporary directory or the working directory for application-managed data.
 
 The UI keeps its own state under the same root in PR 2: one instance record per sidecar in
-`<app_root>/config/` (`ui-run-<launch_id>.json`), settings and presets in the same directory, and
+`<app_root>/config/` (`ui-run-<launch_id>.json`), settings in the same directory, and
 process logs in `<app_root>/logs/`. There is no single shared `ui-run.json`: two sidecars may run
 at once, so one file cannot describe both. The approved instance record and per-job claim
 (`<job>/ui-job.lock`) are defined in sections 2.1–2.2. The UI never uses `%APPDATA%`,
@@ -441,7 +439,7 @@ including on different GPUs. State is split by scope:
 
 | Scope | Data | Location |
 |---|---|---|
-| Installation | GPU locks, job folders, logs, settings and presets | `data/locks/`, `data/jobs/`, `logs/`, `config/` |
+| Installation | GPU locks, job folders, logs, and settings | `data/locks/`, `data/jobs/`, `logs/`, `config/` |
 | Sidecar instance | `launch_id`, UI pid/`proc_start`, port, owned jobs | one instance record per sidecar |
 | Job | spec, control, status, `run.lock`, checkpoint, hits | `<job>/` |
 | Run | C `run`, pid/`proc_start`, device, control | `run.lock`, `status.json` |
@@ -549,8 +547,8 @@ contains the phrase, the search key, the signing key or any private key.
   "checkpoint": "D:/.../job.checkpoint",
   "checkpoint_age_s": 4,
 
-  "expected_phrases": 26000000,
-  "chance": 0.37,
+  "expected_phrases": 1073741824,
+  "chance": 0.11,
   "priority": "normal",
   "targets_gen": 0,
   "reload_seq": 0,
@@ -558,13 +556,13 @@ contains the phrase, the search key, the signing key or any private key.
 
   "targets": [
     {
-      "id": "HELLO",
-      "label": "HELLO",
+      "id": "Money",
+      "label": "Money",
       "hits": 1,
       "count": "1",
       "done": true,
-      "expected": 26000000,
-      "probability": 3.8e-8
+      "expected": 1073741824,
+      "probability": 9.31e-10
     }
   ],
   "targets_truncated": false,
@@ -574,11 +572,11 @@ contains the phrase, the search key, the signing key or any private key.
       "index": "123456789",
       "uq": "UQ...",
       "eq": "EQ...",
-      "targets": ["HELLO"],
+      "targets": ["Money"],
       "verified": true,
       "saved": true,
-      "file": "hit-HELLO-123456789.txt",
-      "files": ["hit-HELLO-123456789.txt"],
+      "file": "hit-Money-123456789.txt",
+      "files": ["hit-Money-123456789.txt"],
       "files_truncated": false,
       "files_path_truncated": false,
       "ts": "2026-11-20T10:15:00Z"
@@ -790,7 +788,7 @@ A typical spawn (one target, deterministic, resumable):
 
 ```bash
 ./gramvanity --mode tg-wallet --form uq --net mainnet \
-  --suffix HELLO --count 1 --power 65 --device 0 \
+  --suffix Money --count 1 --power 65 --device 0 \
   --out D:/code/gramvanity/data/jobs/job-20261120-101500 \
   --status D:/code/gramvanity/data/jobs/job-20261120-101500/status.json \
   --status-interval 2000 \
@@ -815,14 +813,14 @@ string, and paths are validated before spawn.
   "targets": [
     {
       "id": "t1",
-      "label": "HELLO",
+      "label": "gram",
       "prefix": [],
-      "suffix": ["[a-z_]HELLO"],
+      "suffix": ["[_-]gram"],
       "ignore_case": false,
       "match": "and",
       "possible": true,
-      "probability": 3.8e-8,
-      "expected": 26000000
+      "probability": 1.86e-9,
+      "expected": 536870912
     }
   ],
   "combined_expected": 26000000
@@ -892,7 +890,7 @@ the listing must not do. The UI learns busy from the spawn error. An empty list 
   "targets": [
     {
       "id": "t1",
-      "label": "HELLO",
+      "label": "gram",
       "count": null,
       "hits": "1",
       "out": null,
@@ -900,7 +898,7 @@ the listing must not do. The UI learns busy from the spawn error. An empty list 
       "match": "and",
       "all_patterns": false,
       "prefix": [{"pattern": "A", "hits": null}],
-      "suffix": [{"pattern": "[a-z_]HELLO", "hits": "1"}]
+      "suffix": [{"pattern": "[_-]gram", "hits": "1"}]
     }
   ]
 }
@@ -1016,7 +1014,7 @@ control stop. The fatal path is different: `failed`, exit code 1, no stop report
   keeps its existing `--phrase` option for manual use. The activation endpoint does not return the
   phrase.
 - The phrase is never written to `status.json`, `run.lock`, `data/locks/*`, the UI log,
-  `ui-job.json`, the instance record, settings, presets, localStorage, sessionStorage, IndexedDB,
+  `ui-job.json`, the instance record, settings, localStorage, sessionStorage, IndexedDB,
   telemetry or headers. `--reveal` prints it to stdout only in a separate process; the UI captures
   that output in memory and does not log it. The UI never calls `--derive`, whose key argument would
   be visible in argv and in the process list.
@@ -1201,15 +1199,15 @@ interchangeable.
 
 | PR | Scope | Status |
 |---|---|---|
-| 0 | Contracts, this document, lock audit, baseline script | ACCEPTED (independently audited, owner approval) |
-| 1 | C introspection: mandatory GPU lock, `status.json`, control, `run.lock`, `--pattern-info`, JSON modes | IMPLEMENTED & AUDITED (Stages 1–5 ACCEPTED by owner; Stages 6–13 IMPLEMENTED & AUDIT PASSED; `test_det.sh` 202 passed / 0 failed; owner final A/B bench pending) |
-| 2 | Go sidecar: HTTP, spawn, adoption, logs, minimal page | IN PROGRESS (filenames approved; multi-instance CLI semantics defined in §2.2) |
-| 3 | Constructor, presets, settings | NOT STARTED |
-| 4 | Dashboard, hits, reveal, notifications | NOT STARTED |
-| 5 | History, resume, merge | NOT STARTED |
-| 6 | Diagnostics: devices, bench, selftest, `--doctor` | NOT STARTED |
-| 7 | Activation, QR, clipboard | NOT STARTED |
-| 8 | Tray, installers, release packaging | NOT STARTED |
+| 0 | Contracts, this document, lock audit, baseline script | ACCEPTED |
+| 1 | C introspection: mandatory GPU lock, `status.json`, control, `run.lock`, `--pattern-info`, JSON modes | IMPLEMENTED & AUDITED |
+| 2 | Go sidecar: HTTP, spawn, adoption, logs, multi-instance CLI | IMPLEMENTED & AUDITED |
+| 3 | Search constructor, settings (legacy presets removed in v2.0.0) | IMPLEMENTED & AUDITED |
+| 4 | Unified Search + live telemetry, hits, reveal, notifications, sound | IMPLEMENTED & AUDITED |
+| 5 | History, resume, merge | IMPLEMENTED & AUDITED |
+| 6 | Diagnostics: devices, bench, selftest, `--doctor` | IMPLEMENTED & AUDITED |
+| 7 | Activation (`0.05 GRAM` / `0.03 GRAM` floor), QR lightbox, clipboard | IMPLEMENTED & AUDITED |
+| 8 | Tray, installers, release packaging, Light Theme, 9-lang RTL UI | IMPLEMENTED (v2.0.0) |
 
 ### 10.1. PR 1 stages
 
@@ -1224,7 +1222,7 @@ the row says so; a stage's status refers to its remaining scope.
 | Stage 1 (item 1) | `json.c/h`: `jb_printf`, `jb_string`, the six named escapes, `\u00XX`, UTF-8 as-is | IMPLEMENTED | AUDIT PASSED (CP1) | ACCEPTED by the owner |
 | Stage 2 (item 2) | `gpulock.c/h`: context-free `gpu_enumerate()`, the device key (UUID → PCI → fallback), `gpulock_acquire()`/`gpulock_release()`, the OS lock, `data/locks/`, the owner metadata; with the accepted lock/startup integration (the startup reorder of item 8, the `gpu.c` context split of item 9, the `GetModuleFileNameW` path resolution, the Stage 1–2 parts of items 10–11) | IMPLEMENTED | AUDIT PASSED (CP1 + re-audit) | ACCEPTED by the owner |
 | CP1 | Acceptance checkpoint after Stage 2 | CLOSED | PASS | ACCEPTED by the owner (2026-11-21) |
-| Stage 3 (item 3) | `status.c/h`: `status_init(path, interval_ms)`, `status_set_state()`, `status_tick()`, `status_force()`, `status_finalize()`, the `recent_hits` fields; the correction landed the `det.last_save` publication under `checkpoint_lock -> stat_lock` with `stat_lock`-guarded readers, the main-search-loop-thread-only contract for `status_tick()`/`status_force()`, the retained-snapshot terminal write and the console-handler restriction documented for Stage 7/8; F2 (rule 10 in `docs/architecture.md`) remains open | ACCEPTED | PASS WITH CONDITIONS (independent audit, 2026-11-22); the `status.c`/`status.h` parts touched by the additive `files_path_truncated` field are re-checked in the Stage 4 audit | ACCEPTED by the owner (2026-11-22) |
+| Stage 3 (item 3) | `status.c/h`: `status_init(path, interval_ms)`, `status_set_state()`, `status_tick()`, `status_force()`, `status_finalize()`, the `recent_hits` fields; the correction landed the `det.last_save` publication under `checkpoint_lock -> stat_lock` with `stat_lock`-guarded readers, the main-search-loop-thread-only contract for `status_tick()`/`status_force()`, the retained-snapshot terminal write and the console-handler restriction documented for Stage 7/8; F2 is tracked under rule 10 in `docs/architecture.md` (fixed in PR 0.3) | ACCEPTED | PASS WITH CONDITIONS (independent audit, 2026-11-22); the `status.c`/`status.h` parts touched by the additive `files_path_truncated` field are re-checked in the Stage 4 audit | ACCEPTED by the owner (2026-11-22) |
 | Stage 4 (item 4) | the `recent_hits` summary published from `handle_hit` into the `status.c` ring: the `StatusHit` contract gains the additive `files_path_truncated` field (a long path is skipped, not truncated), `write_hit_files` fills the summary out-structure (`n_written`/`n_stored`/`path_truncated`, the basename rule), `status_hit_publish()` is called in the two existing `stat_lock` sections of `handle_hit` (deterministic mode only), `src/status.c` joins `SRC`, selftest block 12 checks the ring and the JSON contract | ACCEPTED | accepted on the owner's A/B evidence (2026-11-22) | ACCEPTED by the owner (2026-11-22) |
 | Stage 5 (item 5) | `control.c/h`: `control_init()` (reset-first, GetFullPathNameA normalization to a local drive-letter path, the V1 fail-closed policy: UNC/device-namespace prefixes, non-ASCII, >= 4096 bytes, GetDriveTypeA only at init) and `control_poll()` (one read of at most 64 bytes by the open descriptor/handle: fstat on POSIX, FileAttributeTagInfo/GetFileSizeEx on Windows; the first whitespace-delimited token, case-insensitive `stop`, EOF rule n == size, partial -> ignore; every anomaly is a silent 0); the module is dormant - no production call sites until Stage 8; `src/control.c` joins `SRC`, selftest block 13 covers the token matrix, the relative/drive-relative path forms and the fixture-ownership cleanup | ACCEPTED | PASS (independent audit, 2026-11-22, all blocks) | ACCEPTED by the owner (2026-11-22) |
 | Stage 6 (item 6) | `runlock.c/h`: `<job>/run.lock` diagnostic snapshot, ASCII validation, `finish_lock`-serialized removal before `g_finished = 1`, `"control"` field wired in Stage 8 | IMPLEMENTED | PASS (independent audit + re-audit, 2026-12-17) | pending owner review |
@@ -1250,14 +1248,9 @@ with `e677198`; buffer-boundary fixes for `gpu_device_key()` and `gpu_enumerate(
   Linux host; the Linux paths are code-reviewed and CI-compiled only;
 - owner final A/B performance gate (3×600 s at `power 100` and `power 65`) against the completed
   PR 1 build remains for the owner to run on an idle rebooted machine;
-- F2 (pre-existing race, open, **not fixed**): the Windows console-close handler thread reads
-  `det.next`/`det.s1_next` (through `save_all_and_report` -> `checkpoint_save` -> `capture_view`)
-  while the main loop thread writes them; per the C memory model, that access from the handler
-  thread is not synchronized, and the cursors have no write-side lock. The delineation:
-  `save_all_and_report_status()` skips `status_refresh_snapshot()` when `in_handler != 0`, so
-  `status_finalize()` builds the terminal record from the retained snapshot and never reads live
-  cursors from the handler thread; `checkpoint_save()` -> `capture_view()` still reads the cursors
-  from another thread. Never assume F2 fixed.
+- F2 (previously open race): **fixed in PR 0.3** — `det.next`, `det.s1_next`, `det.cursor`,
+  `det.backfill_base`, and `det.backfill_end` are read and written under `stat_lock`
+  (see `docs/architecture.md` lock rule 10).
 
 Recorded as done (see section 9): the F7a/F7b fixes to `tools/bench-baseline.sh` are implemented and
 accepted, and the owner ran the A/B performance gate on 2026-11-22 (single-run deviation, GATE

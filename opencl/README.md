@@ -15,15 +15,16 @@ derivation) runs on the GPU; the checks run on the CPU.
 > **Where this came from:** the original project is
 > [necrovolt/seedvanity](https://github.com/necrovolt/seedvanity) by
 > [miutalk](https://t.me/miutalk) and [Vibes 18+](https://t.me/vibes). This fork is maintained by
-> [noxyu](https://t.me/pauper): macOS support was removed (OpenCL only), and the fork adds several
-> targets per run, one job folder per run, and a hand-editable text checkpoint format.
+> [noxyu](https://t.me/pauper): macOS support was removed (Windows and Linux with CUDA, OpenCL, and
+> CPU-SIMD backends), and the fork adds several targets per run, one job folder per run, live target
+> hot-reload, process priority control, `--exclude`, and a hand-editable text checkpoint format.
 
 ## Status
 
-- Tested for correctness on an NVIDIA RTX 4070 Ti Super under Windows, with thousands of phrases
-  cross-checked against an independent tonutils-go implementation.
+- Tested for correctness on an NVIDIA RTX 4070 Ti Super (CUDA & OpenCL) and AMD `gfx1036` (OpenCL)
+  under Windows, with thousands of phrases cross-checked against an independent tonutils-go
+  implementation.
 - Compiles and links for Linux (x86_64, arm64) and Windows (x86_64).
-- Not yet run on AMD hardware.
 - On every start the program compares GPU results with the CPU and refuses to search if they
   differ.
 
@@ -32,7 +33,7 @@ Benchmarks and reports are welcome.
 ## Build
 
 Requirements: a C compiler and an OpenCL SDK/ICD loader (see the per-platform steps). The GPU driver
-itself normally provides the OpenCL runtime. Building the optional Go verifier is described in the
+itself normally provides the OpenCL runtime. Building the Go verifier is described in the
 [main README](../README.md) (`go build -o verify-go/w5addr ./verify-go` from the repository root).
 
 ### Linux (Ubuntu and similar)
@@ -93,7 +94,7 @@ result — the build never reads the source files directly.
 .\\gramvanity.exe --mode tg-wallet --bench 60                  # one-minute speed test, finds nothing
 ```
 
-On Linux/macOS use `./gramvanity` in the same commands.
+On Linux use `./gramvanity` in the same commands.
 
 For real searches — patterns, targets, resume — follow the [main README](../README.md).
 
@@ -129,8 +130,11 @@ Every option in one place (the program explains each in `--help` output and the 
 --prefix PATTERN                  (per target/default; repeatable / comma-separated)
 --suffix PATTERN                  (per target/default; repeatable / comma-separated)
 --count N                         (per target/default)
+--exclude PRE:SUF                 (exclude prefix:suffix pairs in AND mode; repeatable)
 --out DIR                         (job folder before the first target; hit dir inside a target)
 --threads N                       --power N             --device N
+--devices SPEC                    --cpu-threads N       --backend auto|cuda|opencl|cpu
+--no-cpu-fallback                 --probe-env
 --priority below|normal|above|high                      --targets-file PATH
 --list-devices                    --bench SEC           --verify / --no-verify
 --dump N FILE
@@ -158,7 +162,7 @@ Every option in one place (the program explains each in `--help` output and the 
 - `--checkpoint-merge` — build a new checkpoint from the unfinished targets of one or more
   checkpoints; each `--in` is a checkpoint file or a job folder, `--out` is the new job folder
   (default `results/job-<UTC timestamp>`). Done targets are dropped; the result is a new job with a
-  fresh key — see "Consolidating jobs" in the main README.
+  fresh key.
 - `--status PATH` — write machine-readable `status.json` v1 atomically (opt-in; normal deterministic search only).
 - `--status-interval MS` — status write period in milliseconds (`100..3600000`, default `2000`; requires `--status`).
 - `--control PATH` — poll a local control file accepting `stop`, `power <1..100>`, `priority below|normal|above|high`, and `reload <uint64_seq>` (opt-in; normal deterministic search only).
@@ -241,9 +245,11 @@ PBKDF2 and SLIP-10 (keys longer than 128 bytes, forced chunk boundaries); GPU Ed
 test phrases against reference vectors originally produced with @ton/ton (both networks); BIP39
 checksums.
 
-**Files.** The host program lives in `src/` as focused modules (`platform`, `ocl_loader`, `options`, `pattern`,
-`crypto`, `addresses`, `detsearch`, `gpu`, `gpulock`, `json`, `status`, `control`, `runlock`,
-`lockdbg.h`, `stats`, `checkpoint`, `hits`, `search`, `selftest`, `i18n`, `main`); the module map,
+**Files.** The host program lives in `src/` as focused modules (`platform`, `ocl_loader`, `cuda_loader`,
+`options`, `pattern`, `crypto`, `addresses`, `sha512_simd`, `detsearch`, `backend_opencl`,
+`backend_cuda`, `backend_cpu`, `device`, `hwprobe`, `gpulock`, `worker_pool`, `scheduler`, `json`,
+`status`, `control`, `runlock`, `lockdbg.h`, `stats`, `checkpoint`, `hits`, `search`, `selftest`,
+`i18n`, `main`); the module map,
 the ownership of shared state and the lock discipline are documented in
 [../docs/architecture.md](../docs/architecture.md). The GPU kernels stay next to it: `kernel.cl`
 (PBKDF2/SLIP-10) and `ed25519_gpu.cl` (Ed25519). `embedded.h` holds the kernel sources and the
@@ -261,6 +267,6 @@ locations.
 Original project: [necrovolt/seedvanity](https://github.com/necrovolt/seedvanity) by
 [miutalk](https://t.me/miutalk) and [Vibes 18+](https://t.me/vibes).
 
-This fork: [noxyu](https://t.me/pauper).
+This fork: [noxy](https://t.me/pauper).
 
 Project channel: [t.me/gramvanity](https://t.me/gramvanity).

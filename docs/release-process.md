@@ -76,7 +76,7 @@ commit (`tools/check_i18n.py` checks the pair; CI runs it).
    `opencl/sha512_consts.h` or `opencl/english.txt` changed:
    `make -C opencl embed`, review the `opencl/embedded.h` diff and
    include it in the change.
-4. Local verification (`AGENTS.md` → "Verification"; on Linux/macOS use
+4. Local verification (`AGENTS.md` → "Verification"; on Linux use
    `./opencl/gramvanity` instead of `.\\opencl\\gramvanity.exe`):
    - `.\\opencl\\gramvanity.exe --selftest-det` — after any C/OpenCL
      change;
@@ -102,10 +102,11 @@ commit (`tools/check_i18n.py` checks the pair; CI runs it).
    changelog section, and `git status` is clean.
 10. Push the commit and the tag together:
     `git push origin main vX.Y.Z`.
-11. Watch the `release` workflow (Actions → release): two build jobs
-    (linux-x64, windows-x64), then `publish`. Takes a few minutes.
+11. Watch the `release` workflow (Actions → release): three build jobs
+    (linux-x64, linux-arm64, windows-x64), then `publish`. Takes a few minutes.
 12. Verify the release page: title `vX.Y.Z`; body from the changelog;
-    four assets — `gramvanity-vX.Y.Z-linux-x64.tar.gz`,
+    six assets — `gramvanity-vX.Y.Z-linux-x64.tar.gz`,
+    `gramvanity-vX.Y.Z-linux-arm64.tar.gz`,
     `gramvanity-vX.Y.Z-windows-x64.zip` and a `.sha256` for each.
 13. Nothing else ships by hand: binaries are never committed
     (`.gitignore`), `results/` never leaves the machine.
@@ -120,9 +121,10 @@ Pushing a `v*` tag triggers `.github/workflows/release.yml`:
    `go build -trimpath -ldflags "-s -w"`.
 3. Packages `gramvanity-<tag>-<platform>` archives that keep the
    repository layout — `opencl/gramvanity[.exe]`,
-   `verify-go/w5addr[.exe]`, `docs/tg-wallet.md`, README, CHANGELOG,
-   LICENSE, NOTICE — plus a `.sha256` per archive.
-4. Publishes the GitHub release: body = `CHANGELOG.md`, the four files
+   `verify-go/w5addr[.exe]`, `ui/gramvanity-ui[.exe]`, `docs/`,
+   README, CHANGELOG, LICENSE, NOTICE, and installer/uninstaller tools —
+   plus a `.sha256` per archive.
+4. Publishes the GitHub release: body = `CHANGELOG.md`, the six files
    from step 3, plus GitHub's source-code archives and the auto
    changelog link.
 

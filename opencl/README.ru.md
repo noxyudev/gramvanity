@@ -15,16 +15,16 @@ TON и сохраняет фразы, адрес которых соответс
 > **Откуда это взялось:** оригинальный проект —
 > [necrovolt/seedvanity](https://github.com/necrovolt/seedvanity) от
 > [miutalk](https://t.me/miutalk) и [Vibes 18+](https://t.me/vibes). Этот форк поддерживает
-> [нокси](https://t.me/pauper): поддержка macOS удалена (только OpenCL), а форк добавляет
-> несколько целей на запуск, одну папку задания на запуск и пригодный для правки руками текстовый
-> формат checkpoint.
+> [нокси](https://t.me/pauper): поддержка macOS удалена (Windows и Linux с бэкендами CUDA, OpenCL и
+> CPU-SIMD), а форк добавляет несколько целей на запуск, одну папку задания на запуск, горячую
+> перезагрузку целей на лету, управление приоритетом процесса, `--exclude` и пригодный для правки
+> руками текстовый формат checkpoint.
 
 ## Состояние
 
-- Проверено на корректность на NVIDIA RTX 4070 Ti Super под Windows: тысячи фраз перекрёстно
-  сверены с независимой реализацией tonutils-go.
+- Проверено на корректность на NVIDIA RTX 4070 Ti Super (CUDA и OpenCL) и AMD `gfx1036` (OpenCL)
+  под Windows: тысячи фраз перекрёстно сверены с независимой реализацией tonutils-go.
 - Собирается и линкуется для Linux (x86_64, arm64) и Windows (x86_64).
-- Пока не запускалось на оборудовании AMD.
 - При каждом старте программа сравнивает результаты GPU с CPU и отказывается искать при
   расхождении.
 
@@ -33,7 +33,7 @@ TON и сохраняет фразы, адрес которых соответс
 ## Сборка
 
 Требования: компилятор C и OpenCL SDK/ICD loader (см. шаги для каждой платформы). Среду выполнения
-OpenCL обычно предоставляет сам драйвер GPU. Сборка необязательного Go-верификатора описана в
+OpenCL обычно предоставляет сам драйвер GPU. Сборка Go-верификатора описана в
 [основном README](../README.ru.md) (`go build -o verify-go/w5addr ./verify-go` из корня
 репозитория).
 
@@ -96,7 +96,7 @@ make LIBS="-lbcrypt -ladvapi32 -static-libgcc"
 .\\gramvanity.exe --mode tg-wallet --bench 60                  # тест скорости на минуту, ничего не находит
 ```
 
-В Linux/macOS используйте `./gramvanity` в тех же командах.
+В Linux используйте `./gramvanity` в тех же командах.
 
 Для реального поиска — шаблоны, цели, продолжение — следуйте [основному README](../README.ru.md).
 
@@ -135,8 +135,11 @@ tg-wallet, учёт индексов/диапазонов (без пропуск
 --prefix PATTERN                  (на цель/по умолчанию; можно повторять / через запятую)
 --suffix PATTERN                  (на цель/по умолчанию; можно повторять / через запятую)
 --count N                         (на цель/по умолчанию)
+--exclude PRE:SUF                 (исключить пары префикс:суффикс в режиме AND; можно повторять)
 --out DIR                         (папка задания до первой цели; папка хитов внутри цели)
 --threads N                       --power N             --device N
+--devices SPEC                    --cpu-threads N       --backend auto|cuda|opencl|cpu
+--no-cpu-fallback                 --probe-env
 --priority below|normal|above|high                      --targets-file PATH
 --list-devices                    --bench SEC           --verify / --no-verify
 --dump N FILE
@@ -167,7 +170,7 @@ tg-wallet, учёт индексов/диапазонов (без пропуск
 - `--checkpoint-merge` — собрать новый checkpoint из невыполненных целей одного или нескольких
   checkpoint; каждый `--in` — файл checkpoint или папка задания, `--out` — новая папка задания
   (по умолчанию `results/job-<UTC-метка>`). Выполненные цели отбрасываются; результат — новое
-  задание со свежим ключом, подробнее — «Объединение заданий» в основном README.
+  задание со свежим ключом.
 - `--status PATH` — атомарно писать машиночитаемый `status.json` v1 (опционально; только обычный детерминированный поиск).
 - `--status-interval MS` — период записи статуса в миллисекундах (`100..3600000`, по умолчанию `2000`; требует `--status`).
 - `--control PATH` — опрашивать локальный файл управления с командами `stop`, `power <1..100>`, `priority below|normal|above|high` и `reload <uint64_seq>` (опционально; только обычный детерминированный поиск).
@@ -254,9 +257,11 @@ CPU (PBKDF2 HMAC-SHA512 Monocypher и SLIP-10, Ed25519 ed25519-donna), долж�
 тестовых фраз против эталонных векторов, изначально созданных с @ton/ton (обе сети); контрольные
 суммы BIP39.
 
-**Файлы.** Host-программа живёт в `src/` как сосредоточенные модули (`platform`, `ocl_loader`, `options`,
-`pattern`, `crypto`, `addresses`, `detsearch`, `gpu`, `gpulock`, `json`, `status`, `control`,
-`runlock`, `lockdbg.h`, `stats`, `checkpoint`, `hits`, `search`, `selftest`, `i18n`, `main`); карта
+**Файлы.** Host-программа живёт в `src/` как сосредоточенные модули (`platform`, `ocl_loader`,
+`cuda_loader`, `options`, `pattern`, `crypto`, `addresses`, `sha512_simd`, `detsearch`,
+`backend_opencl`, `backend_cuda`, `backend_cpu`, `device`, `hwprobe`, `gpulock`, `worker_pool`,
+`scheduler`, `json`, `status`, `control`, `runlock`, `lockdbg.h`, `stats`, `checkpoint`, `hits`,
+`search`, `selftest`, `i18n`, `main`); карта
 модулей, владение общим состоянием и дисциплина блокировок описаны в
 [../docs/architecture.ru.md](../docs/architecture.ru.md). OpenCL-ядра лежат рядом: `kernel.cl`
 (PBKDF2/SLIP-10) и `ed25519_gpu.cl` (Ed25519). `embedded.h` содержит исходники ядер и словарь

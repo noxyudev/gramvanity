@@ -147,8 +147,9 @@ python3 tools/check_i18n.py
 ## 7. Architecture and contracts
 
 - Modules and dependencies are described in `docs/architecture.md`:
-  `main -> {search, hits, checkpoint, selftest, gpu, detsearch, addresses, crypto, pattern,
-  options, i18n, platform}`; cycles are forbidden. `i18n` is a leaf (`tr()`, `--lang`,
+  `main -> {search, hits, checkpoint, selftest, device, backend_opencl, backend_cuda, backend_cpu,
+  scheduler, worker_pool, detsearch, addresses, crypto, pattern, options, i18n, platform}`; cycles
+  are forbidden. `i18n` is a leaf (`tr()`, `--lang`,
   `GRAMVANITY_LANG`), so any module may include it.
 - Shared state belongs to exactly one module and is exported through its header. Follow the lock
   discipline: `hit_lock`, `stat_lock`, `checkpoint_lock`, `finish_lock`; do not narrow critical

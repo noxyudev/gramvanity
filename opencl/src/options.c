@@ -47,7 +47,7 @@ void job_dir_make(void) {
 // RU: Полная справка по CLI. Основной текст английский; --lang ru печатает русский вариант.
 void usage(int code) {
     if (g_lang == LANG_RU) {
-        printf("использование: gramvanity --suffix '[a-z_]HELLO' [--prefix PATTERN] [параметры]\n"
+        printf("использование: gramvanity --suffix \"[_-]gram\" [--prefix PATTERN] [параметры]\n"
                "               gramvanity [глобальные параметры] --target [ИМЯ] [параметры цели] [--target [ИМЯ] ...]\n"
                "  Цель совпадает, когда один из её шаблонов --prefix (если заданы) совпадает сразу после тега\n"
                "  формы И один из её шаблонов --suffix (если заданы) совпадает в конце (--match or принимает\n"
@@ -131,7 +131,7 @@ void usage(int code) {
                "  --json              вывод в JSON для --list-devices, --probe-env, --checkpoint-info, --reveal, --derive\n");
         exit(code);
     }
-    printf("usage: gramvanity --suffix '[a-z_]HELLO' [--prefix PATTERN] [options]\n"
+    printf("usage: gramvanity --suffix \"[_-]gram\" [--prefix PATTERN] [options]\n"
            "       gramvanity [global options] --target [NAME] [target options] [--target [NAME] ...]\n"
            "  A target matches when one of its --prefix patterns (if any) matches right after the form tag\n"
            "  AND one of its --suffix patterns (if any) matches at the end (--match or accepts a match in\n"

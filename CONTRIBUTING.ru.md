@@ -1,6 +1,6 @@
 # Как внести вклад в gramvanity
 
-> Language: [English](CONTRIBUTING.md) | **Русский**
+> Язык: [English](CONTRIBUTING.md) | **Русский**
 
 Спасибо за интерес к развитию **gramvanity**!
 

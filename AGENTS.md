@@ -5,12 +5,13 @@
 ## 1. Purpose and layout
 
 `gramvanity` searches for seed phrases that produce a chosen vanity address on TON/GRAM. The heavy
-work (PBKDF2, SLIP-10, Ed25519) runs on the GPU through OpenCL; address checks, hit re-derivation
-and the independent verifier run on the CPU/Go.
+work (PBKDF2, SLIP-10, Ed25519) runs on the GPU (CUDA or OpenCL) or CPU-SIMD; address checks, hit
+re-derivation and the independent verifier run on the CPU/Go.
 
 | Path | Purpose |
 |---|---|
-| `opencl/` | the main program: C host (`opencl/src/`), OpenCL kernels (`kernel.cl`, `ed25519_gpu.cl`), `embedded.h`, `Makefile`, `tests/` |
+| `opencl/` | the search engine: C host (`opencl/src/`), OpenCL/CUDA kernels (`kernel.cl`, `ed25519_gpu.cl`), `embedded.h`, `Makefile`, `tests/` |
+| `ui/` | the Control Center Go sidecar (`ui/cmd/`, `ui/internal/`) and embedded Web UI (`ui/web/`) |
 | `verify-go/` | the independent tonutils-go verifier and the `w5addr activate` command for tg-wallet |
 | `docs/` | `architecture.md` (module map and locking), `tg-wallet.md`, and their Russian pairs |
 | `.github/workflows/` | CI (Linux + Windows) and release packaging |
@@ -37,9 +38,14 @@ Russian copies use the `.ru.md` suffix:
 - `opencl/README.md` / `opencl/README.ru.md`;
 - `AGENTS.md` / `AGENTS.ru.md`;
 - `opencl/AGENTS.md` / `opencl/AGENTS.ru.md`;
+- `ui/AGENTS.md` / `ui/AGENTS.ru.md`;
 - `docs/architecture.md` / `docs/architecture.ru.md`;
+- `docs/ui.md` / `docs/ui.ru.md`;
 - `docs/tg-wallet.md` / `docs/tg-wallet.ru.md`;
-- `CHANGELOG.md` / `CHANGELOG.ru.md`.
+- `docs/release-process.md` / `docs/release-process.ru.md`;
+- `CHANGELOG.md` / `CHANGELOG.ru.md`;
+- `SECURITY.md` / `SECURITY.ru.md`;
+- `CONTRIBUTING.md` / `CONTRIBUTING.ru.md`.
 
 Every pair links to the other language at the top. When you change one version, update the other in
 the same change. `tools/check_i18n.py` verifies that all pairs exist and link to each other; CI runs
