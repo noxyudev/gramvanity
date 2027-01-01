@@ -2504,24 +2504,16 @@ static void det_unit_tests(void) {
         tcheck(control_init(NULL) == 0, "control: init(NULL) leaves the module uninitialized");
         tcheck(control_init("") == 0, "control: init(\"\") leaves the module uninitialized");
 
-        // EN: fail-closed rejections. The UNC/device-namespace/drive V1 policy is
-        // EN: Windows-specific: the same byte strings are ordinary (valid) POSIX paths, so the
-        // EN: expected value forks per platform and the assertion stays cross-platform.
-        // RU: Отказы fail-closed. Политика V1 для UNC/device-namespace/дисков специфична для
-        // RU: Windows: те же байтовые строки - обычные (валидные) пути POSIX, поэтому ожидаемое
-        // RU: значение ветвится по платформе, а проверка остаётся кроссплатформенной.
-        int unc_want;
-#ifdef _WIN32
-        unc_want = -1;
-#else
-        unc_want = 1;
-#endif
-        tcheck(control_init("\\\\server\\share\\x") == unc_want,
-               "control: the UNC-style prefix follows the platform V1 policy");
-        tcheck(control_init("\\\\.\\pipe\\x") == unc_want,
-               "control: the device-namespace prefix follows the platform V1 policy");
-        tcheck(control_init("\\\\?\\C:\\x") == unc_want,
-               "control: the extended-length prefix follows the platform V1 policy");
+        // EN: fail-closed rejections. UNC, device-namespace, extended-length, and mixed-slash
+        // EN: double-prefix paths are rejected unconditionally on all platforms.
+        // RU: Отказы fail-closed. Префиксы UNC, device-namespace, extended-length и смешанные
+        // RU: двойные слэши отклоняются безусловно на всех платформах.
+        tcheck(control_init("\\\\server\\share\\x") == -1,
+               "control: the UNC-style prefix is rejected fail-closed");
+        tcheck(control_init("\\\\.\\pipe\\x") == -1,
+               "control: the device-namespace prefix is rejected fail-closed");
+        tcheck(control_init("\\\\?\\C:\\x") == -1,
+               "control: the extended-length prefix is rejected fail-closed");
         tcheck(control_init("control-\xD0\xBF-test.txt") == -1,
                "control: a non-ASCII path is rejected (docs/ui.md section 7.1)");
         char name4096[4097];

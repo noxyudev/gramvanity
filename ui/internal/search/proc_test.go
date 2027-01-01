@@ -612,6 +612,9 @@ func TestSupervisorConcurrentPollOnceSetPowerRace(t *testing.T) {
 func TestSupervisorResumePassesOutAndPreservesMetadata(t *testing.T) {
 	fakeBin := buildFakeSearch(t)
 	root := t.TempDir()
+	if realRoot, err := filepath.EvalSymlinks(root); err == nil {
+		root = realRoot
+	}
 	jobDir := filepath.Join(root, "data", "jobs", "job-merged-20261230-010101-abcd")
 	if err := os.MkdirAll(jobDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -1111,6 +1114,9 @@ func TestSupervisorControlQueueCoalescesPowerPriorityAndResyncs(t *testing.T) {
 
 func TestSupervisorAdoptTargetsFileChecksLaunchID(t *testing.T) {
 	root := t.TempDir()
+	if realRoot, err := filepath.EvalSymlinks(root); err == nil {
+		root = realRoot
+	}
 	jdir := filepath.Join(root, "data", "jobs", "job-adopt-tf")
 	if err := os.MkdirAll(jdir, 0o700); err != nil {
 		t.Fatal(err)
