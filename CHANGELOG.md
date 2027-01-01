@@ -6,6 +6,83 @@ All notable changes to gramvanity are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [2.0.0] - 2027-01-01
+
+Major release: new multi-backend search engine (CUDA, OpenCL, CPU-SIMD), multi-device scheduling,
+a redesigned Control Center with light/dark themes and 9-language RTL support, live controls and
+target hot-reload, new pattern options, hardware diagnostics, installer/CI hardening, and a broad
+security and stability pass across the C, Go, JavaScript and CSS code.
+
+### Added
+- **Multi-backend, multi-device search engine (`opencl/`):**
+  - Native CUDA (CUDA 12.4, `compute_52`, PTX 8.4), OpenCL 1.2, and CPU-SIMD (AVX-512F, AVX2,
+    SSE4.1, NEON, scalar fallback) backends with `--backend auto|cuda|opencl|cpu` and
+    `--no-cpu-fallback`.
+  - Multi-device scheduling with `--devices SPEC` (`0,1`, `0,cpu`, `all-dgpu`, `all-gpu`, `all`)
+    and `--cpu-threads N`.
+  - `--form uq|eq|both` to match both mainnet (`UQ`/`EQ`) or testnet (`0Q`/`kQ`) address forms in
+    one search; `--exclude PRE:SUF` to exclude exact prefix:suffix pairs from `--match and`
+    targets, with exact remaining-probability estimates and checkpoint round-trip.
+  - `--priority below|normal|above|high` OS process priority control, live control commands
+    (`priority <level>`, `reload <seq>`) and `--targets-file PATH` for zero-restart target
+    hot-reload.
+  - `--probe-env` (with `--json`) hardware, OpenCL ICD and CUDA diagnostics, plus isolated
+    `--probe-backend` backend probing without touching existing jobs or GPU locks.
+- **Control Center v2.0.0 (`ui/`):**
+  - Multi-device selection and run-lock display, `--backend auto` enforcement for heterogeneous
+    setups, System Check backed by `--probe-env`, and a 240-second activation timeout.
+  - Warm Alabaster light theme alongside OLED Dark, unified light/dark visuals, monolith modals,
+    inline notes, animated liquid orb, matched-form hit display, and scrollable measurements.
+  - 9-language localization (English, Русский, Українська, Español, Português (Brasil), Türkçe,
+    简体中文, العربية, فارسی) with text-only RTL support and bidirectional-text isolation.
+  - Per-variant pattern overrides, BigInt-safe counters, queued settings and control commands,
+    and unified `:focus-visible` / WCAG 1.4.11 contrast styling.
+- **Installers & CI (`tools/`, `.github/workflows/`):**
+  - Opt-in user-space OpenCL installer (`tools/install-deps.sh`, `tools/install-deps.ps1`) and
+    read-only Windows diagnostics without administrator rights.
+  - Fail-closed printable-ASCII install-path validation and UI binary checks in `install-user.*`;
+    SHA-256 verification for portable Go and multi-distro setup in `setup-dev*`.
+  - Multi-arch CI and release gates: Linux x64/arm64, Windows `--selftest-det` and `DEBUG_LOCKS=1`,
+    verified archive layouts, and CPU + `w5addr` smoke tests.
+- **Documentation:** redesigned EN/RU README with brand assets and screenshots, realistic CLI
+  examples, CMD/PowerShell/MSYS2-neutral commands, and refreshed guides and architecture docs.
+
+### Changed
+- **BREAKING:** relicensed the project under **PolyForm Noncommercial License 1.0.0** (`LICENSE`,
+  `NOTICE`); update redistribution or commercial use accordingly.
+- **BREAKING:** removed legacy presets (`presets.go` and `/api/v1/presets`) from the Control Center
+  sidecar.
+- Activation is unified around **0.05 GRAM recommended / 0.03 GRAM technical minimum** across the
+  UI, `w5addr activate`, and documentation.
+- Control Center reports version `2.0.0`.
+- CUDA kernel build updated to CUDA 12.4 (`compute_52`, PTX 8.4, minimum driver 12.4); OpenCL,
+  CUDA and Windows SetupAPI are loaded dynamically with System32-only DLL resolution.
+
+### Fixed
+- Fixed the AMD PAL/LC LLVM miscompile in the Ed25519 byte-31 store and corrected
+  `CL_MEM_READ_WRITE`.
+- Removed the MSYS2 bash/fork dependency when the engine spawns `w5addr` and added a bounded 30 s
+  verifier timeout.
+- Fixed the F2 cursor race, asynchronous OpenCL/CUDA job-release use-after-free, Windows console
+  control-handler safety, `--dump` backend tagging, and `gpulock` metadata reads with `cap == 0`.
+- Fixed `--exclude` overlap/deduplication probability math and `--priority` validation; expanded
+  deterministic self-tests.
+- Control Center backend: queued control commands, hardened `DeleteJob`, crash-safe `Adopt` and
+  SSE handling, and `verified <= hits` counter semantics.
+- Control Center frontend: hardened settings queue, BigInt count formatting, per-variant overrides,
+  blob FPS handling, and CSP tests.
+- Accessibility and layout: unified `:focus-visible`, WCAG 1.4.11 contrast, RTL isolation,
+  responsive layout, measurements scrolling, and localized strings across all 9 locales.
+- Self-tests: aligned Linux control UNC path checks and canonicalized Windows 8.3 temporary paths.
+
+### Security
+- Secret file creation (`fopen_new_secret` / `write_new_secret`) refuses overwrites.
+- Hardened checkpoint, control and live-target parsers against mixed-slash UNC paths, embedded NUL
+  bytes, path traversal, non-ASCII target names, duplicate targets, `\x00` escapes, hit-counter
+  overflow, and non-regular files.
+- Secret memory is wiped after use, and Windows dynamic library loading is restricted to System32
+  (CWE-427 mitigation).
+
 ## [1.3.0] - 2026-12-24
 
 Feature release: adds the optional local **gramvanity UI** (`ui/gramvanity-ui`),
@@ -281,6 +358,7 @@ wallet derives on import. The global changes relative to the original project:
 - CI on GitHub Actions (Linux + Windows) and tag-driven releases with ready archives.
 - Bilingual documentation (English/Russian) and runtime localization `--lang en|ru`.
 
+[2.0.0]: https://github.com/noxyudev/gramvanity/compare/v1.3.0...v2.0.0
 [1.3.0]: https://github.com/noxyudev/gramvanity/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/noxyudev/gramvanity/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/noxyudev/gramvanity/compare/v1.2.0...v1.2.1
